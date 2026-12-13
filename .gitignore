@@ -1,0 +1,30 @@
+# Generated output and private working notes
+build/
+build-*/
+docs-internal/
+/snesds
+.DS_Store
+.vscode/
+*.o
+*.a
+*.elf
+*.map
+*.nds
+*.d
+*.log
+
+# Keep games, saved state, firmware and hardware captures local
+*.sfc
+*.smc
+*.srm
+*.sav
+*.spc
+*.rec
+*.aram
+*.bin
+*.csv
+*.cov
+*.rw
+*.trace
+*.raw
+*.wav

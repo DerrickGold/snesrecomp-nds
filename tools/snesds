@@ -1,0 +1,9 @@
+#!/bin/sh
+# Preserve the caller's relative paths, even in a submodule or symlinked build.
+set -eu
+if [ -n "${SNESDS_TOOL:-}" ]; then
+    exec "$SNESDS_TOOL" "$@"
+fi
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+export SNESDS_TOOL_CWD="$PWD" GOWORK=off
+exec go -C "$root" run -buildvcs=false ./cmd/snesds "$@"

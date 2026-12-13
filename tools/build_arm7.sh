@@ -1,0 +1,48 @@
+#!/bin/sh
+# Build the retail ARM7 program in build/arm7-stock (build/arm7 for SNESDS_STOCK_RAM=0).
+# Run from the game's folder with SNESDS_RUNTIME set (snesds/tools/env.sh).
+# Extra defines via SNESDS_ARM7_CFLAGS (test builds: -DSNESDS_ARM7_BENCH, -DSNESDS_ARM7_DSPLOG).
+# The SPC700 hot loop is ARM. It shares ARM7 local memory with 64 KB of ARAM,
+# the DSP and the live wait loop. Cold code and libraries run from main RAM.
+set -e
+S=$(cd "$(dirname "$0")/.." && pwd)  # snesds/
+SNESDS_ROOT=$S; . "$S/tools/env.sh" >/dev/null
+: "${SNESDS_RUNTIME:?set SNESDS_RUNTIME to the snesrecomp-go runtime/ folder}"
+O=build/arm7
+if [ "$SNESDS_STOCK_RAM" = 1 ]; then O=build/arm7-stock; fi
+SNESDS_ARM7_CFLAGS="${SNESDS_ARM7_CFLAGS:-} -DSNESDS_STOCK_RAM=$SNESDS_STOCK_RAM"
+STOCK_LINK="-Wl,--defsym=snesds_stock_ram=$SNESDS_STOCK_RAM"
+# The ARM9 trace reads the DSP starvation counter written by ARM7. Forward
+# only the shared switch, leaving sampler and ARM9-specific options alone.
+case " ${SNESDS_CFLAGS:-} " in
+    *" -DSNESDS_HW_TRACE=1 "*|*" -DSNESDS_HW_TRACE "*)
+        SNESDS_ARM7_CFLAGS="${SNESDS_ARM7_CFLAGS:-} -DSNESDS_HW_TRACE=1" ;;
+esac
+mkdir -p $O
+SNES=$SNESDS_RUNTIME/src/snes
+F="-mcpu=arm7tdmi -O2 -std=gnu11 -ffunction-sections -fdata-sections -Wall -Wno-unused-function
+   -specs=$BLOCKSDS/sys/crts/ds_arm7.specs -D__NDS__ -D__BLOCKSDS__ -DARM7 $SNESDS_SPC_DEFS $SNESDS_ARM7_CFLAGS
+   -I$BLOCKSDS/libs/libnds/include -I$S/include -I$S/arm7 -I$SNES -I$SNESDS_RUNTIME/include"
+# The game entry lives in main RAM. The timing probe also needs local code.
+entry=${SNESDS_ARM7_ENTRY:-$S/arm7/main.c}
+entry_obj="$O/main.o"
+if [ -n "${SNESDS_ARM7_ENTRY:-}" ]; then entry_obj="$O/probe.o"; fi
+arm-none-eabi-gcc $F -mthumb -c "$entry" -o "$entry_obj"
+arm-none-eabi-gcc $F -mthumb -c $S/arm7/dsp7.c -o $O/dsp7.o
+arm-none-eabi-gcc $F -marm $SPC7_OPT -c $S/arm7/spc7.c -o $O/spc7.o
+# The specs file links with $BLOCKSDS/sys/crts/ds_arm7.ld: point it at our copy ($S/arm7/arm7.ld).
+mkdir -p $O/sdk/sys/crts
+cp $S/arm7/arm7.ld $O/sdk/sys/crts/ds_arm7.ld
+ln -sf $BLOCKSDS/sys/crts/ds_arm7_crt0.o $O/sdk/sys/crts/ds_arm7_crt0.o
+BLOCKSDS=$PWD/$O/sdk arm-none-eabi-gcc $F -mthumb -o $O/arm7.elf "$entry_obj" $O/dsp7.o $O/spc7.o \
+  -L$BLOCKSDS/libs/libnds/lib $STOCK_LINK -Wl,--gc-sections -Wl,-Map,$O/arm7.map -Wl,--start-group -lnds7 -lc -Wl,--end-group
+# An idle loop in main RAM can starve ARM9 even when the queue is empty.
+if [ -z "${SNESDS_ARM7_ENTRY:-}" ]; then
+    arm-none-eabi-nm "$O/arm7.elf" | awk '
+        $3=="WaitForAudio" && $1~/^03(7f[89a-f]|80)/ { localcode=1 }
+        END { exit !localcode }' || {
+        echo "ARM7 live audio wait must run from local memory" >&2
+        exit 1
+    }
+fi
+arm-none-eabi-size $O/arm7.elf

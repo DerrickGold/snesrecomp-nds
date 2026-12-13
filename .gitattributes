@@ -1,0 +1,2 @@
+# Patch context lines use a mandatory leading space, including empty lines.
+*.patch text eol=lf -whitespace

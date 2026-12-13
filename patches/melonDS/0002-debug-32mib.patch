@@ -1,0 +1,622 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9e4f2fccf276063b8814220b2fa6e02d2ccc59a7..22d59ffff5f4d4f0c80118111371bd40f8055bdf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -111,7 +111,7 @@ if (BUILD_QT_SDL)
+     add_subdirectory(src/frontend/qt_sdl)
+ endif()
+ 
+-option(BUILD_BIGRAM_RUNNER "Build the SDL3 command-line DS timing runner" OFF)
++option(BUILD_BIGRAM_RUNNER "Build the stock and expanded-memory SDL3 DS timing runners" OFF)
+ if (BUILD_BIGRAM_RUNNER)
+     add_subdirectory(tools/bigram_runner)
+ endif()
+diff --git a/src/ARMJIT_Memory.cpp b/src/ARMJIT_Memory.cpp
+index c64bad1fb762dceb06c1ae2b751fa5728fb46658..13d9990a23219df38b9fa2513a15cc8c9a6fb215 100644
+--- a/src/ARMJIT_Memory.cpp
++++ b/src/ARMJIT_Memory.cpp
+@@ -1046,9 +1046,17 @@ bool ARMJIT_Memory::GetMirrorLocation(int region, u32 num, u32 addr, u32& memory
+         }
+         return false;
+     case memregion_MainRAM:
+-        mirrorStart = addr & ~NDS.MainRAMMask;
+-        mirrorSize = NDS.MainRAMMask + 1;
++    {
++        // RAM over 16 MB is only contiguous in the ARM9 0x0C000000 window; every other
++        // window is 16 MB of address space and shows the first 16 MB.
++        u32 size = NDS.MainRAMMask + 1;
++        bool extWindow = num == 0 && addr >= 0x0C000000 && addr < 0x10000000;
++        if (!extWindow && size > 0x1000000)
++            size = 0x1000000;
++        mirrorStart = addr & ~(size - 1);
++        mirrorSize = size;
+         return true;
++    }
+     case memregion_BIOS9:
+         if (num == 0)
+         {
+@@ -1290,7 +1298,10 @@ int ARMJIT_Memory::ClassifyAddress9(u32 addr) const noexcept
+         case 0x06000000:
+             return memregion_VRAM;
+         case 0x0C000000:
+-            return (NDS.ConsoleType==1) ? memregion_MainRAM : memregion_Other;
++        case 0x0D000000:
++        case 0x0E000000:
++        case 0x0F000000:
++            return NDS.IsExtMainRAM(addr) ? memregion_MainRAM : memregion_Other;
+         default:
+             return memregion_Other;
+         }
+diff --git a/src/Args.h b/src/Args.h
+index d77256b2b0da7db9e9ef1dc7ccd8421bc096efc0..c4d77c2d4692542bcb0cbae6ff88148fd989b49b 100644
+--- a/src/Args.h
++++ b/src/Args.h
+@@ -117,6 +117,13 @@ struct NDSArgs
+     /// Defaults to the software renderer.
+     /// Can be changed later at any time.
+     std::unique_ptr<melonDS::Renderer> Renderer = nullptr;
++
++    /// Main RAM size of a debug unit, in bytes: 0 (retail), 4, 8, 16 or 32 MB.
++    /// DS mode: the whole RAM is visible at 0x02000000 (first 16 MB, mirrored if smaller),
++    /// and RAM over 16 MB is also contiguous at 0x0C000000. That window is not real DS hardware.
++    /// DSi mode: 32 MB is the TWL debugger; SCFG_EXT RAM size 3 selects it.
++    /// Homebrew that uses the 4 MB 0x02400000 uncached mirror breaks with sizes over 4 MB.
++    u32 MainRAMSize = 0;
+ };
+ 
+ /// Arguments to pass into the DSi constructor.
+diff --git a/src/DSi.cpp b/src/DSi.cpp
+index 86dea3af0232bd29a8c7b950c1d707b86d1cfbb8..f9bfbf2ce2ac23efa214912797fcccd3e948743b 100644
+--- a/src/DSi.cpp
++++ b/src/DSi.cpp
+@@ -1376,10 +1376,13 @@ void DSi::ApplyNewRAMSize(u32 size)
+         Log(LogLevel::Debug, "RAM: 4MB\n");
+         break;
+     case 2:
+-    case 3: // TODO: debug console w/ 32MB?
+         MainRAMMask = 0xFFFFFF;
+         Log(LogLevel::Debug, "RAM: 16MB\n");
+         break;
++    case 3: // 32 MB on a debugger (MainRAMSize), 16 MB on retail units
++        MainRAMMask = (MainRAMSizeOverride > 0x1000000) ? (MainRAMSizeOverride - 1) : 0xFFFFFF;
++        Log(LogLevel::Debug, "RAM: %dMB\n", (MainRAMMask + 1) >> 20);
++        break;
+     }
+ 
+     // mirror the RAM size setting to the ARM7 register
+@@ -1931,6 +1934,17 @@ bool DSi::ARM9GetMemRegion(u32 addr, bool write, MemRegion* region)
+         region->Mem = MainRAM;
+         region->Mask = MainRAMMask;
+         return true;
++
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++        {
++            region->Mem = MainRAM;
++            region->Mask = MainRAMMask;
++            return true;
++        }
++        break;
+     }
+ 
+     if ((addr & 0xFFFF0000) == 0xFFFF0000 && !write)
+diff --git a/src/MemConstants.h b/src/MemConstants.h
+index ce9b6facb4994cb4bf2f6f6118ab1f45ac260e23..08a27e7b485e41493935254213d852d18cb6dc25 100644
+--- a/src/MemConstants.h
++++ b/src/MemConstants.h
+@@ -23,7 +23,10 @@
+ 
+ namespace melonDS
+ {
+-constexpr u32 MainRAMMaxSize = 0x1000000;
++// 32 MB: the TWL debugger's main RAM. Retail units use the low 4 MB (DS) or 16 MB (DSi).
++// Raising this to 0x4000000 (64 MB, the most the 0x0C-0x0F window can hold) only costs memory
++// in the JIT block lookup table (MainRAMMaxSize * 4 bytes).
++constexpr u32 MainRAMMaxSize = 0x2000000;
+ constexpr u32 SharedWRAMSize = 0x8000;
+ constexpr u32 ARM7WRAMSize = 0x10000;
+ constexpr u32 NWRAMSize = 0x40000;
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index aef6517ed73e495a413bab1f4228ae1c1bfade4d..e7c5d676fd370f8a1a2150476841bb8409e537ce 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -130,6 +130,14 @@ NDS::NDS(NDSArgs&& args, int type, void* userdata) noexcept :
+     RegisterEventFuncs(Event_Sqrt, this, {MakeEventThunk(NDS, SqrtDone)});
+ 
+     MainRAM = JIT.Memory.GetMainRAM();
++    if (args.MainRAMSize)
++    {
++        u32 s = args.MainRAMSize;
++        if (s >= 0x400000 && s <= MainRAMMaxSize && (s & (s - 1)) == 0)
++            MainRAMSizeOverride = s;
++        else
++            Log(LogLevel::Error, "Main RAM size %08X is not 4, 8, 16 or 32 MB; using the retail size\n", s);
++    }
+     SharedWRAM = JIT.Memory.GetSharedWRAM();
+     ARM7WRAM = JIT.Memory.GetARM7WRAM();
+ }
+@@ -263,6 +271,8 @@ void NDS::InitTimings()
+     SetARM9RegionTimings(0x05000, 0x06000,  Mem9_Pal,     16, 1, 1); // palette
+     SetARM9RegionTimings(0x06000, 0x07000,  Mem9_VRAM,    16, 1, 1); // VRAM
+     SetARM9RegionTimings(0x07000, 0x08000,  Mem9_OAM,     32, 1, 1); // OAM
++    if (MainRAMSizeOverride > 0x1000000)
++        SetARM9RegionTimings(0x0C000, 0x0C000 + (MainRAMSizeOverride >> 12), Mem9_MainRAM, 16, 8, 1); // debug main RAM window
+ 
+     // ARM7
+ 
+@@ -385,6 +395,12 @@ void NDS::SetupDirectBoot()
+     ARM9.CP15Write(0x671, 0x027FF017);
+     ARM9.CP15Write(0x910, 0x0300000A);
+     ARM9.CP15Write(0x911, 0x00000020);
++
++    // Debug RAM sizes over 8 MB: libnds reads the boot block at the top of the 16 MB window
++    // (0x02FFF000, e.g. __NDSHeader at 0x02FFFE00), which only aliases 0x027FF000 with 4 or
++    // 8 MB of RAM. Copy it there too. Runs before the cart's direct boot writes argv.
++    if (ConsoleType == 0 && MainRAMMask > 0x7FFFFF)
++        memcpy(&MainRAM[0x02FFF000 & MainRAMMask], &MainRAM[0x027FF000 & MainRAMMask], 0x1000);
+ }
+ 
+ void NDS::SetupDirectBoot(const std::string& romname)
+@@ -457,7 +473,7 @@ void NDS::Reset()
+     else
+     {
+         ARM9ClockShift = 1;
+-        MainRAMMask = 0x3FFFFF;
++        MainRAMMask = MainRAMSizeOverride ? (MainRAMSizeOverride - 1) : 0x3FFFFF;
+     }
+     // has to be called before InitTimings
+     // otherwise some PU settings are completely
+@@ -648,7 +664,8 @@ bool NDS::DoSavestate(Savestate* file)
+         }
+     }
+ 
+-    file->VarArray(MainRAM, MainRAMMaxSize);
++    // 16 MB unless the RAM is bigger, so retail savestates keep their layout
++    file->VarArray(MainRAM, MainRAMSizeOverride > 0x1000000 ? MainRAMSizeOverride : 0x1000000);
+     file->VarArray(SharedWRAM, SharedWRAMSize);
+     file->VarArray(ARM7WRAM, ARM7WRAMSize);
+ 
+@@ -1997,6 +2014,14 @@ u8 NDS::ARM9Read8(u32 addr)
+     case 0x02000000:
+         return *(u8*)&MainRAM[addr & MainRAMMask];
+ 
++    case 0x0C000000:
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++            return *(u8*)&MainRAM[addr & MainRAMMask];
++        break;
++
+     case 0x03000000:
+         if (SWRAM_ARM9.Mem)
+         {
+@@ -2059,6 +2084,14 @@ u16 NDS::ARM9Read16(u32 addr)
+     case 0x02000000:
+         return *(u16*)&MainRAM[addr & MainRAMMask];
+ 
++    case 0x0C000000:
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++            return *(u16*)&MainRAM[addr & MainRAMMask];
++        break;
++
+     case 0x03000000:
+         if (SWRAM_ARM9.Mem)
+         {
+@@ -2120,6 +2153,14 @@ u32 NDS::ARM9Read32(u32 addr)
+     case 0x02000000:
+         return *(u32*)&MainRAM[addr & MainRAMMask];
+ 
++    case 0x0C000000:
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++            return *(u32*)&MainRAM[addr & MainRAMMask];
++        break;
++
+     case 0x03000000:
+         if (SWRAM_ARM9.Mem)
+         {
+@@ -2178,6 +2219,18 @@ void NDS::ARM9Write8(u32 addr, u8 val)
+         *(u8*)&MainRAM[addr & MainRAMMask] = val;
+         return;
+ 
++    case 0x0C000000:
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++        {
++            JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
++            *(u8*)&MainRAM[addr & MainRAMMask] = val;
++            return;
++        }
++        break;
++
+     case 0x03000000:
+         if (SWRAM_ARM9.Mem)
+         {
+@@ -2219,6 +2272,18 @@ void NDS::ARM9Write16(u32 addr, u16 val)
+         *(u16*)&MainRAM[addr & MainRAMMask] = val;
+         return;
+ 
++    case 0x0C000000:
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++        {
++            JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
++            *(u16*)&MainRAM[addr & MainRAMMask] = val;
++            return;
++        }
++        break;
++
+     case 0x03000000:
+         if (SWRAM_ARM9.Mem)
+         {
+@@ -2279,6 +2344,18 @@ void NDS::ARM9Write32(u32 addr, u32 val)
+         *(u32*)&MainRAM[addr & MainRAMMask] = val;
+         return ;
+ 
++    case 0x0C000000:
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++        {
++            JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_MainRAM>(addr);
++            *(u32*)&MainRAM[addr & MainRAMMask] = val;
++            return;
++        }
++        break;
++
+     case 0x03000000:
+         if (SWRAM_ARM9.Mem)
+         {
+@@ -2340,6 +2417,18 @@ bool NDS::ARM9GetMemRegion(u32 addr, bool write, MemRegion* region)
+         region->Mask = MainRAMMask;
+         return true;
+ 
++    case 0x0C000000:
++    case 0x0D000000:
++    case 0x0E000000:
++    case 0x0F000000:
++        if (IsExtMainRAM(addr))
++        {
++            region->Mem = MainRAM;
++            region->Mask = MainRAMMask;
++            return true;
++        }
++        break;
++
+     case 0x03000000:
+         if (SWRAM_ARM9.Mem)
+         {
+diff --git a/src/NDS.h b/src/NDS.h
+index 729706bd9aa624b0e08aa9a0db47e2f9deceed2a..434ddf5e978f3b8239973b244c247be1d1020f6f 100644
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -303,7 +303,18 @@ public: // TODO: Encapsulate the rest of these members
+     u8* MainRAM;
+     u32 MainRAMMask;
+ 
+-    const u32 MainRAMMaxSize = 0x1000000;
++    // Debug-unit main RAM size in bytes, or 0 for the console's retail size. See NDSArgs::MainRAMSize.
++    u32 MainRAMSizeOverride = 0;
++
++    // True for ARM9 addresses in the 0x0C000000 main RAM window: present on DSi (mirroring like
++    // 0x02000000), and in DS mode only when the RAM is larger than 16 MB. The window is the RAM
++    // size or 16 MB, whichever is larger, so 32 MB of RAM is contiguous at 0x0C000000-0x0DFFFFFF.
++    bool IsExtMainRAM(u32 addr) const noexcept
++    {
++        if (ConsoleType != 1 && MainRAMSizeOverride <= 0x1000000) return false;
++        u32 window = (MainRAMMask + 1) > 0x1000000 ? (MainRAMMask + 1) : 0x1000000;
++        return (addr - 0x0C000000) < window;
++    }
+ 
+     const u32 SharedWRAMSize = 0x8000;
+     u8* SharedWRAM;
+diff --git a/tools/bigram_runner/CMakeLists.txt b/tools/bigram_runner/CMakeLists.txt
+index 17094b850b661209b9d6346a7e37ea803ec1303d..09444f42b0ec78e95137f4b64b49c1aa28e5b5a3 100644
+--- a/tools/bigram_runner/CMakeLists.txt
++++ b/tools/bigram_runner/CMakeLists.txt
+@@ -1,8 +1,11 @@
+ find_package(PkgConfig REQUIRED)
+ pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+-add_executable(melonds-stock main.cpp platform.cpp)
+-target_include_directories(melonds-stock PRIVATE ${CMAKE_SOURCE_DIR}/src)
+-target_link_libraries(melonds-stock PRIVATE core PkgConfig::SDL3)
++foreach(runner IN ITEMS melonds-bigram melonds-stock)
++    add_executable(${runner} main.cpp platform.cpp)
++    target_include_directories(${runner} PRIVATE ${CMAKE_SOURCE_DIR}/src)
++    target_link_libraries(${runner} PRIVATE core PkgConfig::SDL3)
++endforeach()
++target_compile_definitions(melonds-stock PRIVATE STOCK_RUNNER)
+ 
+ add_executable(arm9-cache-test EXCLUDE_FROM_ALL cache_test.cpp)
+ target_include_directories(arm9-cache-test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+diff --git a/tools/bigram_runner/cmd/mkrom/main.go b/tools/bigram_runner/cmd/mkrom/main.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8eb5d982ef5da24e8ed619adb9b224e6045a1fd
+--- /dev/null
++++ b/tools/bigram_runner/cmd/mkrom/main.go
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Command mkrom builds the synthetic memory probe using an ARM9 flat binary.
++package main
++
++import (
++	"encoding/binary"
++	"fmt"
++	"os"
++)
++
++func cartridge(code []byte) []byte {
++	// Align the ARM9 image to words and the ARM7 image to sectors.
++	const arm9 = 0x200
++	length := (len(code) + 3) &^ 3
++	arm7 := (arm9 + length + 511) &^ 511
++	used := arm7 + 4
++	size := 128 << 10
++	for size < used {
++		size *= 2
++	}
++	out := make([]byte, size)
++	copy(out, "BIGRAMPROBE\x00####00")
++	word := func(off, val int) { binary.LittleEndian.PutUint32(out[off:], uint32(val)) }
++	word(0x20, arm9)
++	word(0x24, 0x02000000)
++	word(0x28, 0x02000000)
++	word(0x2c, length)
++	word(0x30, arm7)
++	word(0x34, 0x037f8000)
++	word(0x38, 0x037f8000)
++	word(0x3c, 4)
++	word(0x60, 0x00586000)
++	word(0x80, used)
++	word(0x84, 0x4000)
++	binary.LittleEndian.PutUint16(out[0x15c:], 0xcf56)
++	crc := uint16(0xffff)
++	for _, b := range out[:0x15e] {
++		crc ^= uint16(b)
++		for range 8 {
++			if crc&1 != 0 {
++				crc = (crc >> 1) ^ 0xa001
++			} else {
++				crc >>= 1
++			}
++		}
++	}
++	binary.LittleEndian.PutUint16(out[0x15e:], crc)
++	copy(out[arm9:], code)
++	word(arm7, 0xeafffffe) // ARM7 idles in local memory.
++	return out
++}
++func run(args []string) error {
++	if len(args) != 2 {
++		return fmt.Errorf("usage: mkrom ARM9.bin OUT.nds")
++	}
++	code, err := os.ReadFile(args[0])
++	if err != nil {
++		return err
++	}
++	if len(code) == 0 || len(code) >= 1<<20 {
++		return fmt.Errorf("invalid probe size %d", len(code))
++	}
++	image := cartridge(code)
++	if err = os.WriteFile(args[1], image, 0644); err != nil {
++		return err
++	}
++	fmt.Printf("%s: ARM9 %d bytes, ROM %d bytes\n", args[1], (len(code)+3)&^3, len(image))
++	return nil
++}
++func main() {
++	if err := run(os.Args[1:]); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(1)
++	}
++}
+diff --git a/tools/bigram_runner/cmd/mkrom/main_test.go b/tools/bigram_runner/cmd/mkrom/main_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a441205e698f16ae949b7d4c25cb82b3049297e7
+--- /dev/null
++++ b/tools/bigram_runner/cmd/mkrom/main_test.go
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package main
++
++import (
++	"encoding/binary"
++	"testing"
++)
++
++func TestHeader(t *testing.T) {
++	rom := cartridge(make([]byte, 513))
++	word := func(off int) uint32 { return binary.LittleEndian.Uint32(rom[off:]) }
++	if len(rom) != 131072 || word(0x2c) != 516 || word(0x30) != 1536 || word(0x80) != 1540 || word(1536) != 0xeafffffe {
++		t.Fatal("invalid memory probe layout")
++	}
++}
+diff --git a/tools/bigram_runner/main.cpp b/tools/bigram_runner/main.cpp
+index 02163cca1bd812b227e09676009c3a0305315f2e..0f34192ca70f6627c83177bc6492c65793b80a4e 100644
+--- a/tools/bigram_runner/main.cpp
++++ b/tools/bigram_runner/main.cpp
+@@ -40,9 +40,13 @@ using namespace melonDS;
+ namespace
+ {
+ 
++#ifdef STOCK_RUNNER
+ #define RUNNER_NAME "melonds-stock"
+ #define RAM_OPTIONS "0|4"
+-
++#else
++#define RUNNER_NAME "melonds-bigram"
++#define RAM_OPTIONS "0|4|8|16|32"
++#endif
+ 
+ struct Dump { u32 addr; u32 len; std::string file; };
+ struct Expect { u32 addr; u32 value; };
+@@ -50,8 +54,11 @@ struct Expect { u32 addr; u32 value; };
+ struct Options
+ {
+     std::string rom;
++#ifdef STOCK_RUNNER
+     u32 ram_mb = 0;
+-
++#else
++    u32 ram_mb = 32;
++#endif
+     std::string cache = "off";
+     bool customCosts = false;
+     u32 instructionPercent = 100, readPercent = 100, writebackPercent = 100;
+@@ -202,7 +209,11 @@ Options ParseArgs(int argc, char** argv)
+     }
+     if (o.rom.empty()) Usage("no ROM given");
+     if (o.headless && o.frames == 0) Usage("--headless needs --frames N");
+-    if (o.ram_mb != 0 && o.ram_mb != 4) Usage("the stock runner uses 4 MiB");
++    if (o.ram_mb != 0 && o.ram_mb != 4 && o.ram_mb != 8 && o.ram_mb != 16 && o.ram_mb != 32)
++        Usage("--ram must be 0 (retail), 4, 8, 16 or 32");
++#ifdef STOCK_RUNNER
++    if (o.ram_mb != 0 && o.ram_mb != 4) Usage("use melonds-bigram for expanded RAM");
++#endif
+     if (o.cache != "off" && o.cache != "report" && o.cache != "timed")
+         Usage("--arm9-cache expects off, report or timed");
+     if (o.customCosts && o.cache != "timed") Usage("--arm9-costs needs --arm9-cache timed");
+@@ -216,7 +227,7 @@ Options ParseArgs(int argc, char** argv)
+     if (o.guestPC && o.cache == "off") Usage("--guest-frame-pc needs --arm9-cache report or timed");
+     if (o.guestPC && o.guestCsv == o.cacheCsv) Usage("choose different guest and display CSV files");
+     if (o.counter && ((o.cacheCsv.empty() && o.guestCsv.empty()) || (o.counter & 3) ||
+-        (o.counter >> 24) != 2))
++        !((o.counter >> 24) == 2 || (o.ram_mb == 32 && (o.counter >> 25) == 6))))
+         Usage("--cache-counter needs a CSV report and an aligned main RAM address");
+     if (o.scale < 1) o.scale = 1;
+     return o;
+@@ -286,6 +297,7 @@ int main(int argc, char** argv)
+     { std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 2; }
+ 
+     NDSArgs args;
++    args.MainRAMSize = opt.ram_mb << 20;
+     if (!opt.jit) args.JIT = std::nullopt;
+     // Cover the selected main RAM window, one bit per halfword.
+     std::vector<u8> cov_main;
+@@ -295,7 +307,7 @@ int main(int argc, char** argv)
+         const u32 ramBytes = (opt.ram_mb ? opt.ram_mb : 4u) << 20;
+         cov_main.assign(ramBytes / 16, 0);
+         melonDS::g_arm9_coverage = cov_main.data();
+-        melonDS::g_arm9_coverage_base = 0x02000000;
++        melonDS::g_arm9_coverage_base = opt.ram_mb == 32 ? 0x0C000000 : 0x02000000;
+         melonDS::g_arm9_coverage_size = ramBytes;
+     }
+     ARM9CacheTiming cache;
+@@ -391,7 +403,7 @@ int main(int argc, char** argv)
+         // hook or advancing the cache model would perturb the measurement.
+         constexpr u32 bytes = 128 * 1024;
+         const u32 start = opt.guestWram & nds->MainRAMMask;
+-        if (opt.guestWram && ((opt.guestWram >> 24 != 2)
++        if (opt.guestWram && ((opt.guestWram >> 24 != 2 && !nds->IsExtMainRAM(opt.guestWram))
+             || start > nds->MainRAMMask + 1u - bytes || (opt.guestWram >> 24 == 2 && opt.guestWram > 0x03000000u - bytes)))
+             Usage("--guest-wram must point at 128 KiB of contiguous main RAM");
+         guest.open(opt.guestCsv);
+diff --git a/tools/bigram_runner/probe/.gitignore b/tools/bigram_runner/probe/.gitignore
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ac63bf04e73162733d728d098aa9ec569cfa902
+--- /dev/null
++++ b/tools/bigram_runner/probe/.gitignore
+@@ -0,0 +1,3 @@
++arm9.elf
++arm9.bin
++*.nds
+diff --git a/tools/bigram_runner/probe/build.sh b/tools/bigram_runner/probe/build.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..621b4ddb399fd6678e7fcc5ac7b1169a30abe6c1
+--- /dev/null
++++ b/tools/bigram_runner/probe/build.sh
+@@ -0,0 +1,8 @@
++#!/bin/sh
++# Build a synthetic memory check with the same cross-compiler as the DS port.
++set -eu
++cd "$(dirname "$0")"
++arm-none-eabi-gcc -mcpu=arm946e-s+nofp -marm -O2 -fno-unwind-tables -fno-asynchronous-unwind-tables \
++    -ffreestanding -nostdlib -fno-builtin -Wl,-T,link9.ld -o arm9.elf start.S main9.c
++arm-none-eabi-objcopy -O binary arm9.elf arm9.bin
++GOWORK=off go run ../cmd/mkrom arm9.bin bigram-probe.nds
+diff --git a/tools/bigram_runner/probe/link9.ld b/tools/bigram_runner/probe/link9.ld
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2929241347a106dbc07f79980dcf472a054738b
+--- /dev/null
++++ b/tools/bigram_runner/probe/link9.ld
+@@ -0,0 +1,9 @@
++ENTRY(_start)
++SECTIONS
++{
++    . = 0x02000000;
++    .text : { *(.text._start) *(.text*) *(.rodata*) }
++    .data : { *(.data*) }
++    .bss : { *(.bss*) *(COMMON) }
++    /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) *(.ARM.attributes) *(.comment) }
++}
+diff --git a/tools/bigram_runner/probe/main9.c b/tools/bigram_runner/probe/main9.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..662c1b53e6c071a90e2611a1dd81e49953cd6aaa
+--- /dev/null
++++ b/tools/bigram_runner/probe/main9.c
+@@ -0,0 +1,39 @@
++// Big-RAM probe: proves main RAM is 32 MB contiguous at 0x0C000000 and that
++// 0x02000000 shows its first 16 MB. Results at 0x020FFF00 (visible in every mode):
++//   [0] 0x0B16DA7A when done   [1] mismatched words   [2] first bad address
++//   [3] 1 if 0x02 aliases the 0x0C window   [4] word read at 0x0E000000 (unmapped: 0)
++//   [5] MB tested
++// Screen: blue while testing, green on pass, red on fail.
++typedef unsigned int u32;
++typedef unsigned short u16;
++#define REG32(a) (*(volatile u32*)(a))
++#define REG16(a) (*(volatile u16*)(a))
++#define RES ((volatile u32*)0x020FFF00)
++#define PATTERN(a) ((a) ^ 0xA5A5A5A5u)
++
++static void backdrop(u16 bgr555)
++{
++    REG32(0x04000304) = 0x8003;   // POWCNT1: LCDs on, 2D engine A, A on top
++    REG32(0x04000000) = 0x10000;  // DISPCNT: graphics mode, no layers -> backdrop only
++    REG16(0x05000000) = bgr555;
++}
++
++void main9(void)
++{
++    backdrop(0x7C00);
++    RES[0] = 0;
++    const u32 lo = 0x0C100000, hi = 0x0E000000;  // skip the first MB: code + results
++    for (u32 a = lo; a < hi; a += 4)
++        *(volatile u32*)a = PATTERN(a);
++    u32 errs = 0, first = 0;
++    for (u32 a = lo; a < hi; a += 4)
++        if (*(volatile u32*)a != PATTERN(a)) { if (!errs) first = a; errs++; }
++    u32 alias = *(volatile u32*)0x02200000 == PATTERN(0x0C200000u);
++    RES[1] = errs;
++    RES[2] = first;
++    RES[3] = alias;
++    RES[4] = *(volatile u32*)0x0E000000;
++    RES[5] = (hi - lo) >> 20;
++    RES[0] = 0x0B16DA7A;
++    backdrop(errs == 0 && alias ? 0x03E0 : 0x001F);
++}
+diff --git a/tools/bigram_runner/probe/start.S b/tools/bigram_runner/probe/start.S
+new file mode 100644
+index 0000000000000000000000000000000000000000..66b17f7f62f4711e5778111582d88b66a2970935
+--- /dev/null
++++ b/tools/bigram_runner/probe/start.S
+@@ -0,0 +1,7 @@
++    .section .text._start, "ax"
++    .global _start
++    .arm
++_start:
++    ldr sp, =0x03003F00     @ DTCM (direct boot maps it at 0x03000000)
++    bl main9
++1:  b 1b

@@ -1,0 +1,3185 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d193d1e490c82ff13637b015b2e35101a7cf5ffe..9e4f2fccf276063b8814220b2fa6e02d2ccc59a7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -110,3 +110,8 @@ add_subdirectory(src)
+ if (BUILD_QT_SDL)
+     add_subdirectory(src/frontend/qt_sdl)
+ endif()
++
++option(BUILD_BIGRAM_RUNNER "Build the SDL3 command-line DS timing runner" OFF)
++if (BUILD_BIGRAM_RUNNER)
++    add_subdirectory(tools/bigram_runner)
++endif()
+diff --git a/src/ARM.cpp b/src/ARM.cpp
+index 3937a994fc7e0ea0f6349d79b7ac869290a3c5b2..e293d064d4d86a405f973c895c496bdc8706b2ba 100644
+--- a/src/ARM.cpp
++++ b/src/ARM.cpp
+@@ -22,6 +22,7 @@
+ #include "NDS.h"
+ #include "DSi.h"
+ #include "ARM.h"
++#include "ARM9CacheTiming.h"
+ #include "ARMInterpreter.h"
+ #include "AREngine.h"
+ #include "ARMJIT.h"
+@@ -31,6 +32,15 @@
+ 
+ namespace melonDS
+ {
++// bigram fork, runner --coverage: one bit per 2 bytes of ARM9 code executed by the
++// interpreter in [g_arm9_coverage_base, base + size).
++u8* g_arm9_coverage = nullptr;
++u32 g_arm9_coverage_base = 0, g_arm9_coverage_size = 0;
++static inline void MarkCoverage(u32 addr)
++{
++    const u32 a = addr - g_arm9_coverage_base;
++    if (a < g_arm9_coverage_size) g_arm9_coverage[a >> 4] |= (u8)(1u << ((a >> 1) & 7u));
++}
+ using Platform::Log;
+ using Platform::LogLevel;
+ 
+@@ -305,6 +315,9 @@ void ARMv5::JumpTo(u32 addr, bool restorecpsr)
+     //if (addr == 0x0201764C) printf("capture test %d: R1=%08X\n", R[6], R[1]);
+     //if (addr == 0x020175D8) printf("capture test %d: res=%08X\n", R[6], R[0]);
+ 
++    if (CacheTiming && CacheTiming->profile)
++        CacheTiming->profile->Jump((addr & 1) ? addr : (addr & ~3u), Cycles);
++
+     u32 oldregion = R[15] >> 24;
+     u32 newregion = addr >> 24;
+ 
+@@ -321,14 +334,14 @@ void ARMv5::JumpTo(u32 addr, bool restorecpsr)
+         // doesn't matter if we put garbage in the MSbs there
+         if (addr & 0x2)
+         {
+-            NextInstr[0] = CodeRead32(addr-2, true) >> 16;
++            NextInstr[0] = CodeRead32(addr-2, true, true) >> 16;
+             Cycles += CodeCycles;
+-            NextInstr[1] = CodeRead32(addr+2, false);
++            NextInstr[1] = CodeRead32(addr+2, false, true);
+             Cycles += CodeCycles;
+         }
+         else
+         {
+-            NextInstr[0] = CodeRead32(addr, true);
++            NextInstr[0] = CodeRead32(addr, true, true);
+             NextInstr[1] = NextInstr[0] >> 16;
+             Cycles += CodeCycles;
+         }
+@@ -350,6 +363,8 @@ void ARMv5::JumpTo(u32 addr, bool restorecpsr)
+         CPSR &= ~0x20;
+     }
+ 
++    if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Landed(Cycles);
++
+     if (!(PU_Map[addr>>12] & 0x04))
+     {
+         PrefetchAbort();
+@@ -657,6 +672,15 @@ void ARMv5::Execute()
+         else
+ #endif
+         {
++            if (CacheTiming && CacheTiming->boundaryPC)
++            {
++                const bool thumb = CPSR & 0x20;
++                const u32 pc = R[15] - (thumb ? 2u : 4u);
++                CacheTiming->BeforeInstruction(pc);
++                if (CacheTiming->profile)
++                    CacheTiming->profile->Begin(pc, thumb, NextInstr[0], R[14], R[13], CacheTiming->PendingCorrection());
++            }
++
+             if (CPSR & 0x20) // THUMB
+             {
+                 if constexpr (mode == CPUExecuteMode::InterpreterGDB)
+@@ -666,9 +690,15 @@ void ARMv5::Execute()
+                 R[15] += 2;
+                 CurInstr = NextInstr[0];
+                 NextInstr[0] = NextInstr[1];
+-                if (R[15] & 0x2) { NextInstr[1] >>= 16; CodeCycles = 0; }
+-                else             NextInstr[1] = CodeRead32(R[15], false);
++                if (R[15] & 0x2)
++                {
++                    NextInstr[1] >>= 16;
++                    CodeCycles = 0;
++                    if (CacheTiming) CacheTiming->ThumbHalf();
++                }
++                else             NextInstr[1] = CodeRead32(R[15], false, true);
+ 
++                if (g_arm9_coverage) MarkCoverage(R[15] - 4);
+                 // actually execute
+                 u32 icode = (CurInstr >> 6) & 0x3FF;
+                 ARMInterpreter::THUMBInstrTable[icode](this);
+@@ -684,6 +714,7 @@ void ARMv5::Execute()
+                 NextInstr[0] = NextInstr[1];
+                 NextInstr[1] = CodeRead32(R[15], false);
+ 
++                if (g_arm9_coverage) MarkCoverage(R[15] - 8);
+                 // actually execute
+                 if (CheckCondition(CurInstr >> 28))
+                 {
+@@ -695,9 +726,13 @@ void ARMv5::Execute()
+                     ARMInterpreter::A_BLX_IMM(this);
+                 }
+                 else
++                {
++                    if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Skipped();
+                     AddCycles_C();
++                }
+             }
+ 
++            if (CacheTiming) Cycles = CacheTiming->Finish(Cycles);
+             // TODO optimize this shit!!!
+             if (Halted)
+             {
+@@ -879,12 +914,12 @@ void ARMv5::FillPipeline()
+     {
+         if ((R[15] - 2) & 0x2)
+         {
+-            NextInstr[0] = CodeRead32(R[15] - 4, false) >> 16;
+-            NextInstr[1] = CodeRead32(R[15], false);
++            NextInstr[0] = CodeRead32(R[15] - 4, false, true) >> 16;
++            NextInstr[1] = CodeRead32(R[15], false, true);
+         }
+         else
+         {
+-            NextInstr[0] = CodeRead32(R[15] - 2, false);
++            NextInstr[0] = CodeRead32(R[15] - 2, false, true);
+             NextInstr[1] = NextInstr[0] >> 16;
+         }
+     }
+diff --git a/src/ARM.h b/src/ARM.h
+index 88f970bad276a085ff8f8e9042e6f1dc58273230..1cdc94c5754a6d90a3b20d7e3204e425ec3e75cd 100644
+--- a/src/ARM.h
++++ b/src/ARM.h
+@@ -252,7 +252,7 @@ public:
+     void Execute();
+ 
+     // all code accesses are forced nonseq 32bit
+-    u32 CodeRead32(u32 addr, bool branch);
++    u32 CodeRead32(u32 addr, bool branch, bool thumb = false);
+ 
+     void DataRead8(u32 addr, u32* val) override;
+     void DataRead16(u32 addr, u32* val) override;
+@@ -364,6 +364,9 @@ public:
+ 
+     u8* CurICacheLine;
+ 
++    // Optional observer owned by the interpreter runner.
++    class ARM9CacheTiming* CacheTiming = nullptr;
++
+     bool (*GetMemRegion)(u32 addr, bool write, MemRegion* region);
+ 
+ #ifdef GDBSTUB_ENABLED
+diff --git a/src/ARM9CacheTiming.h b/src/ARM9CacheTiming.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b55441e0b75a2420664e2cd4700714c8fc3cb1c
+--- /dev/null
++++ b/src/ARM9CacheTiming.h
+@@ -0,0 +1,210 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <algorithm>
++#include <functional>
++#include "types.h"
++#include "ARM9ExecutionProfile.h"
++
++namespace melonDS
++{
++// Optional ARM946 timing model. Tags affect cycle estimates only: all actual
++// reads and writes still go through the normal core, including DMA and MMIO.
++class ARM9CacheTiming
++{
++    struct Line
++    {
++        u32 tag = 1; // aligned addresses never have bit 0 set
++        u8 dirty = 0; // one bit per 16-byte half
++    };
++
++    template<unsigned Sets> struct Cache
++    {
++        Line lines[Sets][4]{};
++        u8 next[Sets]{};
++
++        Line* Find(u32 addr)
++        {
++            for (auto& line : lines[(addr >> 5) & (Sets - 1)])
++                if (line.tag == (addr & ~31u)) return &line;
++            return nullptr;
++        }
++
++        Line& ByIndex(u32 index)
++        {
++            return lines[(index >> 5) & (Sets - 1)][index >> 30];
++        }
++
++        Line& Victim(u32 addr, bool roundRobin, u32& rng)
++        {
++            const unsigned set = (addr >> 5) & (Sets - 1);
++            if (roundRobin) return lines[set][next[set]++ & 3];
++            for (auto& line : lines[set]) if (line.tag == 1) return line;
++            // Deterministic approximation, isolated from the emulator RNG.
++            rng ^= rng << 13;
++            rng ^= rng >> 17;
++            rng ^= rng << 5;
++            return lines[set][rng & 3];
++        }
++    };
++
++    Cache<64> code;
++    Cache<32> data;
++    u32 rng = 0x946E5;
++    s32 delta = 0;
++
++    void Clean(Line& line)
++    {
++        if (!line.dirty) return;
++        ++stats.writebacks;
++        const u32 cost = (line.dirty == 3 ? 32 : 20) * writebackPercent / 100;
++        delta += cost;
++        if (profile) profile->Writeback(cost);
++        line.dirty = 0;
++    }
++
++public:
++    struct Stats
++    {
++        u64 original = 0, estimated = 0;
++        u64 ifetch = 0, imiss = 0, read = 0, rmiss = 0, write = 0, wmiss = 0;
++        u64 writebacks = 0, maintenance = 0;
++    } stats;
++
++    // Independent diagnostic rates, as percentages of incremental costs.
++    // Keep tags, eviction, issue slots, uncached stores and CP15 operations.
++    // Configuration survives Reset() like the timing mode.
++    u32 instructionPercent = 100, readPercent = 100, writebackPercent = 100;
++    bool timed = false;
++    ARM9ExecutionProfile* profile = nullptr;
++    s32 PendingCorrection() const { return delta; }
++
++    // Optional host observer. The PC is the instruction about to execute,
++    // independent of the ARM/Thumb prefetch distance. Never issue a bus
++    // transaction or charge simulated cycles from this callback.
++    u32 boundaryPC = 0;
++    std::function<void()> onBoundary;
++
++    void BeforeInstruction(u32 pc)
++    {
++        if (pc == boundaryPC && onBoundary) onBoundary();
++    }
++
++    void Reset()
++    {
++        code = {};
++        data = {};
++        rng = 0x946E5;
++        delta = 0;
++        stats = {};
++    }
++
++    // Bus fills estimated from the 256-byte vs 16 KiB instruction sweeps.
++    // The normal interpreter already charged a fetch. Replace its cost.
++    void Fetch(u32 addr, s32 old, bool thumb, bool roundRobin)
++    {
++        ++stats.ifetch;
++        delta += 1 - old;
++        const bool miss = !code.Find(addr);
++        const u32 cost = miss ? (thumb ? 30 : 38) * instructionPercent / 100 : 0;
++        if (profile) profile->Fetch(addr, 1 - old, miss, cost);
++        if (miss)
++        {
++            ++stats.imiss;
++            code.Victim(addr, roundRobin, rng).tag = addr & ~31u;
++            delta += cost;
++        }
++    }
++
++    // A second Thumb instruction uses an already fetched halfword but
++    // still occupies an issue slot on ARM9.
++    void ThumbHalf() { ++delta; if (profile) profile->Half(); }
++
++    // Residual issue cost in the ITCM loop reading DTCM.
++    void DTCMLoad() { ++delta; if (profile) profile->LoadTCM(); }
++
++    void Access(u32 addr, bool store, bool sequential, u8 policy, s32 old, bool roundRobin)
++    {
++        if (!(policy & 0x10))
++        {
++            if (profile) profile->Memory(addr, ARM9ExecutionProfile::Uncached, store, sequential);
++            return;
++        }
++        Line* hit = data.Find(addr);
++        if (store)
++        {
++            ++stats.write;
++            if (!hit) ++stats.wmiss;
++            if (hit && (policy & 0x20))
++            {
++                if (profile) profile->Memory(addr, ARM9ExecutionProfile::Cached, true, sequential);
++                hit->dirty |= 1u << ((addr >> 4) & 1);
++                return;
++            }
++            // No write allocation. Model burst stores separately from
++            // isolated stores. No cache fill is charged to a write miss.
++            const s32 cost = sequential ? 4 : 14;
++            if (profile) profile->Memory(addr, ARM9ExecutionProfile::Cached, true, sequential, !hit, cost - old, cost);
++            delta += cost - old;
++            return;
++        }
++        ++stats.read;
++        const s32 adjustment = (sequential ? 1 : 2) - old;
++        const u32 fill = hit ? 0 : 38 * readPercent / 100;
++        if (profile) profile->Memory(addr, ARM9ExecutionProfile::Cached, false, sequential, !hit, adjustment, 0, fill);
++        delta += adjustment;
++        if (hit) return;
++        ++stats.rmiss;
++        auto& line = data.Victim(addr, roundRobin, rng);
++        Clean(line);
++        line.tag = addr & ~31u;
++        delta += fill;
++    }
++
++    void Maintain(u32 id, u32 value)
++    {
++        if (profile) profile->Invalidate(id, value);
++        switch (id)
++        {
++        case 0x750: code = {}; break;
++        case 0x751: if (auto* line = code.Find(value)) *line = {}; break;
++        case 0x752: code.ByIndex(value) = {}; break;
++        case 0x760: data = {}; break;
++        case 0x770: code = {}; data = {}; break;
++        case 0x7A0: case 0x7E0:
++            for (auto& set : data.lines)
++                for (auto& line : set)
++                {
++                    Clean(line);
++                    if (id == 0x7E0) line = {};
++                }
++            break;
++        case 0x761: case 0x762: case 0x7A1: case 0x7A2: case 0x7E1: case 0x7E2:
++        {
++            if (profile) profile->Sweep();
++            delta += 4; // per-line CP15 clean/invalidate sweep
++            auto* line = (id & 1) ? data.Find(value) : &data.ByIndex(value);
++            if (line)
++            {
++                if (id & 0x80) Clean(*line);
++                if (id & 0x40) *line = {};
++            }
++            break;
++        }
++        default: return;
++        }
++        ++stats.maintenance;
++    }
++
++    s32 Finish(s32 cycles)
++    {
++        // Keep interpreter overlap rules and account for the incremental
++        // bus cost once, including any pipeline refill on a taken branch.
++        const s32 predicted = std::max(1, cycles + delta);
++        if (profile) profile->Finish(cycles, predicted, delta);
++        stats.original += cycles;
++        stats.estimated += predicted;
++        delta = 0;
++        return timed ? predicted : cycles;
++    }
++};
++}
+diff --git a/src/ARM9ExecutionProfile.h b/src/ARM9ExecutionProfile.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7214a31337494f537b41a208890c63098531eff1
+--- /dev/null
++++ b/src/ARM9ExecutionProfile.h
+@@ -0,0 +1,267 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <unordered_map>
++#include "types.h"
++
++namespace melonDS
++{
++// Host-only observations. Never issue guest reads, change the replacement
++// RNG or add cycles. The low bit of an instruction address records Thumb.
++class ARM9ExecutionProfile
++{
++public:
++    struct Site
++    {
++        u64 steps = 0, skipped = 0, jumps = 0, switches = 0;
++        u64 cycles = 0, model = 0, reads = 0, stores = 0;
++        u64 fetches = 0, imiss = 0, rmiss = 0, wmiss = 0;
++        u64 ifill = 0, rfill = 0, wb = 0, maintain = 0, dtcm = 0, halves = 0, floor = 0;
++        s64 fetchAdjust = 0, readAdjust = 0, storeAdjust = 0, external = 0;
++        u64 refills = 0, targetFill = 0, targetMiss = 0;
++        u64 storeBus = 0, storesSeq = 0, readsSeq = 0;
++    };
++    struct Edge
++    {
++        u64 count = 0, refills = 0, targetMiss = 0, targetFill = 0;
++    };
++    struct Access
++    {
++        u64 reads = 0, stores = 0, rmiss = 0, wmiss = 0, storeBus = 0;
++    };
++    enum Kind : unsigned { Cached, Uncached, ITCM, DTCM };
++    struct Phase
++    {
++        std::unordered_map<u64, Site> sites;
++        std::unordered_map<u64, Edge> edges;
++        std::array<std::unordered_map<u64, Access>, 4> data;
++    };
++    // Exact physical byte offsets of DTCM transfers. One count per access,
++    // including each element of a load/store multiple. Keep the normal
++    // per-PC data table coarse to bound the number of keys.
++    struct Transfers { u64 reads = 0, stores = 0; };
++    std::array<Transfers, 16384> dtcmAccess{};
++    Phase frame, outside;
++    u64 entries = 0, returns = 0;
++    bool overflow = false;
++
++    // Compare the identical address stream in several independent four-way
++    // LRU tag sets. These start cold and do not drive the emulated CPU.
++    template<unsigned Sets> struct Shadow
++    {
++        std::array<std::array<u32, 4>, Sets> tags{};
++        u64 misses = 0;
++        void Touch(u32 addr, bool store = false)
++        {
++            const u32 key = (addr >> 5) + 1;
++            auto& ways = tags[(addr >> 5) & (Sets-1)];
++            if (ways[0] == key) return;
++            unsigned pos = 1;
++            while (pos < 4 && ways[pos] != key) ++pos;
++            if (pos == 4)
++            {
++                if (store) return; // no allocation on a write miss
++                ++misses;
++                pos = 3;
++            }
++            while (pos) { ways[pos] = ways[pos-1]; --pos; }
++            ways[0] = key;
++        }
++        void Invalidate(u32 addr)
++        {
++            auto& ways = tags[(addr >> 5) & (Sets-1)];
++            for (unsigned i = 0; i < 4; ++i)
++                if (ways[i] == (addr >> 5) + 1)
++                {
++                    for (; i < 3; ++i) ways[i] = ways[i+1];
++                    ways[3] = 0;
++                    break;
++                }
++        }
++    };
++    Shadow<64> i1;
++    Shadow<128> i2;
++    Shadow<256> i4;
++    Shadow<32> d1;
++    Shadow<64> d2;
++    Shadow<128> d4;
++    u64 indexedInvalidations = 0;
++
++    // Compare misses in the shared LRU shadows against a private shadow
++    // that sees only the selected code and the data accessed by that code.
++    u32 focusStart = 0, focusSize = 0;
++    u64 focusFetches = 0, focusReads = 0, focusStores = 0;
++    u64 sharedI = 0, sharedD = 0;
++    Shadow<64> privateI;
++    Shadow<32> privateD;
++
++    void Entry() { entering = true; }
++
++    void Begin(u32 pc, bool thumb, u32 instruction, u32 lr, u32 sp, s32 pending)
++    {
++        source = pc | (thumb ? 1u : 0u);
++        if (entering)
++        {
++            ++entries;
++            returning = lr;
++            savedSP = sp;
++            phase = &frame;
++            entering = false;
++        }
++        else if (phase == &frame && source == returning && sp == savedSP)
++        {
++            ++returns;
++            phase = &outside;
++        }
++        const u32 opcode = thumb ? instruction & 0xffffu : instruction;
++        site = &Get(phase->sites, (u64(source) << 32) | opcode, discard);
++        ++site->steps;
++        // A fetch caused by IRQ entry between two instructions may carry a
++        // correction over to Finish. Keep it out of the next branch's fills.
++        site->external += pending;
++    }
++
++    void Skipped() { if (site) ++site->skipped; }
++
++    void Jump(u32 target, s32 cycles)
++    {
++        if (!site) return;
++        ++site->jumps;
++        if ((source ^ target) & 1) ++site->switches;
++        edge = &Get(phase->edges, (u64(source) << 32) | target, discardEdge);
++        ++edge->count;
++        before = cycles + site->fetchAdjust;
++    }
++
++    void Landed(s32 cycles)
++    {
++        if (!edge) return;
++        // JumpTo charged the actual prefetch words. Replace their cacheable
++        // base cost exactly as Fetch does, excluding separately counted fills.
++        const s64 cost = cycles + site->fetchAdjust - before;
++        edge->refills += cost;
++        site->refills += cost;
++        edge = nullptr;
++    }
++
++    void Fetch(u32 addr, s32 adjust, bool miss, u32 fill)
++    {
++        const u64 previous = i1.misses;
++        i1.Touch(addr); i2.Touch(addr); i4.Touch(addr);
++        if (addr - focusStart < focusSize)
++        {
++            ++focusFetches;
++            sharedI += i1.misses - previous;
++            privateI.Touch(addr);
++        }
++        if (!site) return;
++        ++site->fetches;
++        site->fetchAdjust += adjust;
++        if (!miss) return;
++        ++site->imiss;
++        site->ifill += fill;
++        if (edge)
++        {
++            ++site->targetMiss;
++            ++edge->targetMiss;
++            site->targetFill += fill;
++            edge->targetFill += fill;
++        }
++    }
++
++    void Memory(u32 addr, Kind kind, bool store, bool seq = false,
++                bool miss = false, s32 adjust = 0, u32 bus = 0, u32 fill = 0)
++    {
++        if (kind == Cached)
++        {
++            const u64 previous = d1.misses;
++            d1.Touch(addr, store); d2.Touch(addr, store); d4.Touch(addr, store);
++            if (site && (source & ~1u) - focusStart < focusSize)
++            {
++                if (store) ++focusStores;
++                else ++focusReads;
++                sharedD += d1.misses - previous;
++                privateD.Touch(addr, store);
++            }
++        }
++        if (!site) return;
++        if (kind == DTCM)
++        {
++            auto& transfers = dtcmAccess[addr & 0x3fff];
++            if (store) ++transfers.stores;
++            else ++transfers.reads;
++        }
++        auto& a = Get(phase->data[kind], (u64(source) << 32) | (addr & ~255u), discardAccess);
++        if (store)
++        {
++            ++site->stores; ++a.stores;
++            site->wmiss += miss; a.wmiss += miss;
++            site->storeBus += bus; a.storeBus += bus;
++            site->storeAdjust += adjust;
++            site->storesSeq += seq;
++        }
++        else
++        {
++            ++site->reads; ++a.reads;
++            site->rmiss += miss; a.rmiss += miss;
++            site->readAdjust += adjust;
++            site->rfill += fill;
++            site->readsSeq += seq;
++        }
++    }
++
++    void Invalidate(u32 id, u32 addr)
++    {
++        // An index is not an address in a counterfactual cache. Flush the
++        // corresponding shadow conservatively and report when this happens.
++        switch (id)
++        {
++        case 0x751: i1.Invalidate(addr); i2.Invalidate(addr); i4.Invalidate(addr); privateI.Invalidate(addr); break;
++        case 0x761: case 0x7E1: d1.Invalidate(addr); d2.Invalidate(addr); d4.Invalidate(addr); privateD.Invalidate(addr); break;
++        case 0x752: ++indexedInvalidations; [[fallthrough]];
++        case 0x750: i1.tags = {}; i2.tags = {}; i4.tags = {}; privateI.tags = {}; break;
++        case 0x762: case 0x7E2: ++indexedInvalidations; [[fallthrough]];
++        case 0x760: case 0x7E0: d1.tags = {}; d2.tags = {}; d4.tags = {}; privateD.tags = {}; break;
++        case 0x770: Invalidate(0x750, 0); Invalidate(0x760, 0); break;
++        }
++    }
++
++    void Half() { if (site) ++site->halves; }
++    void LoadTCM() { if (site) ++site->dtcm; }
++    void Writeback(u32 cost) { if (site) site->wb += cost; }
++    void Sweep() { if (site) site->maintain += 4; }
++    void Finish(s32 cycles, s32 model, s32 delta)
++    {
++        if (!site) return;
++        site->cycles += cycles;
++        site->model += model;
++        site->floor += model - (cycles + delta);
++        site = nullptr;
++        edge = nullptr;
++    }
++
++private:
++    bool entering = false;
++    u32 returning = 0, savedSP = 0, source = 0;
++    s64 before = 0;
++    Phase* phase = &outside;
++    Site* site = nullptr;
++    Edge* edge = nullptr;
++    Site discard;
++    Edge discardEdge;
++    Access discardAccess;
++    std::size_t allocated = 0;
++
++    template<typename T>
++    T& Get(std::unordered_map<u64, T>& map, u64 key, T& fallback)
++    {
++        auto it = map.find(key);
++        if (it != map.end()) return it->second;
++        if (allocated >= 1000000) { overflow = true; return fallback; }
++        ++allocated;
++        return map.try_emplace(key).first->second;
++    }
++};
++}
+diff --git a/src/CP15.cpp b/src/CP15.cpp
+index 9fa0281b04292c74ca4f1443322569a093ff9d42..e232ea4bebb8273dcb8c1f16d03d5337f39a59e0 100644
+--- a/src/CP15.cpp
++++ b/src/CP15.cpp
+@@ -21,6 +21,7 @@
+ #include "NDS.h"
+ #include "DSi.h"
+ #include "ARM.h"
++#include "ARM9CacheTiming.h"
+ #include "Platform.h"
+ #include "ARMJIT_Memory.h"
+ #include "ARMJIT.h"
+@@ -41,6 +42,7 @@ const int kCodeCacheTiming = 3;//5;
+ 
+ void ARMv5::CP15Reset()
+ {
++    if (CacheTiming) CacheTiming->Reset();
+     CP15Control = 0x2078; // dunno
+ 
+     RNGSeed = 44203;
+@@ -96,6 +98,7 @@ void ARMv5::CP15DoSavestate(Savestate* file)
+ 
+     if (!file->Saving)
+     {
++        if (CacheTiming) CacheTiming->Reset();
+         UpdateDTCMSetting();
+         UpdateITCMSetting();
+         UpdatePURegions(true);
+@@ -441,6 +444,7 @@ void ARMv5::ICacheInvalidateAll()
+ 
+ void ARMv5::CP15Write(u32 id, u32 val)
+ {
++    if (CacheTiming) CacheTiming->Maintain(id, val);
+     //if(id!=0x704)printf("CP15 write op %03X %08X %08X\n", id, val, R[15]);
+ 
+     switch (id)
+@@ -781,7 +785,7 @@ u32 ARMv5::CP15Read(u32 id) const
+ // TCM are handled here.
+ // TODO: later on, handle PU, and maybe caches
+ 
+-u32 ARMv5::CodeRead32(u32 addr, bool branch)
++u32 ARMv5::CodeRead32(u32 addr, bool branch, bool thumb)
+ {
+     /*if (branch || (!(addr & 0xFFF)))
+     {
+@@ -809,6 +813,9 @@ u32 ARMv5::CodeRead32(u32 addr, bool branch)
+         //return *(u32*)&CurICacheLine[addr & 0x1C];
+     }
+ 
++    if (CacheTiming && (PU_Map[addr >> 12] & 0x40))
++        CacheTiming->Fetch(addr, CodeCycles, thumb, CP15Control & (1 << 14));
++
+     if (CodeMem.Mem) return *(u32*)&CodeMem.Mem[addr & CodeMem.Mask];
+ 
+     return BusRead32(addr);
+@@ -827,12 +834,15 @@ void ARMv5::DataRead8(u32 addr, u32* val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, false, false);
+         DataCycles = 1;
+         *val = *(u8*)&ITCM[addr & (ITCMPhysicalSize - 1)];
+         return;
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, false, false);
++        if (CacheTiming) CacheTiming->DTCMLoad();
+         DataCycles = 1;
+         *val = *(u8*)&DTCM[addr & (DTCMPhysicalSize - 1)];
+         return;
+@@ -840,6 +850,9 @@ void ARMv5::DataRead8(u32 addr, u32* val)
+ 
+     *val = BusRead8(addr);
+     DataCycles = MemTimings[addr >> 12][1];
++    if (CacheTiming)
++        CacheTiming->Access(addr, false, false, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][1], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::DataRead16(u32 addr, u32* val)
+@@ -856,12 +869,15 @@ void ARMv5::DataRead16(u32 addr, u32* val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, false, false);
+         DataCycles = 1;
+         *val = *(u16*)&ITCM[addr & (ITCMPhysicalSize - 1)];
+         return;
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, false, false);
++        if (CacheTiming) CacheTiming->DTCMLoad();
+         DataCycles = 1;
+         *val = *(u16*)&DTCM[addr & (DTCMPhysicalSize - 1)];
+         return;
+@@ -869,6 +885,9 @@ void ARMv5::DataRead16(u32 addr, u32* val)
+ 
+     *val = BusRead16(addr);
+     DataCycles = MemTimings[addr >> 12][1];
++    if (CacheTiming)
++        CacheTiming->Access(addr, false, false, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][1], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::DataRead32(u32 addr, u32* val)
+@@ -885,12 +904,15 @@ void ARMv5::DataRead32(u32 addr, u32* val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, false, false);
+         DataCycles = 1;
+         *val = *(u32*)&ITCM[addr & (ITCMPhysicalSize - 1)];
+         return;
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, false, false);
++        if (CacheTiming) CacheTiming->DTCMLoad();
+         DataCycles = 1;
+         *val = *(u32*)&DTCM[addr & (DTCMPhysicalSize - 1)];
+         return;
+@@ -898,6 +920,9 @@ void ARMv5::DataRead32(u32 addr, u32* val)
+ 
+     *val = BusRead32(addr);
+     DataCycles = MemTimings[addr >> 12][2];
++    if (CacheTiming)
++        CacheTiming->Access(addr, false, false, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][2], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::DataRead32S(u32 addr, u32* val)
+@@ -906,12 +931,14 @@ void ARMv5::DataRead32S(u32 addr, u32* val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, false, true);
+         DataCycles += 1;
+         *val = *(u32*)&ITCM[addr & (ITCMPhysicalSize - 1)];
+         return;
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, false, true);
+         DataCycles += 1;
+         *val = *(u32*)&DTCM[addr & (DTCMPhysicalSize - 1)];
+         return;
+@@ -919,6 +946,9 @@ void ARMv5::DataRead32S(u32 addr, u32* val)
+ 
+     *val = BusRead32(addr);
+     DataCycles += MemTimings[addr >> 12][3];
++    if (CacheTiming)
++        CacheTiming->Access(addr, false, true, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][3], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::DataWrite8(u32 addr, u8 val)
+@@ -933,6 +963,7 @@ void ARMv5::DataWrite8(u32 addr, u8 val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, true, false);
+         DataCycles = 1;
+         *(u8*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+         NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_ITCM>(addr);
+@@ -940,6 +971,7 @@ void ARMv5::DataWrite8(u32 addr, u8 val)
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, true, false);
+         DataCycles = 1;
+         *(u8*)&DTCM[addr & (DTCMPhysicalSize - 1)] = val;
+         return;
+@@ -947,6 +979,9 @@ void ARMv5::DataWrite8(u32 addr, u8 val)
+ 
+     BusWrite8(addr, val);
+     DataCycles = MemTimings[addr >> 12][1];
++    if (CacheTiming)
++        CacheTiming->Access(addr, true, false, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][1], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::DataWrite16(u32 addr, u16 val)
+@@ -963,6 +998,7 @@ void ARMv5::DataWrite16(u32 addr, u16 val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, true, false);
+         DataCycles = 1;
+         *(u16*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+         NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_ITCM>(addr);
+@@ -970,6 +1006,7 @@ void ARMv5::DataWrite16(u32 addr, u16 val)
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, true, false);
+         DataCycles = 1;
+         *(u16*)&DTCM[addr & (DTCMPhysicalSize - 1)] = val;
+         return;
+@@ -977,6 +1014,9 @@ void ARMv5::DataWrite16(u32 addr, u16 val)
+ 
+     BusWrite16(addr, val);
+     DataCycles = MemTimings[addr >> 12][1];
++    if (CacheTiming)
++        CacheTiming->Access(addr, true, false, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][1], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::DataWrite32(u32 addr, u32 val)
+@@ -993,6 +1033,7 @@ void ARMv5::DataWrite32(u32 addr, u32 val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, true, false);
+         DataCycles = 1;
+         *(u32*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+         NDS.JIT.CheckAndInvalidate<0, ARMJIT_Memory::memregion_ITCM>(addr);
+@@ -1000,6 +1041,7 @@ void ARMv5::DataWrite32(u32 addr, u32 val)
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, true, false);
+         DataCycles = 1;
+         *(u32*)&DTCM[addr & (DTCMPhysicalSize - 1)] = val;
+         return;
+@@ -1007,6 +1049,9 @@ void ARMv5::DataWrite32(u32 addr, u32 val)
+ 
+     BusWrite32(addr, val);
+     DataCycles = MemTimings[addr >> 12][2];
++    if (CacheTiming)
++        CacheTiming->Access(addr, true, false, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][2], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::DataWrite32S(u32 addr, u32 val)
+@@ -1015,6 +1060,7 @@ void ARMv5::DataWrite32S(u32 addr, u32 val)
+ 
+     if (addr < ITCMSize)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::ITCM, true, true);
+         DataCycles += 1;
+         *(u32*)&ITCM[addr & (ITCMPhysicalSize - 1)] = val;
+ #ifdef JIT_ENABLED
+@@ -1024,6 +1070,7 @@ void ARMv5::DataWrite32S(u32 addr, u32 val)
+     }
+     if ((addr & DTCMMask) == DTCMBase)
+     {
++        if (CacheTiming && CacheTiming->profile) CacheTiming->profile->Memory(addr, ARM9ExecutionProfile::DTCM, true, true);
+         DataCycles += 1;
+         *(u32*)&DTCM[addr & (DTCMPhysicalSize - 1)] = val;
+         return;
+@@ -1031,6 +1078,9 @@ void ARMv5::DataWrite32S(u32 addr, u32 val)
+ 
+     BusWrite32(addr, val);
+     DataCycles += MemTimings[addr >> 12][3];
++    if (CacheTiming)
++        CacheTiming->Access(addr, true, true, PU_Map[addr >> 12],
++                            MemTimings[addr >> 12][3], CP15Control & (1 << 14));
+ }
+ 
+ void ARMv5::GetCodeMemRegion(u32 addr, MemRegion* region)
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index cd88ec2fa079d40dae23aa1891ca0dc9f3003f94..aef6517ed73e495a413bab1f4228ae1c1bfade4d 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -1973,8 +1973,20 @@ return;
+ 
+ 
+ 
++// bigram fork, runner --romwatch: one bit per 4 KB page of [g_romwatch_base, base + size)
++// read by the ARM9 (CPU data reads and DMA both come through ARM9Read*), into the
++// current frame's row. Interpreter only: the JIT's fast memory bypasses these functions.
++u32* g_romwatch_row = nullptr;
++u32 g_romwatch_base = 0, g_romwatch_size = 0;
++static inline void MarkRomWatch(u32 addr)
++{
++    const u32 a = addr - g_romwatch_base;
++    if (a < g_romwatch_size) g_romwatch_row[a >> 17] |= 1u << ((a >> 12) & 31u);
++}
++
+ u8 NDS::ARM9Read8(u32 addr)
+ {
++    if (g_romwatch_row) MarkRomWatch(addr);
+     if ((addr & 0xFFFFF000) == 0xFFFF0000)
+     {
+         return *(u8*)&ARM9BIOS[addr & 0xFFF];
+@@ -2035,6 +2047,7 @@ u8 NDS::ARM9Read8(u32 addr)
+ u16 NDS::ARM9Read16(u32 addr)
+ {
+     addr &= ~0x1;
++    if (g_romwatch_row) MarkRomWatch(addr);
+ 
+     if ((addr & 0xFFFFF000) == 0xFFFF0000)
+     {
+@@ -2095,6 +2108,7 @@ u16 NDS::ARM9Read16(u32 addr)
+ u32 NDS::ARM9Read32(u32 addr)
+ {
+     addr &= ~0x3;
++    if (g_romwatch_row) MarkRomWatch(addr);
+ 
+     if ((addr & 0xFFFFF000) == 0xFFFF0000)
+     {
+diff --git a/tools/bigram_runner/CMakeLists.txt b/tools/bigram_runner/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..17094b850b661209b9d6346a7e37ea803ec1303d
+--- /dev/null
++++ b/tools/bigram_runner/CMakeLists.txt
+@@ -0,0 +1,8 @@
++find_package(PkgConfig REQUIRED)
++pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
++add_executable(melonds-stock main.cpp platform.cpp)
++target_include_directories(melonds-stock PRIVATE ${CMAKE_SOURCE_DIR}/src)
++target_link_libraries(melonds-stock PRIVATE core PkgConfig::SDL3)
++
++add_executable(arm9-cache-test EXCLUDE_FROM_ALL cache_test.cpp)
++target_include_directories(arm9-cache-test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+diff --git a/tools/bigram_runner/cache_test.cpp b/tools/bigram_runner/cache_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6643656dd50f028fb8594c57570ed7b75a959e72
+--- /dev/null
++++ b/tools/bigram_runner/cache_test.cpp
+@@ -0,0 +1,149 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "ARM9CacheTiming.h"
++#include <cstdio>
++
++#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "failed at %d: %s\n", __LINE__, #x); return 1; } } while (0)
++
++int main()
++{
++    using namespace melonDS;
++    ARM9CacheTiming c;
++    constexpr u32 a = 0x02000000;
++
++    unsigned calls = 0;
++    c.boundaryPC = a;
++    c.onBoundary = [&] { ++calls; };
++    c.BeforeInstruction(a + 2);
++    c.BeforeInstruction(a);
++    CHECK(calls == 1 && c.stats.ifetch == 0 && c.stats.estimated == 0);
++    c.onBoundary = {};
++    c.BeforeInstruction(a);
++    CHECK(calls == 1);
++
++    c.Fetch(a, 3, false, true);
++    CHECK(c.Finish(3) == 3 && c.stats.estimated == 39);
++    c.timed = true;
++    c.Fetch(a + 28, 3, false, true);
++    CHECK(c.Finish(3) == 1);
++    c.Maintain(0x751, a + 1);
++    c.Fetch(a, 1, true, true);
++    CHECK(c.Finish(1) == 31 && c.stats.imiss == 2);
++    c.ThumbHalf();
++    CHECK(c.Finish(0) == 1);
++
++    c.Reset();
++    CHECK(c.stats.ifetch == 0 && c.timed);
++    for (unsigned n = 0; n < 5; ++n) c.Fetch(a + 2048*n, 1, false, true);
++    c.Fetch(a, 1, false, true);
++    CHECK(c.stats.imiss == 6);
++
++    c.Reset();
++    auto access = [&](u32 addr, bool store) { c.Access(addr, store, false, 0x30, 2, true); };
++    c.Access(a, false, false, 0, 10, true);
++    CHECK(c.stats.read == 0 && c.Finish(10) == 10);
++    access(a, true);
++    access(a, false);
++    access(a + 16, false);
++    CHECK(c.stats.wmiss == 1 && c.stats.rmiss == 1);
++    access(a, true);
++    access(a + 20, true);
++    c.Maintain(0x7A1, a);
++    c.Maintain(0x7A1, a);
++    access(a, false);
++    CHECK(c.stats.writebacks == 1 && c.stats.rmiss == 1);
++    access(a, true);
++    c.Maintain(0x761, a);
++    access(a, false);
++    CHECK(c.stats.writebacks == 1 && c.stats.rmiss == 2);
++    access(a, true);
++    c.Maintain(0x7E2, 1u << 30);
++    access(a, false);
++    CHECK(c.stats.writebacks == 2 && c.stats.rmiss == 3);
++    access(a, true);
++    for (unsigned n = 1; n <= 4; ++n) access(a + 1024*n, false);
++    CHECK(c.stats.writebacks == 3);
++
++    // The observer follows a real refill without charging it twice.
++    c.Reset();
++    ARM9ExecutionProfile profile;
++    c.profile = &profile;
++    profile.Entry();
++    profile.Begin(a, true, 0xe001, a+0x101, 0x03000000, c.PendingCorrection());
++    c.ThumbHalf();
++    profile.Jump(a+0x41, 0);
++    c.Fetch(a+0x40, 3, true, true);
++    profile.Landed(3);
++    CHECK(c.Finish(3) == 32);
++    CHECK(profile.frame.edges.size() == 1);
++    const auto& e = profile.frame.edges.begin()->second;
++    CHECK(e.count == 1 && e.refills == 1 && e.targetMiss == 1 && e.targetFill == 30);
++    const auto& branch = profile.frame.sites.begin()->second;
++    CHECK(branch.model == 32 && branch.steps == 1 && branch.jumps == 1);
++    CHECK(branch.ifill == 30 && branch.fetchAdjust == -2 && branch.halves == 1);
++
++    profile.Begin(a+0x100, true, 0x6800, 0, 0x03000000, c.PendingCorrection());
++    c.Access(a, false, false, 0x30, 3, true);
++    c.Access(a+32, true, false, 0x30, 3, true);
++    CHECK(c.Finish(6) == 54);
++    const auto& data = profile.outside.sites.begin()->second;
++    CHECK(profile.entries == 1 && profile.returns == 1);
++    CHECK(data.reads == 1 && data.stores == 1 && data.rmiss == 1 && data.wmiss == 1);
++    CHECK(data.rfill == 38 && data.storeAdjust == 11 && data.storeBus == 14);
++    CHECK(profile.d1.misses == 1);
++    c.Maintain(0x761, a);
++    c.Access(a, false, false, 0x30, 3, true);
++    CHECK(profile.d1.misses == 2);
++    for (u32 pct : {0u, 50u, 100u})
++    {
++        c.instructionPercent = pct;
++        c.readPercent = 100 - pct;
++        c.writebackPercent = pct;
++        c.Reset();
++        ARM9ExecutionProfile scaled;
++        c.profile = &scaled;
++        scaled.Begin(a, false, 0, 0, 0, 0);
++        c.Fetch(a, 1, false, true);
++        c.Fetch(a, 1, false, true);
++        access(a, false);
++        access(a, true);
++        c.Maintain(0x7A1, a);
++        scaled.Memory(0x02ff4101, ARM9ExecutionProfile::DTCM, true);
++        scaled.Memory(0x02ff4102, ARM9ExecutionProfile::DTCM, false);
++        CHECK(c.Finish(2) == 44 + int(20 * pct / 100));
++        CHECK(c.stats.imiss == 1 && c.stats.rmiss == 1 && c.stats.writebacks == 1);
++        const auto& s = scaled.outside.sites.begin()->second;
++        CHECK(s.imiss == 1 && s.ifill == 38 * pct / 100);
++        CHECK(s.rmiss == 1 && s.rfill == 38 * (100 - pct) / 100 && s.wb == 20 * pct / 100);
++        CHECK(scaled.dtcmAccess[0x101].stores == 1 && scaled.dtcmAccess[0x102].reads == 1);
++        c.profile = nullptr;
++    }
++    ARM9ExecutionProfile::Shadow<1> shadow;
++    for (unsigned n = 0; n < 4; ++n) shadow.Touch(n*32);
++    shadow.Touch(0);
++    shadow.Touch(128);
++    shadow.Touch(0);
++    CHECK(shadow.misses == 5);
++    shadow.Touch(32);
++    CHECK(shadow.misses == 6);
++    // Intervene with four other lines from the same set between two
++    // references to the same function. Its isolated tags survive.
++    ARM9ExecutionProfile isolated;
++    isolated.focusStart = a;
++    isolated.focusSize = 32;
++    auto touch = [&](u32 pc) {
++        isolated.Begin(pc, true, 0x6800, 0, 0, 0);
++        isolated.Fetch(pc, 0, false, 0);
++        isolated.Memory(pc, ARM9ExecutionProfile::Cached, false);
++        isolated.Finish(1, 1, 0);
++    };
++    touch(a);
++    for (unsigned i = 1; i <= 4; ++i) touch(a + i*2048);
++    touch(a);
++    CHECK(isolated.focusFetches == 2 && isolated.focusReads == 2);
++    CHECK(isolated.sharedI == 2 && isolated.privateI.misses == 1);
++    CHECK(isolated.sharedD == 2 && isolated.privateD.misses == 1);
++    isolated.Invalidate(0x770, 0);
++    touch(a);
++    CHECK(isolated.privateI.misses == 2 && isolated.privateD.misses == 2);
++    return 0;
++}
+diff --git a/tools/bigram_runner/cmd/nds-report/cache.go b/tools/bigram_runner/cmd/nds-report/cache.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dcfca8b1827fe6036bb4a8d943cf9bf52040fa9
+--- /dev/null
++++ b/tools/bigram_runner/cmd/nds-report/cache.go
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package main
++
++import (
++	"encoding/csv"
++	"fmt"
++	"io"
++	"os"
++	"strconv"
++	"strings"
++)
++
++func cacheWindow(path string, start, end int64) error {
++	if start <= 0 {
++		return fmt.Errorf("use nonzero counter values")
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer file.Close()
++	r := csv.NewReader(file)
++	header, err := r.Read()
++	if err != nil {
++		return err
++	}
++	total := metrics{}
++	var first, prev int64
++	started := false
++	for {
++		fields, err := r.Read()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return err
++		}
++		v := metrics{}
++		for i, s := range fields {
++			n, e := strconv.ParseInt(s, 10, 64)
++			if e != nil {
++				return e
++			}
++			v[header[i]] = n
++		}
++		current, frame := v["counter"], v["display_frame"]
++		if !started {
++			if current == start {
++				started = true
++				prev = current
++				first = frame
++			}
++			continue
++		}
++		if current < prev || current > end {
++			return fmt.Errorf("counter reset or skipped the window end")
++		}
++		prev = current
++		total.add(v)
++		if current == end {
++			n := float64(end - start)
++			if frame <= first {
++				return fmt.Errorf("invalid display interval")
++			}
++			fmt.Printf("%d guest frames in %d display frames, %.2f guest fps\n", end-start, frame-first, 59.826*n/float64(frame-first))
++			for _, k := range header {
++				if k != "display_frame" && k != "counter" {
++					fmt.Printf("%s per guest frame  %.2f\n", k, float64(total[k])/n)
++				}
++			}
++			fmt.Printf("ARM9 cycle difference per guest frame  %+.3f ms\n", float64(total["model_cycles"]-total["legacy_cycles"])/n/67027.964)
++			return nil
++		}
++	}
++	return fmt.Errorf("missing window, check --cache-counter and display frames")
++}
++
++type testKey struct {
++	name              string
++	size, stride, ops int
++}
++type timing struct {
++	order []testKey
++	times map[testKey][]float64
++}
++
++func loadTiming(path string) (timing, error) {
++	var last, current timing
++	file, err := os.Open(path)
++	if err != nil {
++		return last, err
++	}
++	defer file.Close()
++	reader := csv.NewReader(file)
++	reader.FieldsPerRecord = -1
++	hz, count, num, problems := 0, 0, 0, 0
++	for {
++		row, err := reader.Read()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return last, err
++		}
++		if row[0] == "# snesds-timing-v1" {
++			if len(row) < 7 {
++				return last, fmt.Errorf("invalid timing header")
++			}
++			hz, err = strconv.Atoi(row[2])
++			if err != nil || hz <= 0 {
++				return last, fmt.Errorf("invalid clock rate")
++			}
++			count, err = strconv.Atoi(row[4])
++			if err != nil {
++				return last, err
++			}
++			problems, err = strconv.Atoi(row[6])
++			if err != nil {
++				return last, err
++			}
++			num = 0
++			current = timing{times: map[testKey][]float64{}}
++			continue
++		}
++		if current.times == nil {
++			continue
++		}
++		if row[0] == "# end" {
++			if problems != 0 || num != count {
++				return last, fmt.Errorf("%s has errors or an incomplete record count", path)
++			}
++			last = current
++			current = timing{}
++			continue
++		}
++		if strings.HasPrefix(row[0], "#") || row[0] == "test" {
++			continue
++		}
++		if len(row) != 7 {
++			return last, fmt.Errorf("invalid timing row")
++		}
++		var a [6]int
++		for i, s := range row[1:] {
++			a[i], err = strconv.Atoi(s)
++			if err != nil {
++				return last, err
++			}
++		}
++		num++
++		if a[5] != 0 {
++			problems++
++		}
++		key := testKey{row[0], a[0], 0, a[3]}
++		if key.name == "main_read" || key.name == "dtcm_read" {
++			key.stride = a[4]
++		}
++		if _, ok := current.times[key]; !ok {
++			current.order = append(current.order, key)
++		}
++		current.times[key] = append(current.times[key], float64(a[2])*1e6/float64(hz))
++	}
++	if len(last.times) == 0 {
++		return last, fmt.Errorf("%s lacks a complete timing run", path)
++	}
++	return last, nil
++}
++func compareDevice(device, emulator string) error {
++	real, err := loadTiming(device)
++	if err != nil {
++		return err
++	}
++	sim, err := loadTiming(emulator)
++	if err != nil {
++		return err
++	}
++	fmt.Println("test,bytes,stride,ops,hardware_us,emulator_us,error_pct")
++	for _, k := range real.order {
++		switch k.name {
++		case "arm", "thumb", "itcm", "main_read", "dtcm_read", "memcpy", "clean_range", "dma_vram", "cpu_vram", "page_publish":
++			us := median(real.times[k])
++			if len(sim.times[k]) == 0 || us == 0 {
++				return fmt.Errorf("missing or invalid measurement for %v", k)
++			}
++			emu := median(sim.times[k])
++			fmt.Printf("%s,%d,%d,%d,%.2f,%.2f,%+.2f\n", k.name, k.size, k.stride, k.ops, us, emu, 100*(emu/us-1))
++		}
++	}
++	return nil
++}
+diff --git a/tools/bigram_runner/cmd/nds-report/execution.go b/tools/bigram_runner/cmd/nds-report/execution.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f12ca1bf33afac7c6794f56c8c2b3b560ef5578b
+--- /dev/null
++++ b/tools/bigram_runner/cmd/nds-report/execution.go
+@@ -0,0 +1,328 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package main
++
++import (
++	"cmp"
++	"fmt"
++	"path/filepath"
++	"slices"
++	"strings"
++)
++
++// Signed adjustments are relative to legacy cycles. Base refill cycles and
++// store_bus are subsets and must never be added to this ledger.
++var ledger = strings.Fields("legacy fetch_adjust read_adjust store_adjust thumb_half dtcm floor ifill rfill writeback maintenance external")
++var detail = strings.Fields("steps model jumps reads stores imiss rmiss wmiss refill_base target_fill ifill rfill store_adjust")
++var memory = strings.Fields("reads stores rmiss wmiss store_bus")
++var edgeFields = strings.Fields("count target_miss target_fill refill_base")
++
++type table map[string]metrics
++
++func (t table) at(name string) metrics {
++	if t[name] == nil {
++		t[name] = metrics{}
++	}
++	return t[name]
++}
++func (t table) check(totals metrics, fields []string, kind string) error {
++	for _, k := range fields {
++		var sum int64
++		for _, m := range t {
++			sum += m[k]
++		}
++		field := k
++		if k == "count" {
++			field = "jumps"
++		}
++		if sum != totals[field] {
++			return fmt.Errorf("%s accounting mismatch for %s", kind, k)
++		}
++	}
++	return nil
++}
++func (t table) ranked(key string, limit int) []string {
++	var names []string
++	for name := range t {
++		names = append(names, name)
++	}
++	slices.SortFunc(names, func(a, b string) int { return cmp.Or(cmp.Compare(t[b][key], t[a][key]), strings.Compare(a, b)) })
++	return names[:min(len(names), limit)]
++}
++func (m metrics) per(n float64) map[string]float64 {
++	out := map[string]float64{}
++	for k, v := range m {
++		out[k] = round(float64(v)/n, 5)
++	}
++	return out
++}
++func (t table) normalized(n float64) object {
++	out := object{}
++	for k, v := range t {
++		out[k] = v.per(n)
++	}
++	return out
++}
++func (t table) top(key string, n float64, limit int, fields []string) []object {
++	out := []object{}
++	for _, name := range t.ranked(key, limit) {
++		if t[name][key] == 0 {
++			continue
++		}
++		o := object{"name": name}
++		for _, k := range fields {
++			o[k] = round(float64(t[name][k])/n, 4)
++		}
++		out = append(out, o)
++	}
++	return out
++}
++
++// Frequency-ranked distinct PC lines across the entire window.
++type lines map[int64]int64
++
++func (l lines) footprint() metrics {
++	var weights []int64
++	var total int64
++	for _, v := range l {
++		total += v
++		weights = append(weights, v)
++	}
++	slices.Sort(weights)
++	slices.Reverse(weights)
++	out := metrics{"lines": int64(len(l)), "steps": total}
++	for _, p := range []int64{50, 90, 99} {
++		var sum, num int64
++		for _, n := range weights {
++			sum += n
++			num++
++			if 100*sum >= p*total {
++				break
++			}
++		}
++		out[fmt.Sprintf("lines_for_%dpct", p)] = num
++	}
++	return out
++}
++
++type profile struct {
++	total                                          metrics
++	code                                           lines
++	functions                                      map[string]lines
++	groups, routines, byPhase, phases, control     table
++	kinds, addresses, regions, consumers, branches table
++}
++
++func newProfile() *profile {
++	return &profile{total: metrics{}, code: lines{}, functions: map[string]lines{},
++		groups: table{}, routines: table{}, byPhase: table{}, phases: table{}, control: table{},
++		kinds: table{}, addresses: table{}, regions: table{}, consumers: table{}, branches: table{}}
++}
++func (p *profile) readSites(path string, names symbols) error {
++	return readCSV(path, func(v row) error {
++		m := v.metrics
++		pc, thumb, op := m.take("pc"), m.take("thumb") != 0, m.take("opcode")
++		var sum int64
++		for _, k := range ledger {
++			if _, ok := m[k]; !ok {
++				return fmt.Errorf("missing cycle column %s", k)
++			}
++			sum += m[k]
++		}
++		if sum != m["model"] {
++			return fmt.Errorf("cycle accounting mismatch at %#x", pc)
++		}
++		name := names.lookup(pc, 1).name
++		kind := flow(thumb, op, m["jumps"])
++		if kind == "other" {
++			if m["stores"] != 0 {
++				kind = "store"
++			} else if m["reads"] != 0 {
++				kind = "load"
++			}
++		}
++		if thumb {
++			m["thumb_steps"] = m["steps"]
++		} else {
++			m["arm_steps"] = m["steps"]
++		}
++		p.code[pc>>5] += m["steps"]
++		if p.functions[name] == nil {
++			p.functions[name] = lines{}
++		}
++		p.functions[name][pc>>5] += m["steps"]
++		for _, bucket := range []metrics{p.byPhase.at(v.phase + " / " + name), p.total, p.groups.at(category(name)), p.routines.at(name), p.phases.at(v.phase), p.control.at(kind)} {
++			bucket.add(m)
++		}
++		return nil
++	})
++}
++func (p *profile) readEdges(path string, names symbols) error {
++	destinations := map[string]map[[2]int64]int64{}
++	err := readCSV(path, func(v row) error {
++		m := v.metrics
++		pc := m["pc"]
++		state := "A"
++		if m["thumb"] != 0 {
++			state = "T"
++		}
++		site := fmt.Sprintf("%s @ %08x %s", names.lookup(pc, 1).name, pc, state)
++		b := p.branches.at(site)
++		for _, k := range edgeFields {
++			b[k] += m[k]
++		}
++		if destinations[site] == nil {
++			destinations[site] = map[[2]int64]int64{}
++		}
++		destinations[site][[2]int64{m["target"], m["target_thumb"]}] += m["count"]
++		return nil
++	})
++	if err != nil {
++		return err
++	}
++	for site, d := range destinations {
++		b := p.branches[site]
++		b["targets"] = int64(len(d))
++		for _, count := range d {
++			b["max_edge"] = max(count, b["max_edge"])
++		}
++		if b["count"] <= 0 {
++			return fmt.Errorf("invalid edge count at %s", site)
++		}
++	}
++	return p.branches.check(p.total, edgeFields, "edge")
++}
++func (p *profile) readData(path string, names symbols, labels []region) error {
++	err := readCSV(path, func(v row) error {
++		m := v.metrics
++		block, pc := m.take("block"), m.take("pc")
++		delete(m, "thumb")
++		seg := names.lookup(block, 256)
++		key := seg.name
++		if v.kind == "itcm" || v.kind == "dtcm" {
++			key = v.kind
++		} else if seg.kind == "T" || seg.kind == "t" {
++			key = "code or literal pool"
++		}
++		if v.kind == "cached" || v.kind == "uncached" {
++			for _, r := range labels {
++				if r.start <= block && block+256 <= r.end {
++					key = r.name
++					break
++				}
++			}
++		}
++		p.kinds.at(v.kind).add(m)
++		p.addresses.at(fmt.Sprintf("%s @ %08x", key, block)).add(m)
++		p.regions.at(key).add(m)
++		p.consumers.at(names.lookup(pc, 1).name + " -> " + key).add(m)
++		return nil
++	})
++	if err != nil {
++		return err
++	}
++	return p.kinds.check(p.total, memory, "memory")
++}
++func analyze(dir, guest, symbolPath string, limit int, labels []region) (object, error) {
++	var info metrics
++	err := readCSV(filepath.Join(dir, "profile.csv"), func(v row) error {
++		if info != nil {
++			return fmt.Errorf("multiple profile headers")
++		}
++		info = v.metrics
++		return nil
++	})
++	if err != nil {
++		return nil, err
++	}
++	frames := info["end"] - info["start"]
++	if frames <= 0 || info["entries"] != frames {
++		return nil, fmt.Errorf("incomplete guest profile")
++	}
++	n := float64(frames)
++	timing, rows, err := guestWindow(guest, "boundary", info["start"], info["end"])
++	if err != nil {
++		return nil, err
++	}
++	dist, err := distribution(rows)
++	if err != nil {
++		return nil, err
++	}
++	names, err := readSymbols(symbolPath)
++	if err != nil {
++		return nil, err
++	}
++	slices.SortFunc(labels, func(a, b region) int { return cmp.Compare(a.start, b.start) })
++	ordered := [][]any{}
++	for i, r := range labels {
++		if i > 0 && labels[i-1].end > r.start {
++			return nil, fmt.Errorf("overlapping data regions")
++		}
++		ordered = append(ordered, []any{r.name, r.start, r.end})
++	}
++	p := newProfile()
++	if err = p.readSites(filepath.Join(dir, "sites.csv"), names); err != nil {
++		return nil, err
++	}
++	t := p.total
++	for _, k := range []string{"legacy", "model"} {
++		key := k + "_cycles"
++		if round(float64(t[k])/n, 3) != timing["per_frame"].(map[string]float64)[key] {
++			return nil, fmt.Errorf("%s does not match the guest window", key)
++		}
++	}
++	if err = p.readEdges(filepath.Join(dir, "edges.csv"), names); err != nil {
++		return nil, err
++	}
++	if err = p.readData(filepath.Join(dir, "data.csv"), names, labels); err != nil {
++		return nil, err
++	}
++	ms := func(cycles int64) float64 { return round(float64(cycles)*1000/arm9Hz/n, 6) }
++	cond := p.control["conditional direct"]
++	ratios := object{"jumps_per_step": fraction(t["jumps"], t["steps"]), "cycles_per_step": fraction(t["model"], t["steps"]),
++		"conditional_taken": fraction(cond["jumps"], cond["steps"]), "target_misses_per_jump": fraction(t["target_miss"], t["jumps"]),
++		"target_share_of_ifill": fraction(t["target_fill"], t["ifill"])}
++	var focus object
++	if info["focus_size"] != 0 {
++		per := object{}
++		for _, k := range strings.Fields("focus_fetches focus_reads focus_stores shared_i private_i shared_d private_d") {
++			per[k] = float64(info[k]) / n
++		}
++		focus = object{"start": info["focus_start"], "size": info["focus_size"], "symbol": names.lookup(info["focus_start"], 1).name, "per_frame": per}
++	}
++	ledgerMS, shadow, phaseMS := object{}, object{}, object{}
++	for _, key := range ledger {
++		ledgerMS[key] = ms(t[key])
++	}
++	for key, val := range info {
++		if strings.Contains(key, "_lru") {
++			shadow[key] = float64(val) / n
++		}
++	}
++	for key, val := range p.phases {
++		phaseMS[key] = ms(val["model"])
++	}
++	hot := p.routines.top("model", n, limit, detail)
++	for _, entry := range hot {
++		entry["pc_footprint"] = p.functions[entry["name"].(string)].footprint()
++	}
++	sites := []object{}
++	for _, site := range p.branches.ranked("count", limit) {
++		b := p.branches[site]
++		v := object{"name": site, "jumps": round(float64(b["count"])/n, 4), "targets": b["targets"],
++			"largest_target_fraction": round(float64(b["max_edge"])/float64(b["count"]), 5)}
++		for _, k := range edgeFields[1:] {
++			v[k] = round(float64(b[k])/n, 4)
++		}
++		sites = append(sites, v)
++	}
++	return object{
++		"window": info, "focus": focus, "timing": timing, "model_ms": ms(t["model"]), "distribution": dist, "ledger_ms": ledgerMS,
++		"components_ms": object{"refill_base": ms(t["refill_base"]), "target_ifill": ms(t["target_fill"]), "other_ifill": ms(t["ifill"] - t["target_fill"]), "store_bus": ms(t["store_bus"])},
++		"ratios":        ratios, "pc_footprint": p.code.footprint(), "shadow_misses_per_frame": shadow, "data_labels": ordered,
++		"phase_ms": phaseMS, "per_frame": t.per(n), "phases": p.phases.normalized(n), "control": p.control.normalized(n), "memory": p.kinds.normalized(n),
++		"groups": p.groups.top("model", n, len(p.groups), detail), "hot": hot, "phase_hot": p.byPhase.top("model", n, limit, detail),
++		"instruction_fills": p.routines.top("ifill", n, limit, detail), "read_fills": p.consumers.top("rmiss", n, limit, memory),
++		"bypass_stores": p.consumers.top("store_bus", n, limit, memory), "data_regions": p.regions.top("rmiss", n, limit, memory),
++		"data_blocks": p.addresses.top("rmiss", n, limit, memory), "branch_sites": sites, "refill_sites": p.branches.top("target_fill", n, limit, edgeFields),
++	}, nil
++}
+diff --git a/tools/bigram_runner/cmd/nds-report/guest.go b/tools/bigram_runner/cmd/nds-report/guest.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba8200a28f11e40929c7b34810e39e664d0895dc
+--- /dev/null
++++ b/tools/bigram_runner/cmd/nds-report/guest.go
+@@ -0,0 +1,117 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package main
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"regexp"
++	"slices"
++	"strings"
++)
++
++func median(v []float64) float64 {
++	slices.Sort(v)
++	n := len(v)
++	return (v[n/2] + v[(n-1)/2]) / 2
++}
++func guestWindow(path, index string, start, end int64) (object, []row, error) {
++	if index != "boundary" && index != "counter" {
++		return nil, nil, fmt.Errorf("invalid guest frame column %s", index)
++	}
++	var rows []row
++	err := readCSV(path, func(v row) error {
++		i, ok := v.metrics[index]
++		if !ok {
++			return fmt.Errorf("missing %s column", index)
++		}
++		if i < start || i > end {
++			return nil
++		}
++		if want := start + int64(len(rows)); i != want {
++			return fmt.Errorf("expected %s %d, found %d", index, want, i)
++		}
++		rows = append(rows, v)
++		return nil
++	})
++	if err != nil {
++		return nil, nil, err
++	}
++	frames := end - start
++	if frames <= 0 || int64(len(rows)) != frames+1 {
++		return nil, nil, fmt.Errorf("missing guest frame boundaries")
++	}
++	delta := func(k string) int64 { return rows[frames].metrics[k] - rows[0].metrics[k] }
++	if delta("boundary") != frames {
++		return nil, nil, fmt.Errorf("multiple entry calls within a guest frame")
++	}
++	intervals := delta("display_frame")
++	if intervals < 1 {
++		return nil, nil, fmt.Errorf("choose a longer window covering a display interval")
++	}
++	var times []float64
++	var hashes []string
++	present := false
++	for i, v := range rows[1:] {
++		dt := v.metrics["arm9_timestamp"] - rows[i].metrics["arm9_timestamp"]
++		if dt <= 0 {
++			return nil, nil, fmt.Errorf("non-increasing emulator clock")
++		}
++		times = append(times, float64(dt)*1000/arm9Hz)
++		hashes = append(hashes, v.hash)
++		present = present || v.hash != ""
++	}
++	per := map[string]float64{}
++	for _, k := range strings.Fields("legacy_cycles model_cycles i_miss read_miss write_miss") {
++		per[k] = round(float64(delta(k))/float64(frames), 3)
++	}
++	med := median(times)
++	result := object{"index": index, "start": start, "end": end, "frames": frames, "display_intervals": intervals,
++		"guest_fps":         round((33513982.0/560190.0)*float64(frames)/float64(intervals), 4),
++		"mean_elapsed_ms":   round(float64(delta("arm9_timestamp"))*1000/arm9Hz/float64(frames), 5),
++		"median_elapsed_ms": round(med, 5), "p95_elapsed_ms": round(times[(95*frames-1)/100], 5),
++		"p99_elapsed_ms": round(times[(99*frames-1)/100], 5), "per_frame": per}
++	if present {
++		valid := regexp.MustCompile(`^[0-9a-f]{16}$`)
++		for _, h := range hashes {
++			if !valid.MatchString(h) {
++				return nil, nil, fmt.Errorf("incomplete WRAM hashes")
++			}
++		}
++		result["checkpoint_sha256"] = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(hashes, "\n"))))
++	}
++	return result, rows, nil
++}
++func distribution(rows []row) (object, error) {
++	out := object{}
++	for _, key := range strings.Fields("arm9_timestamp model_cycles i_miss read_miss write_miss") {
++		var deltas []float64
++		var peak, total, largest int64
++		for i, row := range rows[1:] {
++			n := row.metrics[key] - rows[i].metrics[key]
++			if n < 0 {
++				return nil, fmt.Errorf("nonmonotonic guest counter %s", key)
++			}
++			if i == 0 || n > largest {
++				largest = n
++				peak = row.metrics["boundary"]
++			}
++			total += n
++			deltas = append(deltas, float64(n))
++		}
++		scale := 1.0
++		label := key
++		if key == "arm9_timestamp" {
++			scale = 1000 / arm9Hz
++			label = "elapsed_ms"
++		}
++		n := len(deltas)
++		med := median(deltas)
++		var top int64
++		for _, v := range deltas[n-(n+99)/100:] {
++			top += int64(v)
++		}
++		out[label] = object{"median": round(med*scale, 5), "p95": round(deltas[(95*n-1)/100]*scale, 5),
++			"maximum": round(float64(largest)*scale, 5), "peak_end_boundary": peak, "top_1pct_share": fraction(top, total)}
++	}
++	return out, nil
++}
+diff --git a/tools/bigram_runner/cmd/nds-report/main.go b/tools/bigram_runner/cmd/nds-report/main.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bcfb59763585abd43d12f856b38d447e582b5b9
+--- /dev/null
++++ b/tools/bigram_runner/cmd/nds-report/main.go
+@@ -0,0 +1,169 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Command nds-report analyzes interpreter captures on the host.
++package main
++
++import (
++	"encoding/csv"
++	"encoding/json"
++	"errors"
++	"flag"
++	"fmt"
++	"io"
++	"os"
++	"slices"
++	"strconv"
++)
++
++const arm9Hz = 67027964.0
++
++type object = map[string]any
++type metrics map[string]int64
++type row struct {
++	metrics
++	phase, kind, hash string
++}
++
++func (m metrics) add(values metrics) {
++	for k, n := range values {
++		m[k] += n
++	}
++}
++func (m metrics) take(key string) int64 { n := m[key]; delete(m, key); return n }
++func round(x float64, places int) float64 {
++	// Use decimal rounding directly, including halfway-to-even ties.
++	v, _ := strconv.ParseFloat(strconv.FormatFloat(x, 'f', places, 64), 64)
++	return v
++}
++func fraction(a, b int64) any {
++	if b == 0 {
++		return nil
++	}
++	return round(float64(a)/float64(b), 6)
++}
++func readCSV(path string, visit func(row) error) error {
++	file, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer file.Close()
++	r := csv.NewReader(file)
++	keys, err := r.Read()
++	if err != nil {
++		return err
++	}
++	r.ReuseRecord = true
++	for {
++		fields, err := r.Read()
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return err
++		}
++		v := row{metrics: metrics{}}
++		for i, name := range keys {
++			value := fields[i]
++			switch name {
++			case "phase":
++				v.phase = value
++			case "kind":
++				v.kind = value
++			case "wram_fnv64":
++				v.hash = value
++			default:
++				n, err := strconv.ParseInt(value, 10, 64)
++				if err != nil {
++					return fmt.Errorf("%s column %s: %w", path, name, err)
++				}
++				v.metrics[name] = n
++			}
++		}
++		if err = visit(v); err != nil {
++			return fmt.Errorf("%s: %w", path, err)
++		}
++	}
++	return nil
++}
++func printJSON(v any) error {
++	e := json.NewEncoder(os.Stdout)
++	e.SetIndent("", "  ")
++	e.SetEscapeHTML(false)
++	return e.Encode(v)
++}
++
++const usage = `nds-report cache FILE --window START END
++nds-report cache EMULATOR --hardware DEVICE
++nds-report guest FILE --window START END [--index boundary|counter]
++nds-report execution DIR GUEST [--symbols FILE] [--limit N] [--data-region NAME:ADDRESS:SIZE ...]`
++
++func run(args []string) error {
++	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
++		fmt.Println(usage)
++		return nil
++	}
++	if len(args) < 2 {
++		return errors.New(usage)
++	}
++	mode, path := args[0], args[1]
++	args = args[2:]
++	if mode == "execution" {
++		if len(args) == 0 {
++			return errors.New(usage)
++		}
++		f := flag.NewFlagSet("execution", flag.ContinueOnError)
++		symbols := f.String("symbols", "", "nm -S file")
++		limit := f.Int("limit", 15, "maximum rows per table")
++		var labels []region
++		f.Func("data-region", "NAME:ADDRESS:SIZE", func(s string) error {
++			r, err := dataRegion(s)
++			if err == nil {
++				labels = append(labels, r)
++			}
++			return err
++		})
++		if err := f.Parse(args[1:]); err != nil {
++			return err
++		}
++		if *limit < 1 || f.NArg() != 0 {
++			return errors.New(usage)
++		}
++		data, err := analyze(path, args[0], *symbols, *limit, labels)
++		if err != nil {
++			return err
++		}
++		return printJSON(data)
++	}
++	if mode == "cache" && len(args) == 2 && args[0] == "--hardware" {
++		return compareDevice(args[1], path)
++	}
++	index := "boundary"
++	if i := slices.Index(args, "--index"); mode == "guest" && i >= 0 && i+1 < len(args) {
++		index = args[i+1]
++		args = slices.Delete(args, i, i+2)
++	}
++	if len(args) != 3 || args[0] != "--window" {
++		return errors.New(usage)
++	}
++	a, e1 := strconv.ParseInt(args[1], 10, 64)
++	b, e2 := strconv.ParseInt(args[2], 10, 64)
++	if e1 != nil || e2 != nil || a < 0 || b <= a {
++		return errors.New("choose a nonempty, forward window")
++	}
++	switch mode {
++	case "cache":
++		return cacheWindow(path, a, b)
++	case "guest":
++		data, _, err := guestWindow(path, index, a, b)
++		if err != nil {
++			return err
++		}
++		return printJSON(data)
++	}
++	return errors.New(usage)
++}
++func main() {
++	if err := run(os.Args[1:]); err != nil {
++		fmt.Fprintln(os.Stderr, err)
++		os.Exit(1)
++	}
++}
+diff --git a/tools/bigram_runner/cmd/nds-report/report_test.go b/tools/bigram_runner/cmd/nds-report/report_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ddc344a98e6b34372ccfea86079ff1804da5931
+--- /dev/null
++++ b/tools/bigram_runner/cmd/nds-report/report_test.go
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package main
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++)
++
++func TestControlFlow(t *testing.T) {
++	for _, c := range []struct {
++		thumb  bool
++		opcode int64
++		name   string
++	}{
++		{true, 0xd1fa, "conditional direct"}, {true, 0xdf00, "other"}, {true, 0x469f, "indirect"}, {true, 0x4798, "indirect call"},
++		{true, 0x4770, "return form"}, {true, 0xbd10, "return form"}, {true, 0xf001, "call prefix"}, {true, 0xf800, "direct call"},
++		{false, 0x1a000002, "conditional direct"}, {false, 0xeb000004, "direct call"}, {false, 0xe12fff1e, "return form"},
++		{false, 0xe8bd8000, "return form"}, {false, 0xe12fff37, "indirect call"}, {false, 0xfa000001, "direct call"},
++	} {
++		if got := flow(c.thumb, c.opcode, 0); got != c.name {
++			t.Errorf("%#x: %q, want %q", c.opcode, got, c.name)
++		}
++	}
++	if flow(false, 0xe59ff000, 1) != "other PC write" {
++		t.Error("missed taken PC write")
++	}
++}
++func TestDataAndFootprint(t *testing.T) {
++	r, err := dataRegion("records:0x2020000:512")
++	if err != nil || r != (region{"records", 0x2020000, 0x2020200}) {
++		t.Fatal(r, err)
++	}
++	for _, s := range []string{"x:0x200:0", "x:1:-1", "bad", "overflow:0xffffffff:2"} {
++		if _, err := dataRegion(s); err == nil {
++			t.Error("accepted", s)
++		}
++	}
++	if (lines{1: 9, 2: 1}).footprint()["lines_for_90pct"] != 1 || (lines{}).footprint()["lines_for_90pct"] != 0 {
++		t.Fatal("wrong PC footprint")
++	}
++}
++func put(t *testing.T, dir, name, text string) string {
++	t.Helper()
++	p := filepath.Join(dir, name)
++	if err := os.WriteFile(p, []byte(text), 0644); err != nil {
++		t.Fatal(err)
++	}
++	return p
++}
++
++const guestRows = "boundary,display_frame,arm9_timestamp,legacy_cycles,model_cycles,i_miss,read_miss,write_miss,wram_fnv64\n0,0,0,0,0,0,0,0,\n1,1,120,6,64,2,0,0,\n"
++const edgeHeader = "phase,pc,thumb,target,target_thumb,count,refill_base,target_fill,target_miss\n"
++
++func fixture(t *testing.T) string {
++	t.Helper()
++	dir := t.TempDir()
++	put(t, dir, "guest.csv", guestRows)
++	put(t, dir, "profile.csv", "start,end,entries,returns\n0,1,1,1\n")
++	put(t, dir, "edges.csv", edgeHeader+"frame,32,1,48,1,1,1,30,1\noutside,32,1,48,1,1,1,30,1\n")
++	put(t, dir, "data.csv", "phase,pc,thumb,block,kind,reads,stores,rmiss,wmiss,store_bus\n")
++	cols := slices.Concat(ledger, strings.Fields("pc thumb opcode steps jumps model imiss target_fill target_miss refill_base reads stores wmiss rmiss store_bus"))
++	values := metrics{"pc": 32, "thumb": 1, "opcode": 0x469f, "steps": 1, "jumps": 1, "legacy": 3, "model": 32, "fetch_adjust": -1, "ifill": 30, "imiss": 1, "target_fill": 30, "target_miss": 1, "refill_base": 1}
++	s := "phase," + strings.Join(cols, ",") + "\n"
++	for _, phase := range []string{"frame", "outside"} {
++		s += phase
++		for _, k := range cols {
++			s += fmt.Sprintf(",%d", values[k])
++		}
++		s += "\n"
++	}
++	put(t, dir, "sites.csv", s)
++	return dir
++}
++func analyzeTest(t *testing.T, dir string) object {
++	t.Helper()
++	o, err := analyze(dir, filepath.Join(dir, "guest.csv"), "", 15, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return o
++}
++func TestMergedEdges(t *testing.T) {
++	o := analyzeTest(t, fixture(t))
++	b := o["branch_sites"].([]object)[0]
++	if b["targets"] != int64(1) || b["jumps"] != 2.0 || b["largest_target_fraction"] != 1.0 || o["per_frame"].(map[string]float64)["model"] != 64 || o["components_ms"].(object)["other_ifill"] != 0.0 {
++		t.Fatal(b)
++	}
++}
++func TestDistribution(t *testing.T) {
++	o := analyzeTest(t, fixture(t))
++	d := o["distribution"].(object)
++	if d["read_miss"].(object)["top_1pct_share"] != nil || d["i_miss"].(object)["peak_end_boundary"] != int64(1) || d["i_miss"].(object)["top_1pct_share"] != 1.0 {
++		t.Fatal(d)
++	}
++}
++func TestRejectInconsistentProfiles(t *testing.T) {
++	for _, tc := range []struct{ file, body, want string }{
++		{"guest.csv", strings.Replace(guestRows, ",64,2,", ",64,-1,", 1), "nonmonotonic"},
++		{"edges.csv", edgeHeader, "edge accounting"},
++		{"guest.csv", strings.Replace(guestRows, ",64,", ",62,", 1), "model_cycles"},
++		{"data.csv", "phase,pc,thumb,block,kind,reads,stores,rmiss,wmiss,store_bus\nframe,32,1,0,cached,1,0,0,0,0\n", "memory accounting"},
++	} {
++		dir := fixture(t)
++		put(t, dir, tc.file, tc.body)
++		if _, err := analyze(dir, filepath.Join(dir, "guest.csv"), "", 15, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
++			t.Errorf("expected %q, got %v", tc.want, err)
++		}
++	}
++}
++func TestGuestWindow(t *testing.T) {
++	dir := t.TempDir()
++	for _, s := range []string{strings.Replace(guestRows, "1,1,120", "3,1,120", 1), strings.Replace(guestRows, "120", "0", 1), strings.Replace(guestRows, "64,2,0,0,", "64,2,0,0,bad", 1)} {
++		if _, _, err := guestWindow(put(t, dir, "guest.csv", s), "boundary", 0, 1); err == nil {
++			t.Error("accepted invalid window", s)
++		}
++	}
++}
+diff --git a/tools/bigram_runner/cmd/nds-report/symbols.go b/tools/bigram_runner/cmd/nds-report/symbols.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..17aaf62526fedefd1f097c61a077da6bceca69e3
+--- /dev/null
++++ b/tools/bigram_runner/cmd/nds-report/symbols.go
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++package main
++
++import (
++	"fmt"
++	"os"
++	"regexp"
++	"slices"
++	"sort"
++	"strconv"
++	"strings"
++)
++
++type symbol struct {
++	end        int64
++	kind, name string
++}
++type symbols struct {
++	starts []int64
++	table  map[int64]symbol
++}
++
++func readSymbols(path string) (symbols, error) {
++	s := symbols{table: map[int64]symbol{}}
++	if path == "" {
++		return s, nil
++	}
++	b, err := os.ReadFile(path)
++	if err != nil {
++		return s, err
++	}
++	suffix := regexp.MustCompile(`\.(?:lto_priv|isra|constprop|part)\.\d+.*$`)
++	for line := range strings.SplitSeq(string(b), "\n") {
++		f := strings.Fields(line)
++		if len(f) != 4 || len(f[2]) != 1 || !strings.Contains("TtRrBbDdWw", f[2]) {
++			continue
++		}
++		a, err := strconv.ParseInt(f[0], 16, 64)
++		if err != nil {
++			return s, err
++		}
++		size, err := strconv.ParseInt(f[1], 16, 64)
++		if err != nil {
++			return s, err
++		}
++		if size > 0 && a+size > s.table[a].end {
++			s.table[a] = symbol{a + size, f[2], suffix.ReplaceAllString(f[3], "")}
++		}
++	}
++	for k := range s.table {
++		s.starts = append(s.starts, k)
++	}
++	slices.Sort(s.starts)
++	return s, nil
++}
++func (s symbols) lookup(addr, length int64) symbol {
++	i := sort.Search(len(s.starts), func(i int) bool { return s.starts[i] > addr }) - 1
++	if i >= 0 {
++		v := s.table[s.starts[i]]
++		if addr+length <= v.end {
++			return v
++		}
++	}
++	return symbol{name: fmt.Sprintf("unmapped_%04xxxxx", addr>>16)}
++}
++func category(name string) string {
++	if name == "sr_compact_run" {
++		return "packed executor"
++	}
++	if strings.HasPrefix(name, "bank_") {
++		return "native bank functions"
++	}
++	if strings.HasPrefix(name, "sr_compact_") {
++		return "compact " + strings.Split(name, "_")[2]
++	}
++	for _, s := range []string{"dispatch", "tailcall", "activation", "trampoline", "sr_call_site"} {
++		if strings.Contains(name, s) {
++			return "dispatch and calls"
++		}
++	}
++	for _, s := range []string{"sr_bus_", "cpu_read", "cpu_write", "sr_read", "sr_write"} {
++		if strings.HasPrefix(name, s) {
++			return "bus and register helpers"
++		}
++	}
++	if strings.Contains(strings.ToLower(name), "dsp1") {
++		return "DSP1"
++	}
++	if strings.HasPrefix(name, "unmapped_") {
++		return "unmapped"
++	}
++	return "other symbols"
++}
++
++// Only classify well-defined instruction forms. The interpreter's actual
++// transfers also include indirect PC writes and taken self branches.
++func flow(thumb bool, op, taken int64) string {
++	if thumb {
++		switch {
++		case op&0xf000 == 0xd000 && op&0xf00 < 0xe00:
++			return "conditional direct"
++		case op&0xf800 == 0xe000:
++			return "direct"
++		case op&0xf800 == 0xe800 || op&0xf800 == 0xf800:
++			return "direct call"
++		case op&0xff87 == 0x4700:
++			if (op>>3)&15 == 14 {
++				return "return form"
++			}
++			return "indirect"
++		case op&0xff87 == 0x4780:
++			return "indirect call"
++		case op&0xff00 == 0xbd00 || op == 0x46f7:
++			return "return form"
++		case op&0xff87 == 0x4687:
++			return "indirect"
++		case op&0xf800 == 0xf000:
++			return "call prefix"
++		}
++	} else {
++		switch {
++		case op&0xe000000 == 0xa000000:
++			if op&0x1000000 != 0 || op>>28 == 15 {
++				return "direct call"
++			}
++			if op>>28 < 14 {
++				return "conditional direct"
++			}
++			return "direct"
++		case op&0xffffff0 == 0x12fff30:
++			return "indirect call"
++		case op&0xffffff0 == 0x12fff10:
++			if op&15 == 14 {
++				return "return form"
++			}
++			return "indirect"
++		case op&0xfffffff == 0x1a0f00e || op&0xe5f8000 == 0x81d8000:
++			return "return form"
++		}
++	}
++	if taken != 0 {
++		return "other PC write"
++	}
++	return "other"
++}
++
++type region struct {
++	name       string
++	start, end int64
++}
++
++func dataRegion(spec string) (region, error) {
++	p := strings.Split(spec, ":")
++	if len(p) == 3 && p[0] != "" {
++		base, e1 := strconv.ParseInt(p[1], 0, 64)
++		size, e2 := strconv.ParseInt(p[2], 0, 64)
++		if e1 == nil && e2 == nil && base >= 0 && size > 0 && base <= 1<<32-size {
++			return region{p[0], base, base + size}, nil
++		}
++	}
++	return region{}, fmt.Errorf("expected NAME:ADDRESS:SIZE with a valid 32-bit range")
++}
+diff --git a/tools/bigram_runner/execution_report.h b/tools/bigram_runner/execution_report.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..45739ee12e55f1420ba4171a09d9835a8019c19c
+--- /dev/null
++++ b/tools/bigram_runner/execution_report.h
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <vector>
++#include "ARM9ExecutionProfile.h"
++
++namespace melonDS
++{
++template<typename T, typename Fn>
++static void OrderedRows(const std::unordered_map<u64, T>& map, Fn write)
++{
++    std::vector<u64> keys;
++    keys.reserve(map.size());
++    for (const auto& item : map) keys.push_back(item.first);
++    std::sort(keys.begin(), keys.end());
++    for (auto key : keys) write(u32(key >> 32), u32(key), map.at(key));
++}
++
++static bool WriteExecutionReport(const std::filesystem::path& dir,
++                                 const ARM9ExecutionProfile& p, u64 start, u64 end)
++{
++    using Profile = ARM9ExecutionProfile;
++    std::ofstream sites(dir/"sites.csv"), edges(dir/"edges.csv"), data(dir/"data.csv"), info(dir/"profile.csv");
++    sites << "phase,pc,thumb,opcode,steps,skipped,jumps,switches,legacy,model,reads,stores,fetches,"
++             "imiss,rmiss,wmiss,ifill,rfill,writeback,maintenance,dtcm,thumb_half,floor,fetch_adjust,"
++             "read_adjust,store_adjust,external,refill_base,target_fill,target_miss,store_bus,seq_stores,seq_reads\n";
++    edges << "phase,pc,thumb,target,target_thumb,count,refill_base,target_miss,target_fill\n";
++    data << "phase,pc,thumb,block,kind,reads,stores,rmiss,wmiss,store_bus\n";
++    info << "start,end,entries,returns,i_lru,i_lru2,i_lru4,d_lru,d_lru2,d_lru4,index_invalidations,"
++            "focus_start,focus_size,focus_fetches,focus_reads,focus_stores,shared_i,private_i,shared_d,private_d\n"
++         << start << ',' << end << ',' << p.entries << ',' << p.returns << ',' << p.i1.misses << ','
++         << p.i2.misses << ',' << p.i4.misses << ',' << p.d1.misses << ',' << p.d2.misses << ','
++         << p.d4.misses << ',' << p.indexedInvalidations
++         << ',' << p.focusStart << ',' << p.focusSize << ',' << p.focusFetches
++         << ',' << p.focusReads << ',' << p.focusStores << ',' << p.sharedI << ',' << p.privateI.misses
++         << ',' << p.sharedD << ',' << p.privateD.misses << '\n';
++    auto phase = [&](const char* label, const Profile::Phase& ph)
++    {
++        OrderedRows(ph.sites, [&](u32 pc, u32 opcode, const Profile::Site& s)
++        {
++            sites << label << ',' << (pc & ~1u) << ',' << (pc & 1) << ',' << opcode << ',' << s.steps
++                  << ',' << s.skipped << ',' << s.jumps << ',' << s.switches << ',' << s.cycles << ',' << s.model
++                  << ',' << s.reads << ',' << s.stores << ',' << s.fetches << ',' << s.imiss << ',' << s.rmiss
++                  << ',' << s.wmiss << ',' << s.ifill << ',' << s.rfill << ',' << s.wb << ',' << s.maintain
++                  << ',' << s.dtcm << ',' << s.halves << ',' << s.floor << ',' << s.fetchAdjust << ','
++                  << s.readAdjust << ',' << s.storeAdjust << ',' << s.external << ',' << s.refills << ','
++                  << s.targetFill << ',' << s.targetMiss << ',' << s.storeBus << ',' << s.storesSeq
++                  << ',' << s.readsSeq << '\n';
++        });
++        OrderedRows(ph.edges, [&](u32 pc, u32 dest, const Profile::Edge& e)
++        {
++            edges << label << ',' << (pc & ~1u) << ',' << (pc & 1) << ',' << (dest & ~1u) << ',' << (dest & 1)
++                  << ',' << e.count << ',' << e.refills << ',' << e.targetMiss << ',' << e.targetFill << '\n';
++        });
++        const char* kinds[] = {"cached", "uncached", "itcm", "dtcm"};
++        for (unsigned k = 0; k < ph.data.size(); ++k)
++            OrderedRows(ph.data[k], [&](u32 pc, u32 block, const Profile::Access& a)
++            {
++                data << label << ',' << (pc & ~1u) << ',' << (pc & 1) << ',' << block << ',' << kinds[k]
++                     << ',' << a.reads << ',' << a.stores << ',' << a.rmiss << ',' << a.wmiss << ',' << a.storeBus << '\n';
++            });
++    };
++    phase("frame", p.frame);
++    phase("outside", p.outside);
++    sites.close(); edges.close(); data.close(); info.close();
++    std::ofstream dtcm(dir/"dtcm.csv");
++    dtcm << "offset,reads,stores\n";
++    for (std::size_t i = 0; i < p.dtcmAccess.size(); ++i)
++    {
++        const auto& a = p.dtcmAccess[i];
++        if (a.reads || a.stores) dtcm << i << ',' << a.reads << ',' << a.stores << '\n';
++    }
++    dtcm.close();
++    return sites && edges && data && info && dtcm;
++}
++}
+diff --git a/tools/bigram_runner/go.mod b/tools/bigram_runner/go.mod
+new file mode 100644
+index 0000000000000000000000000000000000000000..de5b244f45a29c1ccee996f969da73b0f3dee0ea
+--- /dev/null
++++ b/tools/bigram_runner/go.mod
+@@ -0,0 +1,3 @@
++module melonds.local/runner
++
++go 1.27.4
+diff --git a/tools/bigram_runner/main.cpp b/tools/bigram_runner/main.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..02163cca1bd812b227e09676009c3a0305315f2e
+--- /dev/null
++++ b/tools/bigram_runner/main.cpp
+@@ -0,0 +1,622 @@
++// SDL3 command-line runner for melonDS in DS mode.
++//
++//   melonds-stock ROM.nds [--ram MB] [--no-jit] [--headless --frames N]
++//                  [--shot FILE.png] [--wav FILE.wav] [--coverage FILE] [--romwatch PTRADDR:LEN:FILE]
++//                  [--dump ADDR:LEN:FILE]... [--expect ADDR=VALUE]...
++//                  [--scale N] [--fast] [--regs] [--verbose]
++//
++// DS mode only, with FreeBIOS and generated firmware, booted directly from the ROM header.
++// Keys: arrows = D-pad, X = A, Z = B, S = X, A = Y, Q = L, W = R, Enter = Start,
++// Right Shift = Select, F12 = screenshot, Esc = quit. The mouse touches the bottom screen.
++
++#include <SDL3/SDL.h>
++
++#include <cinttypes>
++#include <charconv>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iomanip>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include "ARM9CacheTiming.h"
++#include "execution_report.h"
++#include "Args.h"
++#include "NDS.h"
++#include "NDSCart.h"
++#include "GPU.h"
++#include "SPU.h"
++namespace melonDS { extern u8* g_arm9_coverage; extern u32 g_arm9_coverage_base, g_arm9_coverage_size; }
++namespace melonDS { extern u32* g_romwatch_row; extern u32 g_romwatch_base, g_romwatch_size; }
++#include "Platform.h"
++
++namespace melonDS::Platform { extern int g_log_level; extern bool g_stop_requested; }
++
++using namespace melonDS;
++
++namespace
++{
++
++#define RUNNER_NAME "melonds-stock"
++#define RAM_OPTIONS "0|4"
++
++
++struct Dump { u32 addr; u32 len; std::string file; };
++struct Expect { u32 addr; u32 value; };
++
++struct Options
++{
++    std::string rom;
++    u32 ram_mb = 0;
++
++    std::string cache = "off";
++    bool customCosts = false;
++    u32 instructionPercent = 100, readPercent = 100, writebackPercent = 100;
++    std::string cacheCsv, sdOutput, guestCsv, profileDir;
++    u64 profileStart = 0, profileEnd = 0;
++    u32 focusStart = 0, focusSize = 0;
++    u32 guestPC = 0, guestWram = 0;
++    u32 counter = 0;
++    bool jit = true;
++    bool headless = false;
++    bool fast = false;
++    bool regs = false;
++    u64 frames = 0;
++    int scale = 2;
++    std::string shot;
++    std::string wav;
++    std::string coverage;
++    u32 romwatch_ptr = 0, romwatch_len = 0;
++    std::string romwatch;
++    std::vector<Dump> dumps;
++    std::vector<Expect> expects;
++};
++
++[[noreturn]] void Usage(const char* why)
++{
++    std::fprintf(stderr, RUNNER_NAME ": %s\n"
++        "usage: " RUNNER_NAME " ROM.nds [--ram " RAM_OPTIONS "] [--no-jit] [--headless --frames N]\n"
++        "       [--guest-frame-pc ADDR --guest-csv FILE [--guest-wram ADDR]]\n"
++        "       [--arm9-profile NEW_DIR --profile-window START:END [--profile-focus HEX_PC:HEX_SIZE]]\n"
++        "       [--arm9-costs I:D:WB] (timed only, percentages 0, 50 or 100)\n"
++        "       [--arm9-cache off|report|timed] [--cache-csv FILE] [--cache-counter ADDR] [--sd-output NEW_DIR]\n"
++        "       [--shot FILE.png] [--dump ADDR:LEN:FILE]... [--expect ADDR=VALUE]... [--scale N] [--fast] [--verbose]\n", why);
++    std::exit(2);
++}
++
++u32 ParseU32(const std::string& s) { return (u32)std::strtoul(s.c_str(), nullptr, 0); }
++
++Options ParseArgs(int argc, char** argv)
++{
++    Options o;
++    for (int i = 1; i < argc; i++)
++    {
++        std::string a = argv[i];
++        auto next = [&]() -> std::string { if (i + 1 >= argc) Usage(("missing value for " + a).c_str()); return argv[++i]; };
++        if (a == "--ram") o.ram_mb = ParseU32(next());
++        else if (a == "--arm9-profile") o.profileDir = next();
++        else if (a == "--profile-focus")
++        {
++            const auto v = next();
++            const auto split = v.find(':');
++            auto parseHex = [](const std::string& part, u32& result)
++            {
++                const char* first = part.data();
++                const char* last = first + part.size();
++                if (part.size() >= 2 && part[0] == '0' && (part[1] == 'x' || part[1] == 'X')) first += 2;
++                auto parsed = std::from_chars(first, last, result, 16);
++                return parsed.ec == std::errc{} && parsed.ptr == last;
++            };
++            if (o.focusSize || split == std::string::npos ||
++                !parseHex(v.substr(0, split), o.focusStart) || !parseHex(v.substr(split+1), o.focusSize) ||
++                (o.focusStart & 1) || !o.focusSize || u64(o.focusStart) + o.focusSize > 0x100000000ULL)
++                Usage("--profile-focus expects one HEX_PC:HEX_SIZE range from nm -S");
++        }
++        else if (a == "--profile-window")
++        {
++            const std::string v = next();
++            const char* end = v.data() + v.size();
++            auto first = std::from_chars(v.data(), end, o.profileStart);
++            if (first.ec != std::errc{} || first.ptr == end || *first.ptr != ':')
++                Usage("--profile-window expects decimal START:END boundary indices");
++            auto last = std::from_chars(first.ptr+1, end, o.profileEnd);
++            if (last.ec != std::errc{} || last.ptr != end || o.profileEnd <= o.profileStart)
++                Usage("--profile-window requires END > START");
++        }
++        else if (a == "--arm9-cache") o.cache = next();
++        else if (a == "--arm9-costs")
++        {
++            if (o.customCosts) Usage("specify --arm9-costs only once");
++            o.customCosts = true;
++            const auto value = next();
++            const char* cursor = value.data();
++            const char* end = cursor + value.size();
++            for (auto* field : {&o.instructionPercent, &o.readPercent, &o.writebackPercent})
++            {
++                auto result = std::from_chars(cursor, end, *field);
++                if (result.ec != std::errc{} || (*field != 0 && *field != 50 && *field != 100)
++                    || (field == &o.writebackPercent ? result.ptr != end : result.ptr == end || *result.ptr != ':'))
++                    Usage("--arm9-costs expects I:D:WB with each percentage 0, 50 or 100");
++                cursor = result.ptr + (result.ptr != end);
++            }
++        }
++        else if (a == "--cache-csv") o.cacheCsv = next();
++        else if (a == "--guest-csv") o.guestCsv = next();
++        else if (a == "--cache-counter" || a == "--guest-frame-pc" || a == "--guest-wram")
++        {
++            const auto value = next();
++            char* end = nullptr;
++            const auto addr = std::strtoull(value.c_str(), &end, 0);
++            if (!addr || value[0] == '-' || addr > UINT32_MAX || *end)
++                Usage(("invalid address for " + a).c_str());
++            if (a == "--guest-frame-pc")
++            {
++                o.guestPC = (u32)addr & ~1u; // allow a Thumb function pointer
++                if (!o.guestPC) Usage("invalid --guest-frame-pc");
++            }
++            else if (a == "--guest-wram") o.guestWram = (u32)addr;
++            else o.counter = (u32)addr;
++        }
++        else if (a == "--sd-output") o.sdOutput = next();
++        else if (a == "--no-jit") o.jit = false;
++        else if (a == "--headless") o.headless = true;
++        else if (a == "--fast") o.fast = true;
++        else if (a == "--frames") o.frames = std::strtoull(next().c_str(), nullptr, 0);
++        else if (a == "--scale") o.scale = (int)ParseU32(next());
++        else if (a == "--shot") o.shot = next();
++        else if (a == "--wav") o.wav = next();
++        else if (a == "--coverage") o.coverage = next();
++        else if (a == "--romwatch")
++        {
++            // PTRADDR holds the watched buffer's address once the game sets it; FILE gets
++            // one row per frame of LEN/128K words (bit = a 4 KB page read that frame).
++            const std::string v = next();
++            const size_t c1 = v.find(':'), c2 = v.find(':', c1 + 1);
++            if (c1 == std::string::npos || c2 == std::string::npos) Usage("--romwatch PTRADDR:LEN:FILE");
++            o.romwatch_ptr = ParseU32(v.substr(0, c1));
++            o.romwatch_len = ParseU32(v.substr(c1 + 1, c2 - c1 - 1));
++            o.romwatch = v.substr(c2 + 1);
++        }
++        else if (a == "--regs") o.regs = true;
++        else if (a == "--verbose") Platform::g_log_level = Platform::LogLevel::Debug;
++        else if (a == "--dump")
++        {
++            std::string v = next();
++            size_t c1 = v.find(':'), c2 = v.find(':', c1 + 1);
++            if (c1 == std::string::npos || c2 == std::string::npos) Usage("--dump wants ADDR:LEN:FILE");
++            o.dumps.push_back({ParseU32(v.substr(0, c1)), ParseU32(v.substr(c1 + 1, c2 - c1 - 1)), v.substr(c2 + 1)});
++        }
++        else if (a == "--expect")
++        {
++            std::string v = next();
++            size_t eq = v.find('=');
++            if (eq == std::string::npos) Usage("--expect wants ADDR=VALUE");
++            o.expects.push_back({ParseU32(v.substr(0, eq)), ParseU32(v.substr(eq + 1))});
++        }
++        else if (!a.empty() && a[0] == '-') Usage(("unknown option " + a).c_str());
++        else if (o.rom.empty()) o.rom = a;
++        else Usage("more than one ROM given");
++    }
++    if (o.rom.empty()) Usage("no ROM given");
++    if (o.headless && o.frames == 0) Usage("--headless needs --frames N");
++    if (o.ram_mb != 0 && o.ram_mb != 4) Usage("the stock runner uses 4 MiB");
++    if (o.cache != "off" && o.cache != "report" && o.cache != "timed")
++        Usage("--arm9-cache expects off, report or timed");
++    if (o.customCosts && o.cache != "timed") Usage("--arm9-costs needs --arm9-cache timed");
++    if (o.cache != "off" && o.jit) Usage("--arm9-cache needs --no-jit");
++    if (o.cache == "off" && !o.cacheCsv.empty()) Usage("--cache-csv needs --arm9-cache report or timed");
++    if ((o.guestPC == 0) != o.guestCsv.empty() || (o.guestWram && !o.guestPC))
++        Usage("use --guest-frame-pc and --guest-csv together, optionally with --guest-wram");
++    if ((o.profileEnd != 0) != !o.profileDir.empty() || (o.profileEnd && !o.guestPC))
++        Usage("--arm9-profile needs --profile-window, --guest-frame-pc and --guest-csv");
++    if (o.focusSize && !o.profileEnd) Usage("--profile-focus needs --arm9-profile");
++    if (o.guestPC && o.cache == "off") Usage("--guest-frame-pc needs --arm9-cache report or timed");
++    if (o.guestPC && o.guestCsv == o.cacheCsv) Usage("choose different guest and display CSV files");
++    if (o.counter && ((o.cacheCsv.empty() && o.guestCsv.empty()) || (o.counter & 3) ||
++        (o.counter >> 24) != 2))
++        Usage("--cache-counter needs a CSV report and an aligned main RAM address");
++    if (o.scale < 1) o.scale = 1;
++    return o;
++}
++
++std::vector<u8> ReadFile(const std::string& path)
++{
++    std::ifstream f(path, std::ios::binary);
++    return std::vector<u8>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++}
++
++// Both screens stacked, 256x384, as XRGB8888.
++bool CopyScreens(NDS& nds, std::vector<u32>& out)
++{
++    void* top = nullptr;
++    void* bottom = nullptr;
++    if (!nds.GPU.GetFramebuffers(&top, &bottom) || !top || !bottom)
++        return false;
++    out.resize(256 * 384);
++    std::memcpy(out.data(), top, 256 * 192 * 4);
++    std::memcpy(out.data() + 256 * 192, bottom, 256 * 192 * 4);
++    for (u32& px : out) px |= 0xFF000000;
++    return true;
++}
++
++bool SaveShot(NDS& nds, const std::string& path)
++{
++    std::vector<u32> px;
++    if (!CopyScreens(nds, px)) return false;
++    SDL_Surface* s = SDL_CreateSurfaceFrom(256, 384, SDL_PIXELFORMAT_XRGB8888, px.data(), 256 * 4);
++    bool ok = s && SDL_SavePNG(s, path.c_str());
++    if (s) SDL_DestroySurface(s);
++    std::fprintf(stderr, "[" RUNNER_NAME "] screenshot %s: %s\n", path.c_str(), ok ? "saved" : SDL_GetError());
++    return ok;
++}
++
++u32 KeyBit(SDL_Keycode k)
++{
++    switch (k)
++    {
++    case SDLK_X: return 1 << 0;       // A
++    case SDLK_Z: return 1 << 1;       // B
++    case SDLK_RSHIFT: return 1 << 2;  // Select
++    case SDLK_RETURN: return 1 << 3;  // Start
++    case SDLK_RIGHT: return 1 << 4;
++    case SDLK_LEFT: return 1 << 5;
++    case SDLK_UP: return 1 << 6;
++    case SDLK_DOWN: return 1 << 7;
++    case SDLK_W: return 1 << 8;       // R
++    case SDLK_Q: return 1 << 9;       // L
++    case SDLK_S: return 1 << 10;      // X
++    case SDLK_A: return 1 << 11;      // Y
++    default: return 0;
++    }
++}
++
++}
++
++int main(int argc, char** argv)
++{
++    Options opt = ParseArgs(argc, argv);
++
++    std::vector<u8> rom = ReadFile(opt.rom);
++    if (rom.empty()) { std::fprintf(stderr, RUNNER_NAME ": cannot read %s\n", opt.rom.c_str()); return 2; }
++
++    if (!SDL_Init(opt.headless ? 0 : (SDL_INIT_VIDEO | SDL_INIT_AUDIO)))
++    { std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 2; }
++
++    NDSArgs args;
++    if (!opt.jit) args.JIT = std::nullopt;
++    // Cover the selected main RAM window, one bit per halfword.
++    std::vector<u8> cov_main;
++    if (!opt.coverage.empty())
++    {
++        if (opt.jit) Usage("--coverage needs --no-jit");
++        const u32 ramBytes = (opt.ram_mb ? opt.ram_mb : 4u) << 20;
++        cov_main.assign(ramBytes / 16, 0);
++        melonDS::g_arm9_coverage = cov_main.data();
++        melonDS::g_arm9_coverage_base = 0x02000000;
++        melonDS::g_arm9_coverage_size = ramBytes;
++    }
++    ARM9CacheTiming cache;
++    std::unique_ptr<ARM9ExecutionProfile> profile;
++    if (opt.profileEnd)
++    {
++        std::error_code ec;
++        if (!std::filesystem::create_directory(opt.profileDir, ec))
++            Usage("--arm9-profile needs a new directory under a writable parent");
++        profile = std::make_unique<ARM9ExecutionProfile>();
++        profile->focusStart = opt.focusStart;
++        profile->focusSize = opt.focusSize;
++    }
++    std::ofstream report;
++    if (!opt.cacheCsv.empty())
++    {
++        report.open(opt.cacheCsv);
++        if (!report) { std::perror("cache report"); return 2; }
++        report << "display_frame,counter,legacy_cycles,model_cycles,ifetch,i_miss,read,read_miss,write,write_miss,writebacks,maintenance\n";
++    }
++    auto nds = std::make_unique<NDS>(std::move(args), nullptr);
++
++    if (opt.cache != "off")
++    {
++        cache.timed = opt.cache == "timed";
++        if (opt.customCosts)
++        {
++            cache.instructionPercent = opt.instructionPercent;
++            cache.readPercent = opt.readPercent;
++            cache.writebackPercent = opt.writebackPercent;
++            std::fprintf(stderr, "[arm9-costs I:D:WB] %u:%u:%u percent (diagnostic)\n",
++                         opt.instructionPercent, opt.readPercent, opt.writebackPercent);
++        }
++        nds->ARM9.CacheTiming = &cache;
++    }
++    // Only export into a fresh directory. Never synchronize an existing card.
++    std::optional<NDSCart::NDSCartArgs> cartArgs;
++    if (!opt.sdOutput.empty())
++    {
++        const std::filesystem::path root(opt.sdOutput);
++        std::error_code ec;
++        if (!std::filesystem::create_directory(root, ec) ||
++            !std::filesystem::create_directory(root / "files", ec))
++            Usage("--sd-output needs a new directory under a writable parent");
++        cartArgs.emplace();
++        cartArgs->SDCard = FATStorageArgs{(root / "card.img").string(), 32ULL << 20, false,
++                                         (root / "files").string()};
++    }
++    auto cart = NDSCart::ParseROM(rom.data(), (u32)rom.size(), nullptr, std::move(cartArgs));
++    if (!cart) { std::fprintf(stderr, RUNNER_NAME ": not a DS ROM: %s\n", opt.rom.c_str()); return 2; }
++    nds->SetNDSCart(std::move(cart));
++    nds->Reset();
++    nds->SetupDirectBoot(opt.rom);
++    nds->Start();
++
++    std::fprintf(stderr, "[" RUNNER_NAME "] DS mode, main RAM %u MB (mask %08X), JIT %s\n",
++        (nds->MainRAMMask + 1) >> 20, nds->MainRAMMask, opt.jit ? "on" : "off");
++
++    SDL_Window* window = nullptr;
++    SDL_Renderer* renderer = nullptr;
++    SDL_Texture* texture = nullptr;
++    SDL_AudioStream* audio = nullptr;
++    // --wav: the SPU's stereo s16 output (48000 Hz here), header patched with the length at exit.
++    FILE* wav = opt.wav.empty() ? nullptr : std::fopen(opt.wav.c_str(), "wb");
++    u32 wav_bytes = 0;
++    if (wav) { u8 hdr[44] = {}; std::fwrite(hdr, 1, 44, wav); }
++    if (!opt.headless)
++    {
++        std::string title = "melonDS (" + std::to_string(opt.ram_mb ? opt.ram_mb : 4) + " MB)";
++        if (!SDL_CreateWindowAndRenderer(title.c_str(), 256 * opt.scale, 384 * opt.scale, SDL_WINDOW_RESIZABLE, &window, &renderer))
++        { std::fprintf(stderr, "window: %s\n", SDL_GetError()); return 2; }
++        SDL_SetRenderLogicalPresentation(renderer, 256, 384, SDL_LOGICAL_PRESENTATION_LETTERBOX);
++        texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, 256, 384);
++        SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST);
++        SDL_AudioSpec spec{SDL_AUDIO_S16, 2, 48000};
++        audio = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
++        if (audio) SDL_ResumeAudioStreamDevice(audio);
++        else std::fprintf(stderr, "[" RUNNER_NAME "] no audio: %s\n", SDL_GetError());
++    }
++
++    const double frame_ns = 1e9 * 560190.0 / 33513982.0; // one DS frame
++    u64 next_frame = SDL_GetTicksNS();
++    u64 start = next_frame;
++    u32 keys = 0;
++    bool touching = false;
++    bool quit = false;
++    u64 frame = 0;
++    u64 boundary = 0;
++    std::ofstream guest;
++    if (opt.guestPC)
++    {
++        // Inspect the backing store directly. Sampling MMIO, using a guest
++        // hook or advancing the cache model would perturb the measurement.
++        constexpr u32 bytes = 128 * 1024;
++        const u32 start = opt.guestWram & nds->MainRAMMask;
++        if (opt.guestWram && ((opt.guestWram >> 24 != 2)
++            || start > nds->MainRAMMask + 1u - bytes || (opt.guestWram >> 24 == 2 && opt.guestWram > 0x03000000u - bytes)))
++            Usage("--guest-wram must point at 128 KiB of contiguous main RAM");
++        guest.open(opt.guestCsv);
++        if (!guest) { std::perror("guest report"); return 2; }
++        guest << "boundary,display_frame,counter,arm9_timestamp,legacy_cycles,model_cycles,i_miss,read_miss,write_miss,wram_fnv64\n";
++        cache.boundaryPC = opt.guestPC;
++        cache.onBoundary = [&, start]()
++        {
++            const auto& c = cache.stats;
++            u32 count = 0;
++            if (opt.counter)
++            {
++                const u8* p = nds->MainRAM + (opt.counter & nds->MainRAMMask);
++                for (int i = 0; i < 4; ++i) count |= (u32)p[i] << (8 * i);
++            }
++            if (profile)
++            {
++                if (boundary == opt.profileStart) cache.profile = profile.get();
++                if (boundary == opt.profileEnd) cache.profile = nullptr;
++                if (cache.profile) cache.profile->Entry();
++            }
++            guest << boundary++ << ',' << frame << ',' << count << ',' << nds->ARM9Timestamp
++                  << ',' << c.original << ',' << c.estimated << ',' << c.imiss << ',' << c.rmiss << ',' << c.wmiss << ',';
++            if (opt.guestWram)
++            {
++                u64 hash = 14695981039346656037ull;
++                for (u32 i = 0; i < bytes; ++i)
++                    hash = (hash ^ nds->MainRAM[start+i]) * 1099511628211ull;
++                guest << std::hex << std::setw(16) << std::setfill('0') << hash << std::dec;
++            }
++            guest << '\n';
++        };
++    }
++    std::vector<s16> samples(2 * 4096);
++    std::vector<u32> pixels;
++
++    if (!opt.romwatch.empty() && opt.jit) Usage("--romwatch needs --no-jit");
++    if (!opt.romwatch.empty() && opt.frames == 0) Usage("--romwatch needs --frames N");
++    const u32 rw_words = (opt.romwatch_len + 0x1FFFFu) >> 17;
++    std::vector<u32> rw_rows(opt.romwatch.empty() ? 0 : (size_t)rw_words * opt.frames);
++
++    while (!quit && !Platform::g_stop_requested && (opt.frames == 0 || frame < opt.frames))
++    {
++        if (!rw_rows.empty())
++        {
++            if (!melonDS::g_romwatch_base)
++            {
++                const u32 base = nds->ARM9Read32(opt.romwatch_ptr);
++                if (base)
++                {
++                    melonDS::g_romwatch_base = base;
++                    melonDS::g_romwatch_size = opt.romwatch_len;
++                    std::fprintf(stderr, "[" RUNNER_NAME "] romwatch %08X+%X from frame %" PRIu64 "\n", base, opt.romwatch_len, frame);
++                }
++            }
++            melonDS::g_romwatch_row = melonDS::g_romwatch_base ? &rw_rows[(size_t)frame * rw_words] : nullptr;
++        }
++        if (window)
++        {
++            SDL_Event e;
++            while (SDL_PollEvent(&e))
++            {
++                switch (e.type)
++                {
++                case SDL_EVENT_QUIT: quit = true; break;
++                case SDL_EVENT_KEY_DOWN:
++                    if (e.key.key == SDLK_ESCAPE) quit = true;
++                    else if (e.key.key == SDLK_F12 && !e.key.repeat)
++                        SaveShot(*nds, opt.shot.empty() ? RUNNER_NAME "-shot.png" : opt.shot);
++                    keys |= KeyBit(e.key.key);
++                    break;
++                case SDL_EVENT_KEY_UP: keys &= ~KeyBit(e.key.key); break;
++                case SDL_EVENT_MOUSE_BUTTON_DOWN:
++                case SDL_EVENT_MOUSE_MOTION:
++                case SDL_EVENT_MOUSE_BUTTON_UP:
++                {
++                    float x = e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x;
++                    float y = e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y;
++                    SDL_RenderCoordinatesFromWindow(renderer, x, y, &x, &y);
++                    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) touching = true;
++                    if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) { touching = false; nds->ReleaseScreen(); }
++                    if (touching && y >= 192 && y < 384 && x >= 0 && x < 256)
++                        nds->TouchScreen((u16)x, (u16)(y - 192));
++                    break;
++                }
++                default: break;
++                }
++            }
++        }
++
++        nds->SetKeyMask(~keys & 0xFFF);
++        const auto prev = cache.stats;
++        nds->RunFrame();
++        frame++;
++        if (report.is_open())
++        {
++            const auto& c = cache.stats;
++            report << frame << ',' << (opt.counter ? nds->ARM9Read32(opt.counter) : 0)
++                   << ',' << c.original - prev.original << ',' << c.estimated - prev.estimated
++                   << ',' << c.ifetch - prev.ifetch << ',' << c.imiss - prev.imiss
++                   << ',' << c.read - prev.read << ',' << c.rmiss - prev.rmiss
++                   << ',' << c.write - prev.write << ',' << c.wmiss - prev.wmiss
++                   << ',' << c.writebacks - prev.writebacks << ',' << c.maintenance - prev.maintenance << '\n';
++        }
++
++        int avail = nds->SPU.GetOutputSize();
++        while (avail > 0)
++        {
++            int got = nds->SPU.ReadOutput(samples.data(), std::min(avail, 4096));
++            if (got <= 0) break;
++            if (audio) SDL_PutAudioStreamData(audio, samples.data(), got * 2 * (int)sizeof(s16));
++            if (wav) wav_bytes += (u32)std::fwrite(samples.data(), 1, got * 4, wav);
++            avail -= got;
++        }
++
++        if (window && CopyScreens(*nds, pixels))
++        {
++            SDL_UpdateTexture(texture, nullptr, pixels.data(), 256 * 4);
++            SDL_RenderClear(renderer);
++            SDL_RenderTexture(renderer, texture, nullptr, nullptr);
++            SDL_RenderPresent(renderer);
++        }
++
++        if (window && !opt.fast)
++        {
++            next_frame += (u64)frame_ns;
++            u64 now = SDL_GetTicksNS();
++            if (next_frame > now) SDL_DelayPrecise(next_frame - now);
++            else if (now - next_frame > 100000000) next_frame = now; // fell behind: don't spiral
++        }
++    }
++
++    double secs = (SDL_GetTicksNS() - start) / 1e9;
++    std::fprintf(stderr, "[" RUNNER_NAME "] %" PRIu64 " frames in %.2f s (%.1f fps)\n", frame, secs, secs > 0 ? frame / secs : 0.0);
++
++    melonDS::g_romwatch_row = nullptr;  // the dumps below read memory too
++    if (!rw_rows.empty())
++    {
++        FILE* f = std::fopen(opt.romwatch.c_str(), "wb");
++        if (f) { std::fwrite(rw_rows.data(), 4, (size_t)rw_words * frame, f); std::fclose(f); }
++    }
++    if (!opt.shot.empty() && opt.headless)
++        SaveShot(*nds, opt.shot);
++
++    for (const Dump& d : opt.dumps)
++    {
++        std::vector<u8> buf(d.len);
++        for (u32 i = 0; i < d.len; i++) buf[i] = nds->ARM9Read8(d.addr + i);
++        std::ofstream f(d.file, std::ios::binary);
++        f.write(reinterpret_cast<const char*>(buf.data()), buf.size());
++        std::fprintf(stderr, "[" RUNNER_NAME "] dumped %u bytes from %08X to %s\n", d.len, d.addr, d.file.c_str());
++    }
++
++    int rc = 0;
++    if (guest.is_open())
++    {
++        cache.onBoundary = {};
++        guest.close();
++        if (!guest) { std::perror("guest report"); rc = 2; }
++        else if (!boundary) { std::fprintf(stderr, "guest frame PC was never reached\n"); rc = 1; }
++    }
++    if (opt.regs)
++    {
++        auto& a9 = nds->ARM9;
++        std::fprintf(stderr, "[" RUNNER_NAME "] ARM9 pc=%08X lr=%08X sp=%08X cpsr=%08X r0-r3=%08X %08X %08X %08X\n",
++            a9.R[15], a9.R[14], a9.R[13], a9.CPSR, a9.R[0], a9.R[1], a9.R[2], a9.R[3]);
++        std::fprintf(stderr, "[" RUNNER_NAME "] ARM7 pc=%08X lr=%08X\n", nds->ARM7.R[15], nds->ARM7.R[14]);
++    }
++    for (const Expect& x : opt.expects)
++    {
++        u32 v = nds->ARM9Read32(x.addr);
++        bool ok = v == x.value;
++        std::fprintf(stderr, "[" RUNNER_NAME "] expect [%08X] == %08X: got %08X %s\n", x.addr, x.value, v, ok ? "PASS" : "FAIL");
++        if (!ok) rc = 1;
++    }
++
++    if (!opt.coverage.empty())
++    {
++        FILE* f = std::fopen(opt.coverage.c_str(), "wb");
++        if (f) { std::fwrite(cov_main.data(), 1, cov_main.size(), f); std::fclose(f); }
++        melonDS::g_arm9_coverage = nullptr;
++    }
++    if (wav)
++    {
++        auto le = [](u8* p, u32 v, int n) { for (int i = 0; i < n; i++) p[i] = (u8)(v >> (8 * i)); };
++        u8 h[44];
++        std::memcpy(h, "RIFF", 4); le(h + 4, 36 + wav_bytes, 4); std::memcpy(h + 8, "WAVEfmt ", 8);
++        le(h + 16, 16, 4); le(h + 20, 1, 2); le(h + 22, 2, 2); le(h + 24, 48000, 4); le(h + 28, 48000 * 4, 4);
++        le(h + 32, 4, 2); le(h + 34, 16, 2); std::memcpy(h + 36, "data", 4); le(h + 40, wav_bytes, 4);
++        std::fseek(wav, 0, SEEK_SET); std::fwrite(h, 1, 44, wav); std::fclose(wav);
++    }
++    if (report.is_open())
++    {
++        report.close();
++        if (!report) { std::perror("cache report"); rc = 2; }
++    }
++    if (opt.cache != "off")
++    {
++        const auto& c = cache.stats;
++        std::fprintf(stderr, "[arm9-cache %s] legacy=%" PRIu64 " model=%" PRIu64
++            " I-misses=%" PRIu64 "/%" PRIu64 " read-misses=%" PRIu64 "/%" PRIu64
++            " write-misses=%" PRIu64 "/%" PRIu64 " writebacks=%" PRIu64 "\n",
++            opt.cache.c_str(), c.original, c.estimated, c.imiss, c.ifetch,
++            c.rmiss, c.read, c.wmiss, c.write, c.writebacks);
++    }
++    if (profile)
++    {
++        cache.profile = nullptr;
++        if (boundary <= opt.profileEnd || profile->overflow)
++        {
++            std::fprintf(stderr, "%s\\n", profile->overflow ? "profile row limit exceeded, shorten the window"
++                                                               : "guest profile window incomplete");
++            rc = 1;
++        }
++        else if (!WriteExecutionReport(opt.profileDir, *profile, opt.profileStart, opt.profileEnd))
++        {
++            std::fprintf(stderr, "error writing ARM9 execution profile\\n");
++            rc = 2;
++        }
++    }
++    nds.reset();
++    if (audio) SDL_DestroyAudioStream(audio);
++    if (texture) SDL_DestroyTexture(texture);
++    if (renderer) SDL_DestroyRenderer(renderer);
++    if (window) SDL_DestroyWindow(window);
++    SDL_Quit();
++    return rc;
++}
+diff --git a/tools/bigram_runner/platform.cpp b/tools/bigram_runner/platform.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..645d3798b29419a0be7aff1e7344da3080b44726
+--- /dev/null
++++ b/tools/bigram_runner/platform.cpp
+@@ -0,0 +1,201 @@
++// Minimal melonDS Platform layer for the big-RAM runner: files, threads, logging.
++// No Wi-Fi, local multiplayer, camera, microphone, AAC or add-ons.
++
++#include <chrono>
++#include <condition_variable>
++#include <cstdarg>
++#include <cstdio>
++#include <mutex>
++#include <thread>
++#include <dlfcn.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "Platform.h"
++
++namespace melonDS::Platform
++{
++
++int g_log_level = LogLevel::Warn;
++bool g_stop_requested = false;
++
++void SignalStop(StopReason reason, void*)
++{
++    std::fprintf(stderr, "[melonds-bigram] emulator stopped (reason %d)\n", (int)reason);
++    g_stop_requested = true;
++}
++
++static std::string ModeString(FileMode mode, bool exists)
++{
++    if (mode & FileMode::Append)
++        return (mode & FileMode::Read) ? "a+b" : "ab";
++    if ((mode & FileMode::ReadWrite) == FileMode::Read)
++        return "rb";
++    // Write (possibly with Read)
++    bool preserve = (mode & FileMode::Preserve) && exists;
++    if (preserve)
++        return "r+b";
++    return (mode & FileMode::Read) ? "w+b" : "wb";
++}
++
++FileHandle* OpenFile(const std::string& path, FileMode mode)
++{
++    if ((mode & (FileMode::ReadWrite | FileMode::Append)) == FileMode::None)
++        return nullptr;
++    bool exists = FileExists(path);
++    if ((mode & FileMode::Write) && (mode & FileMode::NoCreate) && !exists)
++        return nullptr;
++    std::string m = ModeString(mode, exists);
++    if (mode & FileMode::Text)
++        m.erase(m.find('b'), 1);
++    return reinterpret_cast<FileHandle*>(std::fopen(path.c_str(), m.c_str()));
++}
++
++std::string GetLocalFilePath(const std::string& filename) { return filename; }
++FileHandle* OpenLocalFile(const std::string& path, FileMode mode) { return OpenFile(path, mode); }
++
++bool FileExists(const std::string& name)
++{
++    struct stat st;
++    return stat(name.c_str(), &st) == 0 && S_ISREG(st.st_mode);
++}
++bool LocalFileExists(const std::string& name) { return FileExists(name); }
++bool CheckFileWritable(const std::string& filepath)
++{
++    if (FileExists(filepath))
++        return access(filepath.c_str(), W_OK) == 0;
++    FILE* f = std::fopen(filepath.c_str(), "wb");
++    if (!f) return false;
++    std::fclose(f);
++    std::remove(filepath.c_str());
++    return true;
++}
++bool CheckLocalFileWritable(const std::string& filepath) { return CheckFileWritable(filepath); }
++
++static FILE* F(FileHandle* f) { return reinterpret_cast<FILE*>(f); }
++bool CloseFile(FileHandle* file) { return std::fclose(F(file)) == 0; }
++bool IsEndOfFile(FileHandle* file) { return std::feof(F(file)) != 0; }
++bool FileReadLine(char* str, int count, FileHandle* file) { return std::fgets(str, count, F(file)) != nullptr; }
++bool FileSeek(FileHandle* file, s64 offset, FileSeekOrigin origin)
++{
++    int o = origin == FileSeekOrigin::Start ? SEEK_SET : origin == FileSeekOrigin::Current ? SEEK_CUR : SEEK_END;
++    return fseeko(F(file), offset, o) == 0;
++}
++void FileRewind(FileHandle* file) { std::rewind(F(file)); }
++u64 FileRead(void* data, u64 size, u64 count, FileHandle* file) { return std::fread(data, size, count, F(file)); }
++bool FileFlush(FileHandle* file) { return std::fflush(F(file)) == 0; }
++u64 FileWrite(const void* data, u64 size, u64 count, FileHandle* file) { return std::fwrite(data, size, count, F(file)); }
++u64 FileWriteFormatted(FileHandle* file, const char* fmt, ...)
++{
++    va_list args;
++    va_start(args, fmt);
++    int n = std::vfprintf(F(file), fmt, args);
++    va_end(args);
++    return n < 0 ? 0 : (u64)n;
++}
++u64 FileLength(FileHandle* file)
++{
++    off_t pos = ftello(F(file));
++    fseeko(F(file), 0, SEEK_END);
++    off_t len = ftello(F(file));
++    fseeko(F(file), pos, SEEK_SET);
++    return len < 0 ? 0 : (u64)len;
++}
++
++void Log(LogLevel level, const char* fmt, ...)
++{
++    if ((int)level < g_log_level)
++        return;
++    va_list args;
++    va_start(args, fmt);
++    std::vfprintf(stderr, fmt, args);
++    va_end(args);
++}
++
++struct Thread { std::thread t; };
++Thread* Thread_Create(std::function<void()> func) { return new Thread{std::thread(std::move(func))}; }
++void Thread_Free(Thread* thread) { if (thread->t.joinable()) thread->t.detach(); delete thread; }
++void Thread_Wait(Thread* thread) { if (thread->t.joinable()) thread->t.join(); }
++
++struct Semaphore
++{
++    std::mutex m;
++    std::condition_variable cv;
++    int count = 0;
++};
++Semaphore* Semaphore_Create() { return new Semaphore; }
++void Semaphore_Free(Semaphore* s) { delete s; }
++void Semaphore_Reset(Semaphore* s) { std::lock_guard<std::mutex> l(s->m); s->count = 0; }
++void Semaphore_Wait(Semaphore* s)
++{
++    std::unique_lock<std::mutex> l(s->m);
++    s->cv.wait(l, [s] { return s->count > 0; });
++    s->count--;
++}
++bool Semaphore_TryWait(Semaphore* s, int timeout_ms)
++{
++    std::unique_lock<std::mutex> l(s->m);
++    if (!s->cv.wait_for(l, std::chrono::milliseconds(timeout_ms), [s] { return s->count > 0; }))
++        return false;
++    s->count--;
++    return true;
++}
++void Semaphore_Post(Semaphore* s, int count)
++{
++    { std::lock_guard<std::mutex> l(s->m); s->count += count; }
++    s->cv.notify_all();
++}
++
++struct Mutex { std::mutex m; };
++Mutex* Mutex_Create() { return new Mutex; }
++void Mutex_Free(Mutex* m) { delete m; }
++void Mutex_Lock(Mutex* m) { m->m.lock(); }
++void Mutex_Unlock(Mutex* m) { m->m.unlock(); }
++bool Mutex_TryLock(Mutex* m) { return m->m.try_lock(); }
++
++void Sleep(u64 usecs) { std::this_thread::sleep_for(std::chrono::microseconds(usecs)); }
++
++// Saves live in memory only: this runner is for test ROMs, not games.
++void WriteNDSSave(const u8*, u32, u32, u32, void*) {}
++void WriteGBASave(const u8*, u32, u32, u32, void*) {}
++void WriteFirmware(const Firmware&, u32, u32, void*) {}
++void WriteDateTime(int, int, int, int, int, int, void*) {}
++
++void MP_Begin(void*) {}
++void MP_End(void*) {}
++int MP_SendPacket(u8*, int len, u64, void*) { return len; }
++int MP_RecvPacket(u8*, u64*, void*) { return 0; }
++int MP_SendCmd(u8*, int len, u64, void*) { return len; }
++int MP_SendReply(u8*, int len, u64, u16, void*) { return len; }
++int MP_SendAck(u8*, int len, u64, void*) { return len; }
++int MP_RecvHostPacket(u8*, u64*, void*) { return 0; }
++u16 MP_RecvReplies(u8*, u64, u16, void*) { return 0; }
++int Net_SendPacket(u8*, int len, void*) { return len; }
++int Net_RecvPacket(u8*, void*) { return 0; }
++
++void Camera_Start(int, void*) {}
++void Camera_Stop(int, void*) {}
++void Camera_CaptureFrame(int, u32* frame, int width, int height, bool, void*)
++{
++    for (int i = 0; i < width * height; i++) frame[i] = 0;
++}
++
++void Mic_Start(void*) {}
++void Mic_Stop(void*) {}
++int Mic_ReadInput(s16*, int, void*) { return 0; }
++
++AACDecoder* AAC_Init() { return nullptr; }
++void AAC_DeInit(AACDecoder*) {}
++bool AAC_Configure(AACDecoder*, int, int) { return false; }
++bool AAC_DecodeFrame(AACDecoder*, const void*, int, void*, int) { return false; }
++
++bool Addon_KeyDown(KeyType, void*) { return false; }
++void Addon_RumbleStart(u32, void*) {}
++void Addon_RumbleStop(void*) {}
++float Addon_MotionQuery(MotionQueryType, void*) { return 0.f; }
++
++DynamicLibrary* DynamicLibrary_Load(const char* lib) { return reinterpret_cast<DynamicLibrary*>(dlopen(lib, RTLD_NOW | RTLD_LOCAL)); }
++void DynamicLibrary_Unload(DynamicLibrary* lib) { dlclose(lib); }
++void* DynamicLibrary_LoadFunction(DynamicLibrary* lib, const char* name) { return dlsym(lib, name); }
++
++}

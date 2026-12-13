@@ -1,0 +1,155 @@
+# Go tools for DS builds
+
+[`cmd/snesds`](cmd/snesds/) is the host CLI for preparing recompiled code, building cartridge assets and inspecting performance. It uses the Go standard library. The host tests run without the DS SDK, a ROM or an emulator. Commands that inspect object files or link code use the ARM tools from [Wonderful and BlocksDS](README.md#try-it-without-a-game).
+
+## Run the tools
+
+From the platform checkout, use Go 1.27.4 or newer, matching `snesrecomp-go`.
+
+```sh
+go test ./...
+sh tools/snesds --help
+sh tools/snesds code-pages link --help
+```
+
+The [launcher](tools/snesds) uses `go run` in the platform's own module with `GOWORK=off`. Input and output paths stay relative to the caller's working directory. This also works when a port symlinks the platform into a build directory.
+
+For a build that invokes the tool many times, compile it once. Run these commands from the platform root before starting the game build.
+
+```sh
+mkdir -p build
+GOWORK=off go build -o build/snesds ./cmd/snesds
+export SNESDS_TOOL="$PWD/build/snesds"
+```
+
+The launcher uses this executable directly until you unset `SNESDS_TOOL`. Use an absolute path. Rebuild it after updating the platform. A game build can also call the executable directly.
+
+## Updating a port
+
+### Platform names
+
+Ports moving from a bundled copy need to update the adapter and build scripts together. The standalone platform exports one set of names. Keep game-specific aliases in the adapter.
+
+| Interface | Names to use |
+| --- | --- |
+| C and assembly | Include [`snesds.h`](include/snesds.h) for `SnesDs_CoroutinePrepare` and `SnesDs_CoroutineSwitch`. The ARM7 and ARM9 memory layout is in [`snesds_shared.h`](include/snesds_shared.h) with type `SnesDsShared`. |
+| Build settings | Use `SNESDS_STOCK_RAM`, `SNESDS_ROM_PAGING`, `SNESDS_CFLAGS`, `SNESDS_ARM7_CFLAGS` and `SNESDS_LDFLAGS`. Platform defines use `SNESDS_`, including `SNESDS_ARM7_` for ARM7 options. The portable runtime keeps its `SNESRECOMP_` defines. |
+| Native overlays | Implement `SnesDs_CodeInvoke` and, for native-first pages, `SnesDs_CodeInvokeFallback`. Scene headers expect `SnesDsScene`. Exclude `snesds_code_page_*.c` from resident compilation and use the manifest for `SnesDs_CodeBody_*` entries. |
+| Packed records | A retail packed build uses `-DSNESDS_STOCK_PACKED_IR=1` on both CPUs and `-Wl,--defsym=snesds_stock_packed_ir=1` for the ARM9 link. |
+| Startup and reports | `tools/make_nds.sh` writes `build/game/snesds.nds`. Look up `g_snesds_debug` and `g_snesds_trace_*` in the matching ELF. Hardware reports start with `# snesds-hw-v1`. |
+
+Rebuild any cached `SNESDS_TOOL` executable. Start from fresh generated banks, rerun the split or packing step, then rebuild the core, both processors and the cartridge. Old generated stubs and link manifests refer to the earlier symbols.
+
+### Go commands
+
+The ARM9, packaging and timing scripts already invoke the Go tool. Update any direct script calls in your own adapter when you change the platform pin. Replace the interpreter and script path with `sh "$SNESDS_ROOT/tools/snesds"` followed by the command below. The former underscore-separated script names now use hyphens. Arguments may follow or precede flags. From the game build directory, for example, a split step looks like this.
+
+```sh
+sh "$SNESDS_ROOT/tools/snesds" code-pages split \
+  --full full --resident resident --output gen \
+  --partition partition.json --manifest pages.json
+```
+
+Use the following interfaces in place of importing build scripts.
+
+| Operation | Interface |
+| --- | --- |
+| Find generated functions | `code-pages index --full DIR [--output FILE]` returns a JSON array in bank and source order. Each entry has `name`, `file` and byte offsets `start` (inclusive) and `end` (exclusive) in that bank. |
+| Read the linked ARM image | `arm-elf ELF [--no-relocs]` emits JSON with `symbols` and `relocations`. A Go caller can use [`armelf.Read(path, withRelocs)`](armelf/elf.go) directly. Link with `-Wl,--emit-relocs` to retain relocations. |
+| Group related functions | `code-layout install --elf ELF --shared COPY --blocksds SDK --report REGIONS --groups FILE` writes the group list and a linker script. It prints layout statistics as JSON. |
+| Check a relink | `code-layout measure --elf ELF --groups FILE` reports neighbor distances using the new addresses. Both layout commands accept `--symbols FILE` for saved `arm-none-eabi-nm -S` output. |
+
+Use a **private build copy** for `code-layout install`. It replaces the stock linker reference in `COPY/arm9/ds_arm9_4mb.specs` and creates `COPY/arm9/clustered.ld`. Pass the recompiler's region report with its `routines` array. Use `--exclude NAME` repeatedly or `--exclude-file FILE` for overlays. `--affinity` groups small callees observed next to each other in the linked code.
+
+## Build commands
+
+Always start a split or record rewrite with a fresh working copy of the generated sources. The working files are changed in place.
+
+| Command | Inputs and output |
+| --- | --- |
+| `code-pages plan` | Use `--full DIR --reference-elf ELF --capacity BYTES --target-bytes BYTES --output FILE` to estimate a partition from the unsplit image. `--seed FILE` preserves groups and `--keep SYMBOL` retains a resident entry. |
+| `code-pages split` | Start with `--output` containing a copy of `--resident`. Use `--full` for the complete source. The partition is a JSON array of arrays of symbol names. The command writes resident entry points, overlay C files and a link manifest. Use `--native-first FILE` for resident native guards and `--scenes FILE --scene-routes HEADER` for [scene copies](#scene-routing). |
+| `code-pages link` | After compiling the generated C, pass `--manifest FILE --objects DIR --resident-elf ELF --output DIR --capacity BYTES` and one `--origin ADDRESS` per cache slot. The linker checks actual size, writable state and entry offsets. See `--help` for wider slots, support objects and parallel shards. |
+| `pack-pages DIR OUTPUT` | Collect `pXXXX-sN.bin` images into an indexed `pages.bin` for NitroFS. Use a clean image directory so old slots cannot enter the archive. |
+| `pack-ir SOURCE ASSETS` | Rewrite compact runs and put the matching `ir-*.bin` in the asset directory. The default is paged. `--hot-records FILE` takes one 24-digit hexadecimal hash per line. Add `--direct-hot` for direct access to the preloaded prefix. Use `--resident-image` alone for the entire pool. `--manifest FILE` records byte offset, length and symbol as TSV. |
+| `itcm-objects LIST[,LIST...] LIB OUTDIR` | Copy selected objects with function sections renamed for ITCM. Lists accept `symbol`, `symbol@member.o`, a leading `?` for optional symbols and `#` comments. Object paths go to standard output. |
+| `check-separation ROOT PLATFORM_OBJS GAME_OBJS RUNTIME_OBJS NAME_REGEX` | Check platform sources and object dependencies. Supply colon-separated game object directories, the permitted runtime directory and a Go regular expression for game names. The checker uses `arm-none-eabi-gcc-nm` for LTO objects when available. |
+| `fix-arm7 CARTRIDGE` | Update the expanded-memory build's ARM7 addresses and header CRC in place. The retail build skips this step. |
+
+### Scene routing
+
+The adapter supplies a 16-bit key to the generated `SceneForKey` function.
+Pass a JSON array to `--scenes` and a header path to `--scene-routes`.
+Each scene lists functions from the partition and at least one selector.
+
+```json
+[
+  {"name": "shared", "key_ranges": [[100, 199], [300, 399]], "entries": ["update"]},
+  {"name": "exception", "keys": [125, 250], "entries": ["update", "draw"]}
+]
+```
+
+Exact `keys` take precedence over inclusive `key_ranges`, so key 125 selects
+the second scene. Unmatched keys return `NULL`. A scene may use both selectors.
+Use integers from 0 through 65535. Duplicate exact keys, overlapping ranges
+and unknown fields are errors. The optional `name` labels the manifest only.
+
+When migrating a port, replace any game-specific fallback flag with explicit
+ranges. For a key composed of a group byte and an index byte, groups
+`first` through `last` span `first * 256` through `last * 256 + 255`.
+
+### Packaging assets
+
+Run [`tools/make_nds.sh`](tools/make_nds.sh) from the port's build directory.
+Its four optional arguments supply `rom.sfc`, `save.srm`, `replay.rec` and
+`post.rec` in NitroFS. Pass `""` to skip a position. The adapter controls
+when to use the second recording. The script rebuilds `build/game/nitrofs`
+and writes `build/game/snesds.nds`.
+
+- Set `SNESDS_CODE_PAGES_DIR` to the directory of linked page images to pack
+  them into `nitro:/pages.bin`.
+- Set `SNESDS_PACKED_IR_ASSET` to the `ir-*.bin` file produced by `pack-ir`.
+  The script preserves the filename referenced by the generated header.
+
+## Diagnostics and reports
+
+| Command | Purpose |
+| --- | --- |
+| `fixtures` | Generate the deterministic LZ10 workload in a clean working directory. [`diagnostics/build.sh`](diagnostics/build.sh) runs this automatically. |
+| `compare --summary FILE`, `compare --arm7 FILE`, `compare REFERENCE DEVICE` | Summarize the last complete timing capture, report ARM7 contention or compare two runs. See the [timing guide](diagnostics/README.md). |
+| `coverage-report [--core-lib ARCHIVE]... ELF MAP GEN_DIR NAME=FILE.cov...` | Attribute [main RAM coverage](#measure-code-coverage) to linked functions, by object and replay. |
+| `profile-report ELF DUMP [N]` | Resolve sampled ARM9 PCs and optional destination addresses. The default is the top 30. |
+| `rom-census-report DIR [NAME...]` | Read `NAME.rw` ROM watch traces, measure working sets and estimate page loads for a 1 MiB ROM. Omitting names selects all traces in the directory. |
+
+## Measure code coverage
+
+Run the [patched interpreter](patches/melonDS/README.md) with `--no-jit --coverage FILE`.
+Use the unstripped ARM9 ELF, linker map and generated C from the **same build** as the
+cartridge. From the game's working directory, compare two runs with
+
+```sh
+sh "$SNESDS_ROOT/tools/snesds" coverage-report \
+  build/game/game.elf build/game/game.map gen \
+  intro=intro.cov level=level.cov
+```
+
+The runner stores one bit per halfword. The CLI uses the file size to select
+the address window. A retail capture is 256 KiB starting at `0x02000000`.
+A 32 MiB capture is 2 MiB starting at `0x0C000000`, including code linked at
+`0x0D000000`. The runner's 8 and 16 MiB diagnostic captures use the retail
+base. Keep each report to one memory layout. The bitmap carries no build ID.
+
+An entry anywhere in a function counts its full linked size as reached.
+Use a timing profile to measure execution cost. ITCM is outside the captured
+window. For a wider census, disable ITCM placement in the comparison build
+and check its map. Overlays reusing a slot cannot be distinguished by these address bits alone.
+
+The report identifies core archives by their generated bank, dispatch or compact
+objects. It also accepts `SNESDS_CORE_LIB` from the build environment. For a
+separate native archive, pass `--core-lib libgame.a`. Repeat the option for
+multiple libraries. Explicit names replace the environment value and supplement
+automatic discovery. Archive matching uses the filename from the map. Generated
+code retains its own category inside a core archive. Object attribution depends
+on the linker retaining that information, which LTO can change.
+
+The optional [melonDS patches](patches/melonDS/README.md) carry a separate Go module for emulator-specific reports (`nds-report guest`, `cache` and `execution`) and the expanded-memory test cartridge. Build those tools in the patched emulator checkout.

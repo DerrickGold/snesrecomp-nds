@@ -1,0 +1,74 @@
+#ifndef SNESDS_RUNTIME_CONFIG_H
+#define SNESDS_RUNTIME_CONFIG_H
+
+/* The ARM9 linker maps these sections to tightly coupled data memory. */
+#define SNESRECOMP_HOT_BSS __attribute__((section(".sbss")))
+#define SNESRECOMP_HOT_DATA __attribute__((section(".dtcm")))
+
+/* Source attributes keep the selected functions in ITCM through LTO. */
+#if SNESDS_LTO_ITCM
+#define SNESRECOMP_HOT_CODE(name) __attribute__((section(".itcm." #name)))
+#endif
+
+// Optional placement for ports with space beyond the common ITCM list.
+// The first 256 packed handlers use a 1 KiB jump table in DTCM.
+#if SNESDS_FAST_RESIDENT
+#define SNESRECOMP_HOT_DISPATCH_BSS SNESRECOMP_HOT_BSS
+#define SNESRECOMP_HOT_DISPATCH_DATA SNESRECOMP_HOT_DATA
+#define SNESRECOMP_ROM_WORD_ACCESS 1
+#define SNESRECOMP_HDMA_REPEAT_FAST 1
+#define SNESRECOMP_COMPACT_DISPATCH_ATTRIBUTES __attribute__((section(".dtcm.dispatch")))
+#define SNESRECOMP_HOT_DISPATCH(name) SNESRECOMP_HOT_CODE(name)
+#endif
+
+/* The secondary dispatch probe and DSP input share the extra ITCM budget. */
+#if SNESDS_ITCM_TRANSFERS
+#define SNESRECOMP_HOT_TRANSFER(name) SNESRECOMP_HOT_DISPATCH(name)
+#endif
+
+/* A split executor can use ITCM for its primary handlers and helpers.
+ * Keep occasional video functions in main RAM and let the caller choose
+ * a handler count that fits alongside the remaining runtime. */
+#if SNESDS_ITCM_EXECUTOR
+#define SNESRECOMP_HOT_VIDEO(name)
+#define SNESRECOMP_HOT_VIDEO_DISPATCH(name)
+#define SNESRECOMP_HOT_PACKED_HELPER(name) SNESRECOMP_HOT_CODE(name)
+#define SNESRECOMP_COMPACT_RUN_ATTRIBUTES __attribute__((target("arm"), optimize("O2"), section(".itcm.sr_compact_run")))
+#define SNESRECOMP_COMPACT_COLD_ATTRIBUTES __attribute__((target("thumb"), optimize("Os")))
+/* Only emitted for an explicit split of the secondary pointer table. */
+#define SNESRECOMP_COMPACT_LOW_TABLE_ATTRIBUTES __attribute__((section(".dtcm.secondary")))
+#define SNESRECOMP_COMPACT_HIGH_TABLE_ATTRIBUTES __attribute__((section(".itcm.secondary")))
+#elif SNESDS_ARM_COMPACT_RUN
+#define SNESRECOMP_COMPACT_RUN_ATTRIBUTES __attribute__((target("arm"), optimize("O2")))
+#endif
+
+#define SNESRECOMP_MINIMAL_ENTRY_DIAGNOSTICS 1
+#define SNESRECOMP_MINIMAL_ACTIVATION_STACK 1
+#define SNESRECOMP_COUNT_WATCHDOG_HEADERS 0
+#ifndef SNESRECOMP_BLOCK_TRACE_MODE
+#define SNESRECOMP_BLOCK_TRACE_MODE SNESRECOMP_BLOCK_TRACE_RING
+#endif
+#define SNESRECOMP_BLOCK_TRACE_CAPACITY 64
+#ifndef SNESRECOMP_DISPATCH_CACHE
+#define SNESRECOMP_DISPATCH_CACHE 256
+#endif
+/* Bank-zero bus entry points for every access the compiler can see is in bank
+ * zero: faster and smaller at once (runtime_config.h). A port raises this to 2
+ * for its runtime and shared compact objects, or sets 0 to compare. */
+#ifndef SNESRECOMP_FAST_BUS
+#define SNESRECOMP_FAST_BUS 1
+#endif
+#define SNESRECOMP_EDGE_DIGEST_BUFFER_BYTES 256
+#define SNESRECOMP_EXTERNAL_SPC_PC_HISTOGRAM 1
+
+/* ARM7 owns SPC timing and audio. Games can opt into remote poll helpers
+ * for eligible generated loops with SNESDS_SPC_BATCHING in tools/env.sh. */
+#define SNESRECOMP_BATCH_APU_POLLS 0
+#ifndef SNESRECOMP_REMOTE_APU_POLLS
+#define SNESRECOMP_REMOTE_APU_POLLS 0
+#endif
+#define SNESRECOMP_LOCAL_DSP 0
+
+#include "snesrecomp/runtime_config.h"
+
+#endif

@@ -1,0 +1,76 @@
+// ARM7 program: the BlocksDS default ARM7's duties (input, touch, RTC, power, sound FIFO)
+// plus the SPC700 replay and S-DSP -> DS channel audio (spc7.c, dsp7.c).
+#include <nds.h>
+
+#include "spc7.h"
+#include "snesds_shared.h"
+
+static volatile bool s_exit;
+
+static void PowerButton(void) { s_exit = true; }
+static void VBlank(void) { inputGetAndSend(); }
+
+#ifdef SNESDS_ARM7_PROFILE  // test builds: sample the interrupted ARM7 PC at 8 kHz
+static void Sample(void)
+{
+    // The BIOS IRQ entry pushes r0-r3, r12, lr_irq at the top of the IRQ stack (0x0380FFC0).
+    const uint32_t pc = *(volatile uint32_t *)0x0380FFBCu - 4u;
+    volatile uint32_t *h = (volatile uint32_t *)(SNESDS_SHARED_ARM7 + SNESDS_PROF7_OFFSET);
+    const uint32_t b = (pc - SNESDS_PROF7_BASE) >> 2;
+    if (b < SNESDS_PROF7_BUCKETS) h[b]++; else h[SNESDS_PROF7_BUCKETS]++;  // last slot: elsewhere
+}
+#endif
+
+// The live-port mode is fixed at init. Keep idle instruction fetches off the
+// main RAM bus shared with ARM9. Only ARM7 advances ring_read, so a command
+// published during the preceding pump will still wake us on the first poll.
+static __attribute__((section(".iwram_poll"), noipa)) void WaitForAudio(void)
+{
+    const SnesDsShared *sh = (const SnesDsShared *)SNESDS_SHARED_ARM7;
+    const uint32_t consumed = sh->ring_read;
+    do {
+        swiDelay(16);
+    } while (!s_exit && sh->ring_write == consumed);
+}
+
+int main(void)
+{
+    enableSound();
+    readUserSettings();
+    ledBlink(0);
+    touchInit();
+    irqInit();
+    fifoInit();
+    installSoundFIFO();
+    installSystemFIFO();
+    setPowerButtonCB(PowerButton);
+#ifndef SNESDS_ARM7_PROFILE  // profile builds lend the RTC's timer 3 to the PC sampler
+    initClockIRQTimer(3);
+#endif
+    irqSet(IRQ_VBLANK, VBlank);
+    irqEnable(IRQ_VBLANK);
+
+    TIMER_DATA(0) = 0; TIMER_DATA(1) = 0;  // Clock7: 523656 Hz, 32 bits
+    TIMER_CR(1) = TIMER_ENABLE | TIMER_CASCADE;
+    TIMER_CR(0) = TIMER_ENABLE | TIMER_DIV_64;
+
+#ifdef SNESDS_ARM7_PROFILE
+    for (uint32_t i = 0; i <= SNESDS_PROF7_BUCKETS; ++i) ((volatile uint32_t *)(SNESDS_SHARED_ARM7 + SNESDS_PROF7_OFFSET))[i] = 0;
+    for (uint32_t i = 0; i < 0x10000u; ++i) ((volatile uint32_t *)(SNESDS_SHARED_ARM7 + SNESDS_DSPLOG_OFFSET))[i] = 0;
+    timerStart(3, ClockDivider_1, TIMER_FREQ(8000), Sample);
+#endif
+    Spc7_Init();
+#ifdef SNESDS_ARM7_BENCH
+    Spc7_Bench();
+#endif
+    timerStart(2, ClockDivider_64, TIMER_FREQ_64(1000), Dsp7_Tick);  // S-DSP -> DS channels
+    while (!s_exit) {
+        Spc7_Pump();
+        const SnesDsShared *sh = (const SnesDsShared *)SNESDS_SHARED_ARM7;
+        if (sh->magic == SNESDS_SHARED_MAGIC && sh->spc_live_ports)
+            WaitForAudio();
+        else
+            swiWaitForVBlank();
+    }
+    return 0;
+}

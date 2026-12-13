@@ -1,0 +1,75 @@
+# snesrecomp-nds
+
+**Nintendo DS platform support for statically recompiled SNES games.**
+
+[Compatibility](COMPATIBILITY.md) · [Porting checklist](PORTING.md) · [Go tools](TOOLS.md) · [Performance on hardware](PERFORMANCE.md) · [Timing probe](diagnostics/README.md) · [melonDS patches](patches/melonDS/README.md)
+
+`snesrecomp-nds` connects a game built with [snesrecomp-go](https://github.com/DerrickGold/snesrecomp-go) to the DS display engines, audio hardware, input and storage. Each port builds its own `.nds` cartridge from generated code and a small game adapter. The package has no ROM browser or general-purpose SNES CPU emulator.
+
+**The target is the original Nintendo DS and DS Lite in retail mode, with 4 MiB of main RAM.** DSi and 3DS variants are outside the support target. The build defaults to retail memory. Set `SNESDS_STOCK_RAM=0` before sourcing `tools/env.sh` only for a 32 MiB emulator experiment.
+
+## What runs where
+
+| Component | Work it handles |
+| --- | --- |
+| [ARM9](arm9/) | Runs the compiled game, translates SNES video state to DS layers, sprites and scanline effects, reads input and manages storage. |
+| [ARM7](arm7/) | Runs the SPC700, decodes BRR samples and schedules DS sound channels. It can return real sound-port replies to the ARM9. |
+| [Memory tools](cmd/snesds/) | Lay out code in tightly coupled memory, pack compact instruction records, build native overlays and index files for NitroFS. Each port can choose the pieces it needs. |
+| [Game adapter](include/snesds.h) | Supplies the game module, boot and interrupt hooks, input mapping, ROM identity, save policy and any game-specific viewport or sound logic. |
+
+The DS displays 256 × 192 pixels. A port can select a crop, position its HUD independently and enable specific renderer features. SNES and DS layer priorities, windows, color math and audio differ. Check the [hardware compatibility matrix](COMPATIBILITY.md) for background modes, raster effects, audio limits and optional features. Compare representative scenes and sound against a desktop reference before enabling shortcuts.
+
+## Try it without a game
+
+Use a POSIX shell, Go 1.27.4 or newer, a host C compiler and [BlocksDS](https://blocksds.skylyrac.net/) installed through Wonderful. The scripts default to `/opt/wonderful`. Override `WONDERFUL_TOOLCHAIN`, `BLOCKSDS` or `BLOCKSDSEXT` before running them if needed.
+
+Place the two repositories side by side. For an existing checkout, set `SNESDS_RUNTIME` to the absolute path of its `runtime/` directory instead. The version below is the compiler and runtime revision used to check this extraction.
+
+```sh
+git clone https://github.com/DerrickGold/snesrecomp-go.git
+git -C snesrecomp-go checkout --detach b5d77f06407a1974d73f1536bb6648592c8247cf
+git clone https://github.com/DerrickGold/snesrecomp-nds.git
+cd snesrecomp-nds
+
+go test ./...
+sh tools/spc7_lockstep.sh
+sh diagnostics/build.sh
+```
+
+The Go tests use only the standard library. The host C test checks ARM7 instruction results, timing and upload boundaries against the portable SPC700. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression and ARM7 contention tests.
+
+## Host tools
+
+[`snesds`](TOOLS.md) provides the overlay, compact record, linker, cartridge and diagnostic commands. It uses the same Go version as `snesrecomp-go` and has no external Go dependencies. The build scripts use [`tools/snesds`](tools/snesds) automatically. Go runs on the build machine. The ARM7 and ARM9 programs remain C and assembly.
+
+```sh
+sh tools/snesds --help
+sh tools/snesds code-pages split --help
+```
+
+For repeated builds, [compile the CLI once](TOOLS.md#run-the-tools) and set `SNESDS_TOOL`. Ports upgrading from the individual scripts need to [update their build wrappers](TOOLS.md#updating-a-port).
+
+## Add the platform to a port
+
+Pin compatible revisions of both repositories in the game project. The platform can live under any directory name. Platform functions use `SnesDs_`, types use `SnesDs` and build options use `SNESDS_`. If you are upgrading an existing port, [update its adapter and rebuild generated code](TOOLS.md#updating-a-port). A typical game build starts in its own working directory with these settings.
+
+```sh
+export SNESDS_ROOT="$PWD/third_party/snesrecomp-nds"
+export SNESDS_RUNTIME="$PWD/third_party/snesrecomp-go/runtime"
+export SNESDS_ROM_PAGING=1
+export SNESDS_ROM_SHADOW=0
+export SNESDS_SPC_BATCHING=off
+. "$SNESDS_ROOT/tools/env.sh"
+```
+
+1. Generate the game with `v2regen regen --compact-code` using the game's own ROM analysis and bank configuration. Compile the core against [runtime-sources.txt](runtime-sources.txt). Include [runtime-dsp1-sources.txt](runtime-dsp1-sources.txt) only for cartridges that need DSP-1. Use `SNESDS_RUNTIME_DEFS` and matching paging settings, including `SNESRECOMP_ROM_PAGING=1` for streamed ROM reads.
+2. Implement [`SnesDsGame`](include/snesds.h) and call `SnesDs_Run`. Start with `spc_live_ports` enabled. Keep the original sound handshake until a driver-specific shortcut matches the reference.
+3. Set `SNESDS_CORE_LIB` and `SNESDS_PORT_DIR` for the game. Build [ARM7](tools/build_arm7.sh) and [ARM9](tools/build_arm9.sh) under the same configuration. [Package the cartridge](tools/pack_cartridge.sh) with the port's NitroFS tree. Keep the [memory layout](PORTING.md#memory-layout) consistent across the core, both processors and packaging.
+4. For an external ROM, supply `external_rom` and `external_rom_sha256` for the expected headerless image. Pass the launch path when available so the runtime can look beside the cartridge. Keep game data and firmware out of the shared source tree.
+5. Test reset, gameplay and transitions on the same inputs. Compare WRAM, pixels and audio separately. Check the link map and peak allocations, then time a sustained scene on hardware.
+
+The [full checklist](PORTING.md) covers renderer switches, sound uploads, overlays, ROM paging and validation. The [performance guide](PERFORMANCE.md) explains why a smaller executable, fewer instructions and faster frames can lead to different choices.
+
+## Licensing
+
+Project-authored platform code is covered by the [MIT license](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for the linker files, runtime dependencies and separately licensed melonDS patches. This repository contains no game ROMs or cartridge firmware.
