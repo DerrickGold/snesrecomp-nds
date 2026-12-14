@@ -8,6 +8,10 @@
 
 **The target is the original Nintendo DS and DS Lite in retail mode, with 4 MiB of main RAM.** DSi and 3DS variants are outside the support target. The build defaults to retail memory. Set `SNESDS_STOCK_RAM=0` before sourcing `tools/env.sh` only for a 32 MiB emulator experiment.
 
+## Example port
+
+[FZeroDS](https://github.com/DerrickGold/FZeroDS) shows how to build a 4 MiB DS port with `snesrecomp-go` and `snesrecomp-nds`. Start with the [build guide](https://github.com/DerrickGold/FZeroDS/blob/main/BUILDING.md) and [game adapter](https://github.com/DerrickGold/FZeroDS/blob/main/port/game.c). The [porting notes](https://github.com/DerrickGold/FZeroDS/blob/main/PORTING.md) explain how the port handles Mode 7 scanlines, runs audio on ARM7 and loads the player's ROM from a flashcart.
+
 ## What runs where
 
 | Component | Work it handles |

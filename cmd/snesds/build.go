@@ -184,6 +184,8 @@ func sourceFiles(root string, visit func(string, string) error) error {
 			return nil
 		}
 		switch filepath.Ext(p) {
+		case ".md": // Documentation can link to game ports.
+			return nil
 		case ".nds", ".elf", ".o":
 			return nil
 		}

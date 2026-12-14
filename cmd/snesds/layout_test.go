@@ -38,6 +38,8 @@ func TestPlatformSourceScope(t *testing.T) {
 			root := t.TempDir()
 			put(t, root, marker, "ExampleGame")
 			put(t, root, "build/log.txt", "ExampleGame")
+			put(t, root, "README.md", "See [ExampleGame](https://example.org/ExampleGame)")
+			put(t, root, "docs/PORTING.md", "ExampleGame")
 			put(t, root, "arm9/main.c", "ExampleGame")
 			link := filepath.Join(t.TempDir(), "platform")
 			if err := os.Symlink(root, link); err != nil {

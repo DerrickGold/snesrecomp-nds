@@ -73,7 +73,7 @@ Always start a split or record rewrite with a fresh working copy of the generate
 | `pack-pages DIR OUTPUT` | Collect `pXXXX-sN.bin` images into an indexed `pages.bin` for NitroFS. Use a clean image directory so old slots cannot enter the archive. |
 | `pack-ir SOURCE ASSETS` | Rewrite compact runs and put the matching `ir-*.bin` in the asset directory. The default is paged. `--hot-records FILE` takes one 24-digit hexadecimal hash per line. Add `--direct-hot` for direct access to the preloaded prefix. Use `--resident-image` alone for the entire pool. `--manifest FILE` records byte offset, length and symbol as TSV. |
 | `itcm-objects LIST[,LIST...] LIB OUTDIR` | Copy selected objects with function sections renamed for ITCM. Lists accept `symbol`, `symbol@member.o`, a leading `?` for optional symbols and `#` comments. Object paths go to standard output. |
-| `check-separation ROOT PLATFORM_OBJS GAME_OBJS RUNTIME_OBJS NAME_REGEX` | Check platform sources and object dependencies. Supply colon-separated game object directories, the permitted runtime directory and a Go regular expression for game names. The checker uses `arm-none-eabi-gcc-nm` for LTO objects when available. |
+| `check-separation ROOT PLATFORM_OBJS GAME_OBJS RUNTIME_OBJS NAME_REGEX` | Check platform sources and object dependencies. The game-name scan skips Markdown so documentation can link to example ports. Supply colon-separated game object directories, the permitted runtime directory and a Go regular expression for game names. The checker uses `arm-none-eabi-gcc-nm` for LTO objects when available. |
 | `fix-arm7 CARTRIDGE` | Update the expanded-memory build's ARM7 addresses and header CRC in place. The retail build skips this step. |
 
 ### Scene routing
