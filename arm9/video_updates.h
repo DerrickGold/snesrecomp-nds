@@ -5,6 +5,112 @@
 
 typedef struct { uint16_t first, end; } UploadSpan;
 
+// The staging buffer is also the last published image. BeginScanout waits
+// for VBlank to consume it before it can be reused. A fade can change the
+// entire palette, so bound the number of individual stores in the IRQ.
+enum { kPaletteLimit = 32, kPaletteFull = kPaletteLimit + 1 };
+typedef struct {
+    unsigned count;
+    uint8_t index[kPaletteLimit];
+} PaletteChanges;
+
+static inline void StageColor(PaletteChanges *updates, uint16_t *staged, unsigned index, uint16_t color)
+{
+    if (staged[index] == color) return;
+    staged[index] = color;
+    if (updates->count < kPaletteLimit) updates->index[updates->count++] = (uint8_t)index;
+    else updates->count = kPaletteFull;
+}
+
+static inline void StageColors(PaletteChanges *updates, uint16_t *staged,
+                               const uint16_t *colors, unsigned count, bool force)
+{
+    updates->count = force ? kPaletteFull : 0;
+    for (unsigned i = 0; i < count; ++i)
+        StageColor(updates, staged, i, colors[i] & 0x7fffu);
+}
+
+static inline void WriteColors(const PaletteChanges *updates, const uint16_t *staged,
+                               volatile uint16_t *dst, unsigned columns, unsigned count)
+{
+    // Extended palettes occupy the first four or five entries of each
+    // 256-colour slot. The ordinary palettes use a single contiguous row.
+    const bool full = updates->count == kPaletteFull;
+    for (unsigned i = 0; i < (full ? count : updates->count); ++i) {
+        const unsigned n = full ? i : updates->index[i];
+        dst[(n / columns) * 256 + n % columns] = staged[n];
+    }
+}
+
+// Offsets are 32-bit words. Even a full 64 KiB tile plane fits in a
+// 16-bit endpoint. Bound DMA setup work when the source is fragmented.
+// Call in ascending order and only bridge gaps in fully staged buffers.
+enum { kMaxSpans = 16, kDmaBytes = 64 };
+typedef struct {
+    unsigned count;
+    UploadSpan spans[kMaxSpans];
+} WordUpdates;
+
+static inline void MarkWords(WordUpdates *plan, unsigned first, unsigned end)
+{
+    const unsigned n = plan->count;
+    if (n && (first <= plan->spans[n - 1].end || n == kMaxSpans)) {
+        if (end > plan->spans[n - 1].end) plan->spans[n - 1].end = end;
+    } else {
+        plan->spans[n] = (UploadSpan){first, end};
+        plan->count = n + 1;
+    }
+}
+
+// Accumulate masks while visiting the two interleaved sprite name tables
+// and applying priority overrides. Extract runs in address order only once.
+static inline void MarkMask(WordUpdates *plan, uint32_t bits, unsigned offset, unsigned stride)
+{
+    while (bits) {
+        const unsigned first = __builtin_ctz(bits);
+        const uint32_t gaps = ~(bits | (bits - 1u));
+        if (!gaps || plan->count == kMaxSpans) {
+            MarkWords(plan, offset + first * stride, offset + (32u - __builtin_clz(bits)) * stride);
+            return;
+        }
+        const unsigned end = __builtin_ctz(gaps);
+        MarkWords(plan, offset + first * stride, offset + end * stride);
+        bits &= UINT32_MAX << end;
+    }
+}
+
+// A sprite has two independently writable words. Visit each changed
+// word only once, even if an override also adjusted the priority.
+static inline void WriteSpriteWords(volatile uint32_t *dst, const uint16_t *stage,
+                                    const uint32_t *masks)
+{
+    for (unsigned i = 0; i < 8; ++i) {
+        for (uint32_t bits = masks[i]; bits; bits &= bits - 1u) {
+            const unsigned w = i * 32u + __builtin_ctz(bits);
+            dst[w] = stage[2 * w] | ((uint32_t)stage[2 * w + 1] << 16);
+        }
+    }
+}
+
+static inline void StageMapEntry(WordUpdates *plan, uint16_t *map,
+                                 unsigned i, uint16_t value, bool full)
+{
+    if (full || map[i] != value) {
+        map[i] = value;
+        if (!full) MarkWords(plan, i >> 1, (i >> 1) + 1);
+    }
+}
+
+// Trim unchanged edges in ordinary RAM. Always compare the last published
+// image, never the older contents of the alternating back buffer.
+static inline UploadSpan ChangedWords(const uint32_t *front, const uint32_t *back, unsigned end)
+{
+    unsigned first = 0;
+    while (first < end && front[first] == back[first]) ++first;
+    while (end > first && front[end - 1] == back[end - 1]) --end;
+    return (UploadSpan){first, end};
+}
+
 // Bit 15 selects the CPU that wins main RAM contention. Remember only
 // this bit while an affine frame is on screen. The filesystem can change
 // the slot ownership bits independently between entry and exit.

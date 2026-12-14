@@ -67,6 +67,11 @@
 #ifndef SNESRECOMP_REMOTE_APU_POLLS
 #define SNESRECOMP_REMOTE_APU_POLLS 0
 #endif
+/* Adjacent RUN messages already merge in the ARM9 staging buffer. The
+ * consumer cannot see the intermediate frame-end lock boundaries. */
+#ifndef SNESRECOMP_COALESCE_EXTERNAL_APU
+#define SNESRECOMP_COALESCE_EXTERNAL_APU 1
+#endif
 #define SNESRECOMP_LOCAL_DSP 0
 
 #include "snesrecomp/runtime_config.h"

@@ -45,6 +45,11 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   actual ARM7 SPC to answer CPU reads. The ring sends cycle advances and port
   writes in order. It only waives the port-write dwell after the SPC ran an
   acknowledged transaction and the CPU observed its echo.
+- The external APU backend combines adjacent advances at the end of a
+  frame before they reach the ARM9 queue. Port reads, writes and explicit
+  transfers retain their deadlines. For comparison, add
+  `-DSNESRECOMP_COALESCE_EXTERNAL_APU=0` to the runtime definitions.
+  This setting is independent of `SNESDS_SPC_BATCHING`.
 - For games with per-line DMA, try exporting `SNESDS_ARM7_LOCAL_IRQ=1`
   before sourcing `tools/env.sh`. Rebuild ARM7 and repack the cartridge.
   This opt-in keeps the BlocksDS interrupt dispatcher, four scheduler
@@ -215,6 +220,13 @@ does not need them compiles the renderer it had.
   `-DSNESDS_VIDEO_M7_KEEP_PRIORITY=1` in `SNESDS_CFLAGS`. Check sustained
   audio and input on hardware before choosing the override. See the
   [scanline measurements](PERFORMANCE.md#main-ram-priority-during-mode-7).
+- The hardware renderer compares final colours, staged tiles, maps and
+  sprite attributes in RAM before VBlank. Dense changes use bounded
+  transfers, including full palette copies during fades. Raster effects
+  can borrow palette entries, so the renderer restores those on exit.
+  With bank G enabled, each repeated Mode 7 stream and its guard row must
+  stay valid even when a display frame is held. A source change or late
+  RAM fallback invalidates reuse. Compare both scenes and transitions.
 - `-DSNESDS_VIDEO_SPARSE_UPDATES=1` tracks Mode 7 map and character bytes
   independently. It coalesces nearby changes and caps each plane at 128
   ranges. On overflow the last range grows to cover the remaining changes.

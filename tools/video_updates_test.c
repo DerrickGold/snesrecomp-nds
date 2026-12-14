@@ -151,12 +151,126 @@ static void CheckPlanes(void)
     }
 }
 
+static void CheckPalettes(void)
+{
+    // Regular BG, OBJ, extended BG and two additional Mode 0 layouts.
+    const unsigned widths[] = {256, 256, 5, 4};
+    const unsigned sizes[] = {256, 128, 40, 32};
+    for (unsigned layout = 0; layout < 4; ++layout) {
+        const unsigned width = widths[layout], n = sizes[layout];
+        uint16_t colors[256] = {0}, stage[256] = {0};
+        uint16_t ds[2048], expected[2048];
+        PaletteChanges plan;
+        for (unsigned frame = 0; frame < 160; ++frame) {
+            const bool force = frame == 0 || frame == 80;
+            if (force) {
+                memset(ds, 0xab, sizeof ds);
+                memset(expected, 0xab, sizeof expected);
+            }
+            if (frame == 1) colors[0] = 0x8000;  // unused SNES bit
+            if (frame == 2) colors[n - 1] ^= 1;
+            if (frame == 3)
+                for (unsigned j = 0; j < n; ++j) colors[j] ^= 0x7fff;
+            if (frame > 4 && !force)
+                for (unsigned j = 0; j < frame % 57; ++j) colors[(sample() >> 8) % n] = sample();
+            StageColors(&plan, stage, colors, n, force);
+            if (force || (frame == 3 && n > kPaletteLimit)) assert(plan.count == kPaletteFull);
+            if (frame == 1 || frame == 4) assert(!plan.count);
+            if (frame == 2) assert(plan.count == 1 && plan.index[0] == n - 1);
+            for (unsigned j = 0; j < n; ++j)
+                expected[(j / width) * 256 + j % width] = colors[j] & 0x7fff;
+            WriteColors(&plan, stage, ds, width, n);
+            assert(!memcmp(ds, expected, sizeof ds));
+        }
+    }
+}
+
+static void CheckSpriteWords(void)
+{
+    uint32_t masks[8], visible[256], expected[256];
+    uint16_t stage[512];
+    for (unsigned frame = 0; frame < 400; ++frame) {
+        for (unsigned k = 0; k < 8; ++k)
+            masks[k] = frame == 0 ? UINT32_MAX : frame == 1 ? 0 : sample();
+        for (unsigned w = 0; w < 256; ++w) {
+            const uint32_t data = sample();
+            stage[2 * w] = (uint16_t)data;
+            stage[2 * w + 1] = (uint16_t)(data >> 16);
+            if ((masks[w >> 5] >> (w & 31)) & 1u) expected[w] = data;
+        }
+        WriteSpriteWords(visible, stage, masks);
+        assert(!memcmp(visible, expected, sizeof visible));
+    }
+}
+
+static void CheckSpans(void)
+{
+    static uint16_t map[4096], display[4096];
+    WordUpdates plan = {0};
+    for (unsigned frame = 0; frame < 128; ++frame) {
+        plan.count = 0;
+        const bool full = frame % 32 == 0;
+        if (full) {
+            memset(display, 0xcd, sizeof display);
+            MarkWords(&plan, 0, 2048);
+        }
+        for (unsigned i = 0; i < 4096; ++i) {
+            const bool change = frame == 1 ? i == 4095 : frame > 2 && (sample() >> 26) == 0;
+            StageMapEntry(&plan, map, i, map[i] ^ change, full);
+        }
+        if (frame == 1) assert(plan.count == 1 && plan.spans[0].first == 2047);
+        if (frame == 2) assert(!plan.count);
+        assert(plan.count <= kMaxSpans);
+        unsigned last = 0;
+        for (unsigned i = 0; i < plan.count; ++i) {
+            UploadSpan s = plan.spans[i];
+            assert(last <= s.first && s.first < s.end && s.end <= 2048);
+            memcpy(display + 2 * s.first, map + 2 * s.first, 4 * (s.end - s.first));
+            last = s.end;
+        }
+        assert(!memcmp(display, map, sizeof display));
+    }
+    plan.count = 0;
+    MarkWords(&plan, 0, 16383);
+    MarkWords(&plan, 16383, 16384);
+    assert(plan.count == 1 && plan.spans[0].end == 16384);
+    // A contiguous run can cross the end of one mask into the next.
+    plan.count = 0;
+    MarkMask(&plan, 0xc0000000u, 0, 8);
+    MarkMask(&plan, 3, 256, 8);
+    assert(plan.count == 1 && plan.spans[0].first == 240 && plan.spans[0].end == 272);
+    for (unsigned i = 0; i < 4096; ++i) {
+        const unsigned stride = i & 1 ? 1 : 8;
+        const uint32_t mask = i == 0 ? 0 : i == 1 ? UINT32_MAX : sample();
+        plan.count = 0;
+        MarkMask(&plan, mask, 0, stride);
+        for (unsigned j = 0; j < 32; ++j) {
+            bool covered = false;
+            for (unsigned k = 0; k < plan.count; ++k)
+                covered |= plan.spans[k].first <= j * stride && plan.spans[k].end >= (j + 1) * stride;
+            assert(covered == ((mask >> j) & 1u));
+        }
+    }
+    uint32_t old[16] = {0}, next[16] = {0};
+    UploadSpan s = ChangedWords(old, next, 16);
+    assert(s.first == s.end);
+    next[2] = next[13] = 3;
+    s = ChangedWords(old, next, 16);
+    assert(s.first == 2 && s.end == 14);
+    next[0] = next[15] = 1;
+    s = ChangedWords(old, next, 16);
+    assert(!s.first && s.end == 16);
+}
+
 int main(void)
 {
+    CheckPalettes();
+    CheckSpans();
+    CheckSpriteWords();
     CheckTiles();
     CheckPlanes();
     CheckSteps();
     CheckPriority();
-    puts("PASS  8192 tile masks, 400 Mode 7 frames, 65539 affine step pairs and RAM priority transitions");
+    puts("PASS  Palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 65539 affine step pairs and RAM priority transitions");
     return 0;
 }
