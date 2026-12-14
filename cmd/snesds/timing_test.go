@@ -46,6 +46,18 @@ func reportRows(t *testing.T, data string, summary bool) map[string]map[string]s
 	return result
 }
 
+func TestInputTimingSeparatesModes(t *testing.T) {
+	rows := reportRows(t, `# snesds-timing-v1,hz,1000000,rows,3
+irq_publish,2048,0,105,192194,6,0
+irq_publish,2048,0,50,192193,13,0
+irq_publish,2048,1,70,192193,13,0
+# end
+`, true)
+	if len(rows) != 2 || rows["irq_publish,2048,6"] == nil || rows["irq_publish,2048,13"] == nil {
+		t.Fatalf("input modes were merged: %v", rows)
+	}
+}
+
 func TestSummaryUsesLastCompleteRun(t *testing.T) {
 	rows := reportRows(t, `# snesds-timing-v1,hz,1000000,rows,1
 refresh,0,0,99,1,1,0

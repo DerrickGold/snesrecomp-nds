@@ -99,6 +99,211 @@ All 108 trials passed read-back, checksum and execution checks. Values are **med
 
 Keep hot executable code in ITCM or cached main RAM. A large table with little reuse can be a good candidate for an otherwise idle G or I bank. Confirm the stride, access width and rendering ownership first. G may hold texture palettes. The 256 KiB ARM7 sample cache retained C and D throughout this experiment, so moving audio elsewhere remains untested here.
 
+### Affine origins under memory load
+
+One physical v3 [probe](diagnostics/README.md#affine-scanout) run and the
+two timed interpreters used the same stock cartridge (SHA-256
+`c30dc492a134384c52a5b11060749318e9e68dac50741ce70a274b2e54dd538c`).
+The two interpreter files were byte-identical. All 1,775 transfer trials
+passed readback and display-phase checks on the device. Each timing below
+is a median of five runs, in microseconds per 16 KiB operation.
+
+| Operation | Display and ARM7 load | Timed interpreter | Device |
+|---|---|---:|---:|
+| DMA fill register to map | VBlank, parked | 368.026 | 368.175 |
+| DMA fill register to map | Raster, polling | 375.187 | 375.843 |
+| Clean RAM to map, DMA | VBlank, parked | 388.614 | 389.121 |
+| Clean RAM to map, DMA | Raster, parked | 395.208 | 393.149 |
+| Clean RAM to map, DMA | VBlank, polling | 388.047 | 444.352 |
+| Clean RAM to map, DMA | Raster, polling | 395.208 | 461.031 |
+| Clean RAM to map, CPU | VBlank, parked | 679.269 | 676.434 |
+| Clean RAM to map, CPU | Raster, polling | 691.115 | 780.242 |
+
+The direct fill and quiet DMA medians were within 1%. The largest DMA
+gap here was 16.7% when the source was main RAM and both CPUs were
+active. For the 512-byte scalar word loop in VBlank, subtracting the same
+loop in DTCM gave 17.19 µs on the DS and 17.22 µs in the interpreter.
+A global VRAM wait-state increase would distort the controls. Keep source
+reads, CPU loop cost and display contention separate when fitting a model.
+
+The pixel checks found **34 repeated source rows across 20 of 176
+captures** on hardware. The timed interpreters had no unexpected rows.
+Both positive controls passed 16/16 on each system. In the deliberate
+map swap, 15 of 16 hardware frames contained a row with both marker
+generations. The other cases with unexpected errors had no changed map
+markers.
+
+| Case | Device frames flagged / 16 | Incorrect rows |
+|---|---:|---:|
+| Four raster channels plus ARM9 main RAM reads, no bulk copy | 10 | 20 |
+| Three channels, SPC batch, same-map DMA and ARM9 reads | 9 | 13 |
+| Three channels and same-map CPU copy | 1 | 1 |
+| Normal restart, late restart, one repeat, normal upload, DMA spill and same-map DMA | 0 in each case | 0 |
+
+All 20 first mismatches were in column zero with the previous Y code.
+The eight two-row failures spanned 63 lines. Each of the three three-row
+failures spanned 126 lines. Only the first and last bad positions were
+recorded in v3. In eight of nine failing SPC trials the first bad row
+came after the measured transfer ended. This implicates scanline timing
+under load. The capture does not tell us which bus master or register
+write was delayed. A completely different game-side issue could produce
+a similar visual symptom.
+
+### Affine stepping
+
+The v3.1 probe varied the phase of the ARM7 timer while the
+ARM9 streamed main RAM. The table counts repeated source Y rows across
+16 synthetic captures per case on one physical DS. The timed 4 MiB
+interpreter showed none. The phase sweep is designed to find failures
+and cannot predict their frequency in a game.
+
+| ARM7 and affine setup | Three channels | Four channels |
+|---|---:|---:|
+| Parked or polling without a timer | 0 in each case | Untested |
+| Timer only | 21 | Untested |
+| Polling and timer | 36 | 30 |
+| Polling and timer, affine table in VRAM G | 2 | 0 |
+| Polling and timer, automatic Y step | 0 | 0 |
+
+Of 48 gaps between bad rows in the same capture, 46 were 63 lines and
+two were 126 lines. Four periods of the 1 kHz timer span 62.98 lines.
+This implicates the timer interrupt path under contention. Its dispatcher
+fetches from main RAM and the callback updates a shared counter. These
+controls cannot separate those effects. Keep the audio clock running.
+
+The step test still had four incorrect pixels on one line in one
+three-channel capture. The probe uses a constant Y step. The optional
+[split renderer](PORTING.md) derives X and Y steps from successive
+origins, since perspective can change both on every line. It reuses
+the high halves of two existing DMA words. Staging the affine table in
+VRAM G instead took an additional 274–305 µs per frame in the probe.
+
+To test this on a port, keep automatic stepping enabled and compare with
+and without [local ARM7 interrupt handling](PORTING.md#2-start-with-spc-on-arm7).
+The [v3.2 scanout controls](diagnostics/README.md#interrupts-and-input)
+separate the dispatcher from the per-tick update and check for a stale
+matrix even when the origin is correct. The timed interpreter passed
+all 496 captures, including all 16 injections of each known curve fault.
+The matching physical DS capture also passed all 496 checks. Both
+controls caught their deliberate faults. Even the loaded reference
+showed zero unexpected rows. This run cannot rank the alternatives
+for flicker. Its dispatcher variants both used local thread helpers.
+The median cost of copying all 10,780 affine bytes into bank G in
+`scan_curve_vram` was 290.49 µs on the DS.
+
+### Compact affine transfers
+
+The [step DMA option](PORTING.md) keeps a three-layer header above
+one affine field. It moves the two matrix words on DMA 0, three window
+words on DMA 1, one palette word on DMA 2 and an optional scroll word
+on DMA 3. This reduces nine HBlank words to seven in the scrolling case.
+The older path rewrites both absolute origins every row. The new path
+sets them once in VBlank and advances by exactly representable steps.
+It trades a source of late writes for sensitivity to any missed step.
+Preserve the absolute path for discontinuities. With fixed windows
+and changing display enables, stage four affine words, four scroll
+words and one display word. That layout takes 13,860 bytes in G with
+the standard repeat count. Both share the non-affine palette workspace.
+
+On one 4 MiB interpreter drive, all 359,200 visible field rows agreed
+with their prepared matrices and origins in both paths. `Step` counts incremental
+frames, `Z` counts split fields containing a zero horizontal vector,
+`RAM` counts publications using a RAM source after missing the bank G
+window, and `Late` counts deferred or overrun updates. The panel shows
+the low decimal digits. Use the [rolling capture](diagnostics/MODE7.md)
+for timing, staging errors, per-line values and actual display samples.
+
+The new transfer path needs the split renderer. For two fields, tile-zero
+fill or different window rules, start with a trace and test each option
+separately. Local ARM7 dispatch, input timing and BRR filtering can be
+tested independently of the affine layout.
+
+### Missed scanline updates on hardware
+
+Eleven markers on one device covered 1,560 distinct display interrupts.
+The 1,551 usable tables contained no collapsed horizontal vectors,
+unrepresentable origins or inconsistent steps. All 1,555 comparisons of
+the matrix stream in bank G passed. However, six still-screen refreshes
+ended with the field layer enabled where HBlank 191 should have restored
+the header. The sampled picture moved down one line partway through the
+field. In another scene, two consecutive refreshes with the same commit
+and matrix differed at every sampled field pixel.
+
+In a disposable interpreter, omitting a single HBlank DMA trigger at
+line 50 reproduced one of the still-screen faults at all 640 sample points.
+Omitting 24 triggers starting at line 27 matched 635 of 640 points from
+another marked refresh, up from 102. These are fitted reproductions.
+They show that missed transfers explain both patterns. The first log
+cannot identify the bus master responsible, or establish the same cause
+for every marker. Check the [end-of-scan controls](diagnostics/MODE7.md#checking-scanline-progress)
+before assigning a frame-wide error to the affine arithmetic.
+
+### Main RAM priority during Mode 7
+
+On the same device, ten markers across two launches captured a comparison
+alternating main RAM priority every eight display refreshes. These are
+the sums of the final counters from each launch. A check tests the
+control left by the end of a scan. It can miss a fault on a different
+DMA channel.
+
+| End-of-scan check | Misses with ARM7 priority | Misses with ARM9 priority |
+|---|---:|---:|
+| Display control | 9 / 649 | 0 / 660 |
+| Window tag | 20 / 6,057 | 0 / 6,038 |
+| Total | 29 / 6,706 | 0 / 6,698 |
+
+Both settings had zero late affine interrupt entries. The saved windows
+covered 243,796 active rows with no collapsed vectors, origin overflows
+or inconsistent steps. Three window tags showed delays of one to three
+lines. This implicates shared memory contention. It cannot identify a
+particular ARM7 routine or establish that every channel finished on time.
+
+The hardware renderer now gives ARM9 priority while displaying a Mode 7
+frame. Other scenes retain their prior setting. Test an uninterrupted
+race or equivalent long scene with the normal mixer and input active.
+The alternating test covers short bursts. Use the
+[capture comparison](diagnostics/MODE7.md#checking-scanline-progress)
+to investigate regressions and `SNESDS_VIDEO_M7_KEEP_PRIORITY=1` to
+retain the platform setting.
+
+### Timing the start of VBlank
+
+In v3.1 all 20 nonempty `raster_arm` trials entered at line 192 and
+finished at 197 on the DS. In melonDS they finished at 192. Median
+elapsed times ranged from 315–322 µs on the DS and 4–11 µs in the
+interpreter. Even one of five empty controls took 262 µs on hardware.
+The timer covers the interval after waking from a VBlank wait, including
+any interruption. ARM7 input handling also runs at VBlank.
+
+With the v3.2 probe, delaying the ARM7 SDK input send until line 224
+removed almost all of the measured delay at VBlank entry on the device.
+These are medians in µs across eight trials per mode. Publication includes
+two KiB of DMA uploads plus the raster restart in the ARM9 VBlank handler.
+
+| Dispatcher and counter | Input | DS upload | DS restart | DS publication | Interpreter publication |
+|---|---|---:|---:|---:|---:|
+| Shared | 192 | 308.60 | 7.83 | 316.82 | 49.98 |
+| Local | 192 | 303.40 | 7.49 | 311.01 | 50.55 |
+| Local | 224 | 45.79 | 7.83 | 53.46 | 50.55 |
+| Local | Off | 46.29 | 7.25 | 53.58 | 49.98 |
+
+The ARM7 still spent about 251 µs per send at line 224. The ARM9
+read test ending at line 192 dropped from 814.50 to 520.59 µs. At
+224 the median went from 511.31 to 513.25 µs, with a maximum of
+604.91 µs in the delayed case. This measures overlap with specific
+workloads. The later send can compete with other work. Do not count
+the differences in the read and publication tests as separate gains
+or infer a fixed speedup for an entire frame.
+
+The separate three-channel stop and restart at line 199 (`scan_fresh`)
+took 9.88 µs on hardware and 8.56 µs in the interpreter. At line 258
+the medians were 9.85 and 8.00 µs. The workloads and interrupt contexts
+differ. Measure the game's actual entry, upload and restart boundaries
+before charging an extra 0.31 ms per frame. The display period itself
+agreed within 1 µs at 16.715 ms. With ARM7 polling in VBlank, a 1 KiB
+OAM DMA took 18.95 versus 17.40 µs and a 512-byte palette DMA took
+14.59 versus 13.46 µs. Price each transfer at its own size and load.
+
 ## Interpreter calibration and limits
 
 The [optional patches](patches/melonDS/README.md) add an interpreter timing model. Each cache line is 32 bytes, with four ways per set. The 8 KiB instruction cache has 64 sets and the 4 KiB data cache has 32. That gives 256 instruction lines and 128 data lines. The model tracks CP15 cacheability, maintenance, replacement and dirty line halves. See the [technical references](diagnostics/README.md#technical-references) for the hardware background.
@@ -181,7 +386,7 @@ The retained stock run still needed about **3.35 ms at the mean and 4.91 ms at p
 
 ### Synthetic timings on any port
 
-Build the [ROM-free timing probe](diagnostics/README.md) once and use that same file for both systems. Save the original card CSV before another run. A full v2 capture contains 1,441 rows when FAT and NitroFS are available. The helper selects the last complete block, reports errors and excludes flagged timings. Archive each run separately to combine trials across boots.
+Build the [ROM-free timing probe](diagnostics/README.md) once and use that same file for both systems. Save the original card CSV before another run. A full v3.1 capture contains 3,520 timing rows when FAT and NitroFS are available. The helper selects the last complete block, reports errors and excludes flagged timings. Archive each run separately to combine trials across boots.
 
 From the platform root, set `card` to the mounted flashcart and `reference` to the capture exported with the [patched stock interpreter](patches/melonDS/README.md#2-capture-a-reference).
 
@@ -191,13 +396,16 @@ reference=/path/to/timing-stock/files/snesds-timing.csv
 sh tools/snesds compare --summary "$card/snesds-timing.csv" > device.csv
 sh tools/snesds compare --arm7 "$card/snesds-timing.csv" > contention.csv
 sh tools/snesds compare "$reference" "$card/snesds-timing.csv" > comparison.csv
+sh tools/snesds compare --video "$reference" "$card/snesds-timing.csv" > transfers.csv
+sh tools/snesds compare --scan "$card/snesds-timing.csv" > scanout.csv
 ```
 
 | Question | Rows to compare |
 | --- | --- |
 | Is the device sensitive to the instruction or data footprint? | `arm`, `thumb`, `itcm`, `main_read` and `dtcm_read` at equal sizes, counts and strides. |
 | Where does page loading spend time? | `fat_raw` and `nitro_raw` against the matching `*_packed`, `bios_lz10` and `*_lz_total`. Also inspect `fat_write_close` and `page_publish`. |
-| Should the CPU or DMA write VRAM? | `memcpy`, `clean_range`, `cpu_vram` and `dma_vram` at the actual transfer sizes. Include required cache maintenance once. |
+| Should the CPU or DMA write VRAM? | Compare `video_map_cpu`, `video_map_dma` and `video_map_flush_dma` under the same [display load](diagnostics/README.md#video-transfers). Include cache maintenance once. Compare `video_scatter_*` with a contiguous upload of equal total bytes. |
+| Are map changes or missed affine origins visible? | [Pixel captures](diagnostics/README.md#affine-scanout) separate the old/new map boundary from repeated Y and horizontal errors. Check both positive controls. |
 | Does per-line DMA interfere with scanout? | `refresh`, `blank`, `raster_arm`, `raster_lines`, `raster_repeat` and `raster_reads`. The last is µs per 1,000 reads. |
 | Is audio waiting on the bus or a reply? | `bus_trace` and `bus_spc` across modes, then `ipc_ack`, `ipc_total`, `ipc_publish`, `ipc_wait`, `ipc_tail` and `a7_pump`. See the [mode IDs](diagnostics/README.md#arm7-contention-and-spc-transport). |
 

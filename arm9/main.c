@@ -38,6 +38,7 @@ uint64_t g_spc_pc_histogram[0x10000];
 #include "profile.h"
 #include "stats.h"
 #include "hw_trace.h"
+#include "m7_capture.h"
 #if SNESDS_HW_TRACE
 #include "snes/ppu.h"
 #endif
@@ -213,7 +214,10 @@ static uint8_t *LoadRom(FILE *file, size_t *size)
 static uint32_t SnesDs_ReadPad(const SnesDsGame *game)
 {
     scanKeys();
-    const uint32_t k = keysHeld();
+    uint32_t k = keysHeld();
+#if SNESDS_M7_CAPTURE
+    k = SnesDs_M7Keys(k, game->launch_path);
+#endif
     static const struct { uint16_t ds; uint8_t snes_bit; } kMap[] = {
         {KEY_B, 0}, {KEY_Y, 1}, {KEY_SELECT, 2}, {KEY_START, 3}, {KEY_UP, 4}, {KEY_DOWN, 5},
         {KEY_LEFT, 6}, {KEY_RIGHT, 7}, {KEY_A, 8}, {KEY_X, 9}, {KEY_L, 10}, {KEY_R, 11},

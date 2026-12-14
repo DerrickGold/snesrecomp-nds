@@ -19,6 +19,7 @@ type trial struct {
 type capture struct {
 	hz   int
 	rows []trial
+	scan [][]string // Extended per-capture results in the v3 comment records.
 }
 
 // Appended reports may end mid-write. Only commit a candidate on its # end.
@@ -33,7 +34,7 @@ func loadCapture(path string) (capture, error) {
 	var last capture
 	active := false
 	hz, expected := 0, 0
-	var raw [][]string
+	var raw, scan [][]string
 	for {
 		row, err := r.Read()
 		if err == io.EOF {
@@ -44,7 +45,7 @@ func loadCapture(path string) (capture, error) {
 		}
 		if row[0] == "# snesds-timing-v1" {
 			hz, expected = 0, -1
-			raw = nil
+			raw, scan = nil, nil
 			active = true
 			for i := 1; i+1 < len(row); i += 2 {
 				v, e := strconv.Atoi(row[i+1])
@@ -62,7 +63,7 @@ func loadCapture(path string) (capture, error) {
 			if hz <= 0 || len(raw) != expected {
 				return last, fmt.Errorf("%s has invalid clock or inconsistent row count", path)
 			}
-			last = capture{hz: hz}
+			last = capture{hz: hz, scan: scan}
 			active = false
 			for _, fields := range raw {
 				if len(fields) != 7 {
@@ -78,6 +79,8 @@ func loadCapture(path string) (capture, error) {
 				}
 				last.rows = append(last.rows, t)
 			}
+		} else if active && (row[0] == "# scan-v3" || row[0] == "# scan") {
+			scan = append(scan, row[1:])
 		} else if active && !strings.HasPrefix(row[0], "#") && row[0] != "test" {
 			raw = append(raw, row)
 		}
@@ -120,6 +123,15 @@ func measurements(path string, c capture) sampleTable {
 		if (name == "raster_lines" || name == "raster_repeat") && r.count != 192 {
 			fmt.Fprintf(os.Stderr, "%s %s %dB trial %d saw %d/192 lines\n", path, name, r.size, r.index, r.count)
 		}
+		if strings.HasPrefix(name, "video_") {
+			tag = r.detail / 1_000_000
+			if !validVideo(r) && r.errors == 0 {
+				r.errors = 1
+			}
+		}
+		if strings.HasPrefix(name, "irq_") {
+			tag = r.detail // Keep ARM7 IRQ placement and input phases separate.
+		}
 		if name == "refresh" {
 			add(sampleKey{"blank", 0, 0}, float64(r.detail)*1e6/float64(c.hz), r.errors)
 		}
@@ -154,7 +166,7 @@ func mid(v []float64) string {
 	return decimal(median(v))
 }
 
-func timingTable(w *csv.Writer, ref, device sampleTable) {
+func timingKeys(ref, device sampleTable) []sampleKey {
 	var keys []sampleKey
 	for k := range ref {
 		keys = append(keys, k)
@@ -165,6 +177,10 @@ func timingTable(w *csv.Writer, ref, device sampleTable) {
 		}
 	}
 	slices.SortFunc(keys, func(a, b sampleKey) int { return cmp.Or(cmp.Compare(a.name, b.name), a.size-b.size, a.tag-b.tag) })
+	return keys
+}
+
+func timingTable(w *csv.Writer, ref, device sampleTable) {
 	header := []string{"test", "bytes", "stride_packed_bytes_or_mode"}
 	if device == nil {
 		header = append(header, "valid_trials", "min_us", "median_us", "max_us", "errors")
@@ -172,7 +188,7 @@ func timingTable(w *csv.Writer, ref, device sampleTable) {
 		header = append(header, "ref_us", "device_us", "device_over_ref", "ref_errors", "device_errors")
 	}
 	w.Write(header)
-	for _, k := range keys {
+	for _, k := range timingKeys(ref, device) {
 		a, b := ref[k], device[k]
 		line := []string{k.name, strconv.Itoa(k.size), strconv.Itoa(k.tag)}
 		if device == nil {
@@ -280,19 +296,33 @@ func contention(w *csv.Writer, c capture) error {
 func compare(args []string) error {
 	f := flag.NewFlagSet("compare", flag.ContinueOnError)
 	arm := f.Bool("arm7", false, "summarize ARM7 contention")
+	video := f.Bool("video", false, "summarize or compare video transfers")
+	scan := f.Bool("scan", false, "export captured scanline checks")
 	summary := f.Bool("summary", false, "summarize all timings")
 	if err := parse(f, args, -1); err != nil {
 		return err
 	}
-	if *arm && *summary {
-		return fmt.Errorf("use only one of --arm7 and --summary")
+	modes := 0
+	for _, mode := range []bool{*arm, *summary, *video, *scan} {
+		if mode {
+			modes++
+		}
+	}
+	if modes > 1 {
+		return fmt.Errorf("choose only one of --summary, --arm7, --video and --scan")
+	}
+	if *video {
+		return videoReport(os.Stdout, f.Args())
 	}
 	expected := 2
-	if *arm || *summary {
+	if *arm || *summary || *scan {
 		expected = 1
 	}
 	if f.NArg() != expected {
 		return fmt.Errorf("compare expects %d input file(s), got %d", expected, f.NArg())
+	}
+	if *scan {
+		return scanReport(os.Stdout, f.Arg(0))
 	}
 	return reportTimings(os.Stdout, f.Args(), *arm, *summary)
 }

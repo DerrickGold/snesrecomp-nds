@@ -45,6 +45,43 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   actual ARM7 SPC to answer CPU reads. The ring sends cycle advances and port
   writes in order. It only waives the port-write dwell after the SPC ran an
   acknowledged transaction and the CPU observed its echo.
+- For games with per-line DMA, try exporting `SNESDS_ARM7_LOCAL_IRQ=1`
+  before sourcing `tools/env.sh`. Rebuild ARM7 and repack the cartridge.
+  This opt-in keeps the BlocksDS interrupt dispatcher, four scheduler
+  helpers and frequently used voice updates in ARM7 local RAM. The 1 kHz
+  audio timer still runs. ARM7 publishes its cumulative timer cost once
+  per VBlank. Input sampling stays at VBlank.
+  The build uses a private copy of the SDK archive and disables GCC's
+  branch probability guesses for the SPC file to fit the local code.
+  It checks the linked symbols and keeps the existing stack guard.
+  If your SDK uses different sections, check `arm7.map` before adapting
+  the placement rules. Compare [scanout and input](diagnostics/README.md#interrupts-and-input)
+  on the physical device.
+- To reduce shared instruction fetches when a new instrument starts, add
+  `-DSNESDS_ARM7_LOCAL_BRR=1` to `SNESDS_ARM7_CFLAGS`. The build checks
+  the decoder's address. One retail build used 392 more local bytes and
+  left 1,204 bytes between static data and the top of the user stack.
+  Preserve the 1 KiB linker guard. This covers BRR sample decoding only.
+  Reset uploads use a different path.
+- On ports with early VBlank uploads, try adding `-DSNESDS_ARM7_INPUT_LINE=224`
+  to `SNESDS_ARM7_CFLAGS`. The default is VBlank entry at line 192.
+  Lines 193–250 use a VCount interrupt for the full SDK input packet.
+  Check X, Y and touch latency, since the ARM9 can sample before the new
+  packet arrives. See [physical upload timings](PERFORMANCE.md#timing-the-start-of-vblank).
+- The ARM7 mixer changes envelope rate at attack and decay boundaries
+  within a 32-sample tick. It rounds volume after combining the voice,
+  envelope and master gains. To approximate the S-DSP high-frequency
+  rolloff, add `-DSNESDS_DSP_FILTER_PCM=1` to `SNESDS_ARM7_CFLAGS`.
+  This applies a three-tap filter once when decoding BRR, preserving
+  the unfiltered predictor history. Compare early music and effects
+  separately. The DS holds samples between timer steps and this filter
+  only approximates Gaussian interpolation.
+- If the game gives the DSP exclusive ownership of the DS master gain,
+  `-DSNESDS_DSP_MIX_GUARD=1` in `SNESDS_CFLAGS` enables startup and
+  underrun recovery on ARM7 and a mixer row in the status panel.
+  Rebuild both CPUs. This uses the SDK startup gain of 127, preserves
+  SNES mute and per-channel volumes, and keeps the mixer silent during
+  a playback stall. Leave it off for ports that set their own master gain.
 - Individual live port accesses are the default. After validating a game
   against that path, set `SNESDS_SPC_BATCHING=polls` before sourcing
   `tools/env.sh` to batch recognized port-compare waits, or set
@@ -135,6 +172,56 @@ does not need them compiles the renderer it had.
   ride the per-line Mode 7 table as a fifth word, since `WIN0H`/`WIN1H` follow
   BG3's affine registers. The DS scales towards white where the SNES adds, so
   the tint is close and not equal. Colour math on sprites is not reproduced.
+- `-DSNESDS_VIDEO_M7_SPLIT_ADD=1` handles a tiled Mode 1 header above a
+  Mode 7 field on a black backdrop. It keeps all four DS backgrounds active
+  and uses the window masks to switch at the exact scanline. An extra
+  transfer supplies the fixed colour on each line. This path needs
+  `SNESDS_VIDEO_M7_WINDOW`, `SNESDS_RASTER_ROW_INDEX` and
+  `SNESDS_SPARSE_AFFINE` enabled, with `SNESDS_VIDEO_M7_TILE0` disabled.
+  It requires fixed layer controls and at most BG0 scrolling in the header.
+  Unsupported frames retain the existing brightness approximation.
+  Subtractive windows and some overlaps between partially transparent layers
+  still lack exact colour math.
+- `-DSNESDS_VIDEO_M7_AUTO_STEP=1` requires `SNESDS_VIDEO_M7_SPLIT_ADD=1`.
+  For each pair of consecutive visible affine rows, the first row sets
+  BG3PB and BG3PD to the difference between their origins. This works
+  with or without the additive blend.
+  This lets the DS advance the origin if HBlank DMA arrives late. Both
+  absolute coordinates are still written on every line. Each axis falls
+  back to a zero step if its difference cannot fit signed 8.8 fixed point.
+  No step crosses the header or frame boundary. The number of DMA words
+  stays the same. Check preparation time and [hardware scanout](PERFORMANCE.md#affine-stepping)
+  before enabling it in another port.
+- `-DSNESDS_VIDEO_M7_VRAM_G=1` dedicates LCDC bank G to affine HBlank
+  DMA. The full table, including the extra copy for a late frame, must
+  fit in 16 KiB. The GPU compositor needs the same bank for its palette.
+  The renderer stops the previous stream before copying, reuses the
+  staged table on repeats and falls back to main RAM after line 232.
+  Budget about 0.29 ms for a 10,780-byte copy on the measured device.
+- `-DSNESDS_VIDEO_M7_STEP_DMA=1` requires both automatic stepping and bank G.
+  With a windowed header and one contiguous field, BG3 holds the first
+  angle and scale under the mask. It uses one origin per frame when
+  every signed step fits. A single out-of-range step restores absolute
+  origins for the whole field. A separate channel supplies the windows.
+  All four DMA channels can be busy, so the following bulk upload may
+  run on ARM9. Fixed-window layouts with varying display control retain
+  absolute origins. Both layouts stage all active streams in bank G
+  when early enough. See [transfer costs and checks](PERFORMANCE.md#compact-affine-transfers).
+  For intermittent corruption use the [rolling hardware log](diagnostics/MODE7.md).
+- The hardware renderer gives ARM9 main RAM priority while an affine
+  Mode 7 frame is on screen. It restores the previous priority when a
+  non-affine frame replaces it. Repeated frames keep the current setting.
+  To leave priority under platform control, set
+  `-DSNESDS_VIDEO_M7_KEEP_PRIORITY=1` in `SNESDS_CFLAGS`. Check sustained
+  audio and input on hardware before choosing the override. See the
+  [scanline measurements](PERFORMANCE.md#main-ram-priority-during-mode-7).
+- `-DSNESDS_VIDEO_SPARSE_UPDATES=1` tracks Mode 7 map and character bytes
+  independently. It coalesces nearby changes and caps each plane at 128
+  ranges. On overflow the last range grows to cover the remaining changes.
+  For Mode 1 it tracks tile IDs referenced by each tilemap and shares one
+  conversion for matching 4bpp sources. New references always initialize,
+  even when earlier dirty bits were cleared. A mode or tile source change
+  can still require a full upload. `SNESDS_FULL_SYNC` disables this optimization.
 
 Check each against a reference frame from the desktop build, and run another
 port's replay after changing the shared renderer.

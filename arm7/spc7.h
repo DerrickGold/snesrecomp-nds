@@ -18,6 +18,12 @@ void Dsp7_Reset(void);
 uint8_t Dsp7_Read(uint8_t reg);
 void Dsp7_Write(uint8_t reg, uint8_t v, uint64_t cycle);
 void Dsp7_Tick(void);            // 1 kHz timer IRQ
+#if SNESDS_DSP_MIX_GUARD
+void Dsp7_CheckMixer(void);
+#endif
+#if SNESDS_ARM7_LOCAL_IRQ
+void Dsp7_PublishTicks(void);
+#endif
 void Dsp7_SamplesChanged(void);  // after ARAM uploads
 
 // 32-bit tick counter: timers 0+1 cascaded at 33.5 MHz / 64 (523656 Hz, as the ARM9's SnesDs_Clock).

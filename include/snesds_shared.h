@@ -187,6 +187,11 @@ typedef struct SnesDsShared {
 #if SNESDS_HW_TRACE
     volatile uint32_t dsp_underruns;  // entries into the DSP starvation state
 #endif
+#if SNESDS_DSP_MIX_GUARD
+    // One snapshot per input IRQ. Low to high bytes: master gain, audible
+    // channels, peak channel gain and unexpected master gain restorations.
+    volatile uint32_t mixer_status;
+#endif
 } SnesDsShared;
 
 #endif

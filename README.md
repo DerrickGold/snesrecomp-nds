@@ -23,20 +23,30 @@ The DS displays 256 × 192 pixels. A port can select a crop, position its HUD in
 
 Use a POSIX shell, Go 1.27.4 or newer, a host C compiler and [BlocksDS](https://blocksds.skylyrac.net/) installed through Wonderful. The scripts default to `/opt/wonderful`. Override `WONDERFUL_TOOLCHAIN`, `BLOCKSDS` or `BLOCKSDSEXT` before running them if needed.
 
-Place the two repositories side by side. For an existing checkout, set `SNESDS_RUNTIME` to the absolute path of its `runtime/` directory instead. The version below is the compiler and runtime revision used to check this extraction.
+Place the two repositories side by side. For an existing checkout, set `SNESDS_RUNTIME` to the absolute path of its `runtime/` directory instead. The commands below use the tested compiler and runtime revision.
 
 ```sh
 git clone https://github.com/DerrickGold/snesrecomp-go.git
-git -C snesrecomp-go checkout --detach b5d77f06407a1974d73f1536bb6648592c8247cf
+git -C snesrecomp-go checkout --detach 695cd165f2b5305a18440e6f5246403eac9e57e8
 git clone https://github.com/DerrickGold/snesrecomp-nds.git
 cd snesrecomp-nds
 
 go test ./...
+cc -std=c11 -O2 tools/video_updates_test.c -o /tmp/snesds-video-test
+/tmp/snesds-video-test
 sh tools/spc7_lockstep.sh
 sh diagnostics/build.sh
 ```
 
-The Go tests use only the standard library. The host C test checks ARM7 instruction results, timing and upload boundaries against the portable SPC700. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression and ARM7 contention tests.
+The Go tests use only the standard library. The video test checks dirty masks, sparse Mode 7 writes against full plane copies, and affine steps across signed limits and origin wrap. The ARM7 test checks instruction results, timing and upload boundaries against the portable SPC700. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression, ARM7 contention, VRAM transfer timings and pixel checks for affine scanout.
+
+During hardware Mode 7 scanout the renderer gives ARM9 main RAM priority.
+On leaving the affine scene it restores the previous priority. See the
+[hardware measurements](PERFORMANCE.md#main-ram-priority-during-mode-7)
+and [capture guide](diagnostics/MODE7.md) for the comparison, the
+`SNESDS_VIDEO_M7_KEEP_PRIORITY=1` override and how to investigate missed
+scanline transfers. The host video test covers both initial priorities,
+scene changes and preservation of card ownership.
 
 ## Host tools
 

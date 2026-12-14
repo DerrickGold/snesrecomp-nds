@@ -42,12 +42,19 @@
 #define PCM_INDEX ((PcmEntry *)PCM_REGION)
 #define PCM_INDEX_MAX 64u
 #define PCM_BASE ((int16_t *)(PCM_REGION + 0x400u))
+#if SNESDS_M7_CAPTURE && SNESDS_ARM7_PCM_VRAM
+#define PCM_END ((int16_t *)(PCM_REGION + 0x20000u)) // bank D captures the display
+#else
 #define PCM_END ((int16_t *)(PCM_REGION + 0x40000u))
+#endif
 #define ECHO_BUF(side) ((uint32_t *)(ECHO_REGION + (side) * 0x4000u))  // 16 KB each
 
 #define LATENCY 34133u   // SPC cycles behind the replay (two frames)
 #ifndef SNESDS_DSP_VOLUME_Q8
 #define SNESDS_DSP_VOLUME_Q8 256u
+#endif
+#ifndef SNESDS_DSP_FILTER_PCM
+#define SNESDS_DSP_FILTER_PCM 0
 #endif
 
 #define TICK 1024u       // SPC cycles per 1 kHz tick (32 samples)
@@ -72,7 +79,15 @@ static uint8_t s_reg[128];                      // the register file as of the p
 static volatile uint32_t s_ev_head, s_ev_tail;  // Dsp7_Write (main loop) -> Dsp7_Tick (IRQ)
 static uint32_t s_play;                         // play clock (low 32 bits of SPC cycles)
 static bool s_playing, s_starved;
+#if SNESDS_DSP_MIX_GUARD
+// For ports that give the DSP exclusive ownership of the DS master gain.
+// This is the level established by enableSound(). SNES mute and fades
+// are applied separately to the individual channels.
+enum { kMixerGain = 127 };
+static uint8_t s_gain_repairs;
+#else
 static uint8_t s_master_volume;
+#endif
 static uint32_t s_env_cycles;
 static uint32_t s_pcm_count;
 static int16_t *s_pcm_next;
@@ -85,7 +100,13 @@ static const uint16_t k_rate[32] = {
     64, 48, 40, 32, 24, 20, 16, 12, 10, 8, 6, 5, 4, 3, 2, 1,
 };
 
-ARM7_COLD static void StopVoice(unsigned v)
+#if SNESDS_ARM7_LOCAL_IRQ
+#define VOICE_CODE __attribute__((noinline))
+#else
+#define VOICE_CODE ARM7_COLD
+#endif
+
+VOICE_CODE static void StopVoice(unsigned v)
 {
     Voice7 *voice = &s_voice[v];
     SCHANNEL_CR(voice->ch) = 0;
@@ -109,7 +130,11 @@ ARM7_COLD void Dsp7_Reset(void)
     s_reg[0x6c] = 0xe0;  // FLG after reset: soft reset, mute, echo off
     s_ev_head = s_ev_tail = 0;
     s_playing = false;
+#if SNESDS_DSP_MIX_GUARD
+    REG_MASTER_VOLUME = kMixerGain;
+#else
     if (s_starved) REG_MASTER_VOLUME = s_master_volume;
+#endif
     s_starved = false;
     s_env_cycles = 0;
     s_pcm_count = 0;
@@ -180,6 +205,54 @@ ARM7_COLD static int16_t *ReservePcm(int16_t *start, uint32_t samples)
     return NULL;
 }
 
+// A cold note can still execute thousands of iterations inside the timer
+// IRQ. Keep the decode loop close to ARAM on ports with local RAM to spare.
+#if SNESDS_ARM7_LOCAL_BRR
+static __attribute__((noipa, optimize("Os")))
+#else
+static inline __attribute__((always_inline))
+#endif
+void DecodeBrr(const uint8_t *ram, uint16_t start, int16_t *out,
+                      uint32_t blocks, uint32_t loop_n, bool repeat)
+{
+    int32_t p1 = 0, p2 = 0;
+#if SNESDS_DSP_FILTER_PCM
+    int32_t first = 0;
+#else
+    (void)loop_n;
+    (void)repeat;
+#endif
+    uint32_t a = start, n = 0;
+    for (unsigned block = 0; block < blocks; ++block, a += 9u) {
+        const uint8_t h = ram[a & 0xffffu];
+        const unsigned shift = h >> 4, filter = (h >> 2) & 3u;
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t b = ram[(a + 1u + (i >> 1)) & 0xffffu];
+            int32_t s = (int32_t)(int8_t)((i & 1u) ? (uint8_t)(b << 4) : b) >> 4;
+            s = shift <= 12u ? (s * (1 << shift)) >> 1 : s < 0 ? -2048 : 0;
+            const int32_t q2 = p2 >> 1;  // p1, p2 are the doubled outputs (blargg's BRR)
+            if (filter == 1) { s += p1 >> 1; s += (-p1) >> 5; }
+            else if (filter == 2) { s += p1; s -= q2; s += q2 >> 4; s += (p1 * -3) >> 6; }
+            else if (filter == 3) { s += p1; s -= q2; s += (p1 * -13) >> 7; s += (q2 * 3) >> 4; }
+            s = (int16_t)(Clamp16(s) * 2);
+#if SNESDS_DSP_FILTER_PCM
+            // The DS holds each PCM sample. Smooth once at decode time to
+            // approximate the S-DSP's rolloff, preserving raw BRR history.
+            if (n == loop_n) first = s;
+            if (n) out[n - 1] = (int16_t)((p2 + 2 * p1 + s) >> 2);
+            ++n;
+#else
+            out[n++] = (int16_t)s;
+#endif
+            p2 = p1; p1 = s;
+        }
+    }
+#if SNESDS_DSP_FILTER_PCM
+    out[n - 1] = (int16_t)((p2 + 2 * p1 + (repeat ? first : 0)) >> 2);
+    if (repeat && !loop_n) out[0] += p1 >> 2;
+#endif
+}
+
 // Decodes the BRR sample at `start` (loop point `loop`) into PCM16 and caches it.
 ARM7_COLD static const PcmEntry *Sample(uint16_t start, uint16_t loop)
 {
@@ -201,24 +274,8 @@ ARM7_COLD static const PcmEntry *Sample(uint16_t start, uint16_t loop)
         out = ReservePcm(s_pcm_next, blocks * 16u);
         if (!out) return NULL;
     }
-    int32_t p1 = 0, p2 = 0;
-    uint32_t a = start, n = 0;
-    for (unsigned block = 0; block < blocks; ++block, a += 9u) {
-        const uint8_t h = ram[a & 0xffffu];
-        const unsigned shift = h >> 4, filter = (h >> 2) & 3u;
-        for (unsigned i = 0; i < 16; ++i) {
-            const uint8_t b = ram[(a + 1u + (i >> 1)) & 0xffffu];
-            int32_t s = (int32_t)(int8_t)((i & 1u) ? (uint8_t)(b << 4) : b) >> 4;
-            s = shift <= 12u ? (s * (1 << shift)) >> 1 : s < 0 ? -2048 : 0;
-            const int32_t q2 = p2 >> 1;  // p1, p2 are the doubled outputs (blargg's BRR)
-            if (filter == 1) { s += p1 >> 1; s += (-p1) >> 5; }
-            else if (filter == 2) { s += p1; s -= q2; s += q2 >> 4; s += (p1 * -3) >> 6; }
-            else if (filter == 3) { s += p1; s -= q2; s += (p1 * -13) >> 7; s += (q2 * 3) >> 4; }
-            s = (int16_t)(Clamp16(s) * 2);
-            out[n++] = (int16_t)s;
-            p2 = p1; p1 = s;
-        }
-    }
+    DecodeBrr(ram, start, out, blocks, loop_n, loops && found_loop);
+    const uint32_t n = blocks * 16u;
     PcmEntry *e = &PCM_INDEX[s_pcm_count++];
     e->start = start; e->loop = loop; e->pcm = out;
     e->words = n >> 1;
@@ -345,7 +402,7 @@ ARM7_COLD static void KeyOn(unsigned v)
     SCHANNEL_CR(c) = cr;  // volume 0 until this tick's envelope step
 }
 
-ARM7_COLD static void Apply(uint32_t reg, uint32_t val)
+VOICE_CODE static void Apply(uint32_t reg, uint32_t val)
 {
     s_reg[reg] = (uint8_t)val;
     const uint32_t v = reg >> 4;
@@ -427,29 +484,37 @@ static void Envelope(unsigned v, Voice7 *vo)
     } else if (vo->mode == 5 && !(s_reg[v << 4 | 7] & 0x80u)) {  // direct gain
         vo->env = (s_reg[v << 4 | 7] & 0x7fu) << 4;
     } else {
-        const uint32_t rate = Rate(v, vo);
-        if (rate) {
-            vo->counter += 32;
-            while (vo->counter >= (int32_t)rate) { vo->counter -= (int32_t)rate; EnvStep(v, vo); }
+        int32_t rate = (int32_t)Rate(v, vo);
+        vo->counter += 32;
+        while (rate && vo->counter >= rate) {
+            vo->counter -= rate;
+            const uint8_t mode = vo->mode;
+            EnvStep(v, vo);
+            // An attack can end two samples into this 32-sample tick.
+            // The remaining samples belong to decay or sustain.
+            if (mode != vo->mode) rate = (int32_t)Rate(v, vo);
         }
+        if (!rate) vo->counter = 0;
     }
     if (vo->env != before) vo->vol_dirty = true;
 }
 
 static inline uint32_t Abs8(uint8_t x) { const int32_t s = (int8_t)x; return (uint32_t)(s < 0 ? -s : s); }
 
-ARM7_COLD static void Volume(unsigned v, Voice7 *vo)
+VOICE_CODE static void Volume(unsigned v, Voice7 *vo)
 {
     vo->vol_dirty = false;
-    // 7-bit levels: |VOL| (0..128) * env (0..2047) >> 11, then * |MVOL| >> 7.
-    uint32_t l = (Abs8(s_reg[v << 4]) * (uint32_t)vo->env) >> 11;
-    uint32_t r = (Abs8(s_reg[v << 4 | 1]) * (uint32_t)vo->env) >> 11;
-    l = (l * Abs8(s_reg[0x0c])) >> 7;
-    r = (r * Abs8(s_reg[0x1c])) >> 7;
+    // Keep fractional gain until the final DS volume. Independent
+    // truncations of quiet voices can remove much of their level.
+    uint32_t l = Abs8(s_reg[v << 4]) * Abs8(s_reg[0x0c]);
+    uint32_t r = Abs8(s_reg[v << 4 | 1]) * Abs8(s_reg[0x1c]);
     if (s_reg[0x6c] & 0x40u) l = r = 0;  // FLG mute
     // DS: left = vol * (128 - pan), right = vol * pan (over 128), so vol = (l + r) / 2.
     const uint32_t sum = l + r;
-    uint32_t vol = sum * SNESDS_DSP_VOLUME_Q8 >> 9, pan = 64;
+    // VOL x MVOL x env has 18 fractional bits. Keep 8 for the Q8
+    // master gain and round after the extra divide by two for pan.
+    const uint32_t gain = (sum * (uint32_t)vo->env) >> 10;
+    uint32_t vol = (gain * SNESDS_DSP_VOLUME_Q8 + 65536u) >> 17, pan = 64;
     if (sum) {  // pan = 128 r / (l + r), by shift-and-subtract (the ARM7 has no divider)
         uint32_t num = r << 7, q = 0;
         for (int b = 7; b >= 0; --b) if ((sum << b) <= num) { num -= sum << b; q |= 1u << b; }
@@ -460,13 +525,56 @@ ARM7_COLD static void Volume(unsigned v, Voice7 *vo)
     if (pan != vo->pan) { SCHANNEL_PAN(vo->ch) = (uint8_t)pan; vo->pan = (uint8_t)pan; }
 }
 
+#if SNESDS_DSP_MIX_GUARD
+// Run at the input IRQ rate, outside the audio tick. Only repair a zero
+// gain if audible voices are running and neither mixer requested silence.
+ARM7_COLD void Dsp7_CheckMixer(void)
+{
+    const unsigned control = REG_SOUNDCNT;
+    unsigned gain = control & 127u, count = 0, peak = 0;
+    for (unsigned v = 0; v < 8; ++v) {
+        if (!s_voice[v].mode) continue;
+        const uint32_t ch = SCHANNEL_CR(s_voice[v].ch);
+        const unsigned level = ch & 127u;
+        if (!(ch & SCHANNEL_ENABLE) || !level) continue;
+        ++count;
+        if (level > peak) peak = level;
+    }
+    if (count && !gain && (control & SOUNDCNT_ENABLE) && !s_starved && !(s_reg[0x6c] & 0xc0u)) {
+        REG_MASTER_VOLUME = kMixerGain;
+        gain = REG_MASTER_VOLUME & 127u;
+        if (s_gain_repairs < 255) ++s_gain_repairs;
+    }
+    ((SnesDsShared *)SNESDS_SHARED_ARM7)->mixer_status =
+        gain | (count << 8) | (peak << 16) | ((uint32_t)s_gain_repairs << 24);
+}
+#endif
+
 // 1 kHz timer IRQ: advance the play clock 32 samples, apply due writes, step envelopes.
+#if SNESDS_ARM7_LOCAL_IRQ
+// The ARM9 samples this cumulative counter only for the status display.
+// Keep its read-modify-write local and publish a snapshot once per frame.
+static volatile uint32_t s_irq_ticks;
+void Dsp7_PublishTicks(void)
+{
+    ((SnesDsShared *)SNESDS_SHARED_ARM7)->dsp_ticks = s_irq_ticks;
+}
+#endif
 static void Tick(void) __attribute__((optimize("Os")));
 void Dsp7_Tick(void)
 {
     const uint32_t t0 = Clock7();
     Tick();
+#if SNESDS_ARM7_LOCAL_IRQ
+    const uint32_t ticks = Clock7() - t0;
+    s_irq_ticks += ticks;
+#if SNESDS_IRQ_PROBE
+    extern volatile bool probe_shared_ticks;
+    if (probe_shared_ticks) ((SnesDsShared *)SNESDS_SHARED_ARM7)->dsp_ticks += ticks;
+#endif
+#else
     ((SnesDsShared *)SNESDS_SHARED_ARM7)->dsp_ticks += Clock7() - t0;
+#endif
 }
 
 static void Tick(void)
@@ -483,8 +591,14 @@ static void Tick(void)
     const int32_t available = (int32_t)(produced - LATENCY / 4u - s_play);
     if (available <= 0 || (s_starved && available < (int32_t)TICK)) {
         if (!s_starved) {
+#if SNESDS_DSP_MIX_GUARD
+            // The IPL transfer can stall for many frames before the first
+            // DSP event. There is no looping sound to silence at that point.
+            if (s_ev_head) REG_MASTER_VOLUME = 0;
+#else
             s_master_volume = REG_MASTER_VOLUME;
             REG_MASTER_VOLUME = 0;
+#endif
             s_starved = true;
 #if SNESDS_HW_TRACE
             ++((SnesDsShared *)SNESDS_SHARED_ARM7)->dsp_underruns;
@@ -521,7 +635,11 @@ static void Tick(void)
         if (vo->mode && vo->vol_dirty) Volume(v, vo);
     }
     if (s_starved) {
+#if SNESDS_DSP_MIX_GUARD
+        REG_MASTER_VOLUME = kMixerGain;
+#else
         REG_MASTER_VOLUME = s_master_volume;
+#endif
         s_starved = false;
     }
 }

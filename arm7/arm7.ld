@@ -136,7 +136,7 @@ SECTIONS
     {
         __arm7_lma__ = LOADADDR(.text);
         __arm7_start__ = .;
-        *(.iwram_poll)  /* live audio wait loop in main.o */
+        *(.iwram_poll)  /* live audio wait loop and optional SDK IRQ path */
         KEEP (*(SORT_NONE(.init)))
         *(.plt)
         *(.text .stub .text.* .gnu.linkonce.t.*)

@@ -8,7 +8,24 @@
 static volatile bool s_exit;
 
 static void PowerButton(void) { s_exit = true; }
-static void VBlank(void) { inputGetAndSend(); }
+// Keep the SDK's complete input packet. A port may put it later in
+// VBlank to avoid competing with ARM9 OAM, palette and raster uploads.
+#ifndef SNESDS_ARM7_INPUT_LINE
+#define SNESDS_ARM7_INPUT_LINE 192
+#endif
+#if SNESDS_ARM7_INPUT_LINE < 192 || SNESDS_ARM7_INPUT_LINE > 250
+#error Schedule ARM7 input in VBlank with room for the SDK input transfer
+#endif
+static void SendInput(void)
+{
+#if SNESDS_ARM7_LOCAL_IRQ
+    Dsp7_PublishTicks();
+#endif
+#if SNESDS_DSP_MIX_GUARD
+    Dsp7_CheckMixer();
+#endif
+    inputGetAndSend();
+}
 
 #ifdef SNESDS_ARM7_PROFILE  // test builds: sample the interrupted ARM7 PC at 8 kHz
 static void Sample(void)
@@ -47,7 +64,14 @@ int main(void)
 #ifndef SNESDS_ARM7_PROFILE  // profile builds lend the RTC's timer 3 to the PC sampler
     initClockIRQTimer(3);
 #endif
-    irqSet(IRQ_VBLANK, VBlank);
+#if SNESDS_ARM7_INPUT_LINE == 192
+    irqSet(IRQ_VBLANK, SendInput);
+#else
+    SetYtrigger(SNESDS_ARM7_INPUT_LINE);
+    irqSet(IRQ_VCOUNT, SendInput);
+    irqEnable(IRQ_VCOUNT);
+#endif
+    // Non-live audio still wakes on VBlank.
     irqEnable(IRQ_VBLANK);
 
     TIMER_DATA(0) = 0; TIMER_DATA(1) = 0;  // Clock7: 523656 Hz, 32 bits

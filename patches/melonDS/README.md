@@ -36,12 +36,12 @@ GOWORK=off go -C tools/bigram_runner build -o "$PWD/build-core/nds-report" ./cmd
 Run from the patched melonDS checkout. Give `--sd-output` a **new directory** on each run. The runner creates an empty virtual FAT card and exports its files on exit. It does not mount a physical card. Its 32 MiB storage image is separate from the DS main RAM limit.
 
 ```sh
-build-core/melonds-stock "$probe" --no-jit --headless --fast --frames 1200 \
+build-core/melonds-stock "$probe" --no-jit --headless --fast --frames 6200 \
   --arm9-cache timed --cache-csv stock-cache.csv --sd-output timing-stock
 sh "$platform/tools/snesds" compare --arm7 timing-stock/files/snesds-timing.csv
 ```
 
-Check the startup log for `main RAM 4 MB` and `JIT off`. A complete v2 report has 1,441 rows on a working FAT and NitroFS setup, zero flags and a final `# end`. If the file is missing or incomplete, allow more display frames. The [probe guide](../../diagnostics/README.md) explains the rows. Use the same probe cartridge on the physical DS. A host wall-clock FPS printed at process exit measures how fast the computer ran melonDS.
+Check the startup log for `main RAM 4 MB` and `JIT off`. A complete v3.2 report has 3,936 timing rows on a working FAT and NitroFS setup, zero flags and a final `# end`. If the file is missing or incomplete, allow more display frames. The [probe guide](../../diagnostics/README.md) explains the rows. Use the same probe cartridge on the physical DS. A host wall-clock FPS printed at process exit measures how fast the computer ran melonDS.
 
 | Interpreter setting | Use |
 | --- | --- |
@@ -100,14 +100,14 @@ build-core/melonds-bigram tools/bigram_runner/probe/bigram-probe.nds \
 ### Check that the timing model stayed the same
 
 ```sh
-build-core/melonds-stock "$probe" --no-jit --headless --fast --frames 1200 \
+build-core/melonds-stock "$probe" --no-jit --headless --fast --frames 6200 \
   --arm9-cache timed --sd-output timing-both
-build-core/melonds-bigram "$probe" --ram 32 --no-jit --headless --fast --frames 1200 \
+build-core/melonds-bigram "$probe" --ram 32 --no-jit --headless --fast --frames 6200 \
   --arm9-cache timed --sd-output timing-expanded
 cmp timing-stock/files/snesds-timing.csv timing-both/files/snesds-timing.csv
 cmp timing-stock/files/snesds-timing.csv timing-expanded/files/snesds-timing.csv
 ```
 
-All three timing captures were byte-identical on the tested revision with the same retail probe image. Changing a game's linker layout can change the measured costs even when the model itself is unchanged.
+The three runners produced byte-identical captures with the v2 cartridge. The v3 and v3.1 cartridges also matched between the stock and expanded runners built with both patches. Changing a game's linker layout can change the measured costs even when the model itself is unchanged.
 
 The patches use [GPL-3.0-or-later](../../licenses/GPL-3.0.txt). See the [source notices](../../THIRD_PARTY_NOTICES.md).

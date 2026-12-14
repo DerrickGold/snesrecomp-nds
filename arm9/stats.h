@@ -5,6 +5,10 @@
 #define SNESDS_STATS 1
 #endif
 
+#if SNESDS_M7_CAPTURE
+void SnesDs_M7Status(const char *status, unsigned number);
+#endif
+
 #if SNESDS_STATS
 // Once per SNES frame with its busy SnesDs_Clock ticks; redraws every four seconds.
 void SnesDs_StatsFrame(u32 busy_ticks);

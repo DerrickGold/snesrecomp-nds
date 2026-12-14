@@ -115,8 +115,10 @@ and writes `build/game/snesds.nds`.
 
 | Command | Purpose |
 | --- | --- |
+| `m7-report [--rows] [--images NEW_DIR] FILE` | Decode all complete [Mode 7 markers](diagnostics/MODE7.md) to CSV. Select line data or frame summaries and optionally save the marker screenshots. |
 | `fixtures` | Generate the deterministic LZ10 workload in a clean working directory. [`diagnostics/build.sh`](diagnostics/build.sh) runs this automatically. |
 | `compare --summary FILE`, `compare --arm7 FILE`, `compare REFERENCE DEVICE` | Summarize the last complete timing capture, report ARM7 contention or compare two runs. See the [timing guide](diagnostics/README.md). |
+| `compare --video FILE [DEVICE]`, `compare --scan FILE` | Summarize or compare [video transfers](diagnostics/README.md#video-transfers) by load and span size, or export [captured affine rows](diagnostics/README.md#affine-scanout) with error locations and map changes. |
 | `coverage-report [--core-lib ARCHIVE]... ELF MAP GEN_DIR NAME=FILE.cov...` | Attribute [main RAM coverage](#measure-code-coverage) to linked functions, by object and replay. |
 | `profile-report ELF DUMP [N]` | Resolve sampled ARM9 PCs and optional destination addresses. The default is the top 30. |
 | `rom-census-report DIR [NAME...]` | Read `NAME.rw` ROM watch traces, measure working sets and estimate page loads for a 1 MiB ROM. Omitting names selects all traces in the directory. |

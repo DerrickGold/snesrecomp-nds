@@ -18,7 +18,39 @@ case " ${SNESDS_CFLAGS:-} " in
     *" -DSNESDS_HW_TRACE=1 "*|*" -DSNESDS_HW_TRACE "*)
         SNESDS_ARM7_CFLAGS="${SNESDS_ARM7_CFLAGS:-} -DSNESDS_HW_TRACE=1" ;;
 esac
+case " ${SNESDS_CFLAGS:-} " in
+    *" -DSNESDS_DSP_MIX_GUARD=1 "*|*" -DSNESDS_DSP_MIX_GUARD "*)
+        SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_DSP_MIX_GUARD=1" ;;
+esac
+# The diagnostic renderer maps bank D to LCDC. Both processors must
+# agree that only bank C is available for decoded samples.
+case " ${SNESDS_CFLAGS:-} " in
+    *" -DSNESDS_M7_CAPTURE=1 "*|*" -DSNESDS_M7_CAPTURE "*)
+        SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_M7_CAPTURE=1" ;;
+esac
 mkdir -p $O
+sdk_lib=$BLOCKSDS/libs/libnds/lib
+lib=$sdk_lib
+case "${SNESDS_ARM7_LOCAL_IRQ:-0}" in
+  0) ;;
+  1)
+    # Keep the SDK dispatcher, thread notification and rescheduling path
+    # local. Use a private archive, leaving the installed SDK intact.
+    # Reduce duplication in the ARM SPC loop without moving data or stacks.
+    SPC7_OPT="${SPC7_OPT:-} -fno-guess-branch-probability"
+    lib=$O/local-irq
+    mkdir -p "$lib"
+    arm-none-eabi-objcopy \
+      --rename-section .text.IntrMain=.iwram_poll \
+      --rename-section .text.cothread_send_irq=.iwram_poll \
+      --rename-section .text.cothread_list_active_add_ctx=.iwram_poll \
+      --rename-section .text.cothread_set_active_thread=.iwram_poll \
+      --rename-section .text.cothread_list_active_get_and_remove_first_ctx=.iwram_poll \
+      "$sdk_lib/libnds7.a" "$lib/libnds7.a"
+    SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_ARM7_LOCAL_IRQ=1"
+    ;;
+  *) echo "SNESDS_ARM7_LOCAL_IRQ must be 0 or 1" >&2; exit 2 ;;
+esac
 SNES=$SNESDS_RUNTIME/src/snes
 F="-mcpu=arm7tdmi -O2 -std=gnu11 -ffunction-sections -fdata-sections -Wall -Wno-unused-function
    -specs=$BLOCKSDS/sys/crts/ds_arm7.specs -D__NDS__ -D__BLOCKSDS__ -DARM7 $SNESDS_SPC_DEFS $SNESDS_ARM7_CFLAGS
@@ -35,7 +67,29 @@ mkdir -p $O/sdk/sys/crts
 cp $S/arm7/arm7.ld $O/sdk/sys/crts/ds_arm7.ld
 ln -sf $BLOCKSDS/sys/crts/ds_arm7_crt0.o $O/sdk/sys/crts/ds_arm7_crt0.o
 BLOCKSDS=$PWD/$O/sdk arm-none-eabi-gcc $F -mthumb -o $O/arm7.elf "$entry_obj" $O/dsp7.o $O/spc7.o \
-  -L$BLOCKSDS/libs/libnds/lib $STOCK_LINK -Wl,--gc-sections -Wl,-Map,$O/arm7.map -Wl,--start-group -lnds7 -lc -Wl,--end-group
+  ${SNESDS_ARM7_EXTRA_OBJECTS:-} -L"$lib" $STOCK_LINK -Wl,--gc-sections -Wl,-Map,$O/arm7.map -Wl,--start-group -lnds7 -lc -Wl,--end-group
+case " $SNESDS_ARM7_CFLAGS " in
+    *" -DSNESDS_ARM7_LOCAL_BRR=1 "*|*" -DSNESDS_ARM7_LOCAL_BRR "*)
+        arm-none-eabi-nm "$O/arm7.elf" | awk '
+            $1~/^03(7f[89a-f]|80)/ && $3=="DecodeBrr" { placed=1 }
+            END { exit !placed }' || {
+            echo "BRR sample decoding must fit in ARM7 local memory." >&2
+            exit 1
+        }
+        ;;
+esac
+if [ "${SNESDS_ARM7_LOCAL_IRQ:-0}" = 1 ]; then
+    arm-none-eabi-nm "$O/arm7.elf" | awk '
+        $1~/^03(7f[89a-f]|80)/ { localcode[$3]=1 }
+        END { exit !(localcode["IntrMain"] && localcode["cothread_send_irq"] &&
+                     localcode["cothread_list_active_add_ctx"] && localcode["cothread_set_active_thread"] &&
+                     localcode["cothread_list_active_get_and_remove_first_ctx"] &&
+                     localcode["Dsp7_Tick"] && localcode["Volume"] && localcode["Apply"] &&
+                     localcode["StopVoice"] && localcode["fifo_thread_stack"]) }' || {
+        echo "Unexpected ARM7 IRQ placement. Check the SDK archive and arm7.map." >&2
+        exit 1
+    }
+fi
 # An idle loop in main RAM can starve ARM9 even when the queue is empty.
 if [ -z "${SNESDS_ARM7_ENTRY:-}" ]; then
     arm-none-eabi-nm "$O/arm7.elf" | awk '

@@ -37,11 +37,11 @@ The [hardware renderer](arm9/video_hw.c) captures SNES scanline state and transl
 | Mid-frame OAM replacement | Partial | `-DSNESDS_OBJ_TABLES=2` captures a second table. A sprite crossing the boundary appears whole. `split_top` and `split_lower` can select two 96-line bands on one screen. |
 | DMA, HDMA and line IRQs | Supported | The runtime runs scanout and the game's handlers. Eligible DMA transfers have bulk paths. Remaining transfers use normal bus accesses. |
 | Raster effects and mixed modes | Partial | HBlank tables drive selected scroll, affine, layer and window changes. A Mode 7 area can share a frame with Mode 1. Arbitrary mid-line writes and palette changes are outside the general mapping. |
-| Layer and color windows | Partial | Mode 1 handles selected single-interval masks and color windows. `-DSNESDS_VIDEO_M7_WINDOW=1` approximates certain fixed-color additions with brightness inside the window. |
+| Layer and color windows | Partial | Mode 1 handles selected single-interval masks and color windows. `-DSNESDS_VIDEO_M7_WINDOW=1` approximates certain fixed-color additions with brightness inside the window. `SNESDS_VIDEO_M7_SPLIT_ADD` can use per-line backdrop addition on eligible mixed Mode 1 and 7 frames. [Renderer options](PORTING.md) |
 | Color math | Partial | Add, half-add, fixed-color palette adjustments and selected subtraction effects depend on the available layers and palettes. Multiple overlapping blend operations, sprite math and rounding can differ. |
 | Brightness and forced blank | Partial | Master brightness comes from the first displayed line. Forced blank there blacks the frame. Per-line fade levels are unavailable. |
 
-Some hardware runs have shown intermittent distortion during animated Mode 7 transitions. Check a rotating or scaling scene on a physical DS even if the emulator looks stable.
+Some hardware runs have shown intermittent distortion during animated Mode 7 transitions. On eligible split frames, `SNESDS_VIDEO_M7_AUTO_STEP` gives the affine unit the next row's displacement in case an origin write arrives late. It cannot correct a late scale or window change. Check a rotating or scaling scene on a physical DS even if the emulator looks stable.
 
 To diagnose a mismatch, compare the same frame in a desktop build. Inspect `g_snesds_video_hw_stats` in [`video.h`](arm9/video.h). `mode_frames` records which modes were seen. `layer_conflicts`, `unsplit_layers` and `priority_clamps` help distinguish resource conflicts from missing source graphics.
 

@@ -4,6 +4,7 @@
 // Build with SNESDS_CFLAGS=-DSNESDS_STATS=0 to leave the console to printf.
 #include <nds.h>
 #include <malloc.h>
+#include <stddef.h>
 #include <stdio.h>
 
 #include "snesds_shared.h"
@@ -43,6 +44,26 @@ static PrintConsole s_con;  // rows 0-21 of the sub-screen console; logs keep ro
 static PrintConsole *s_log;
 
 static const char *s_title;  // the game's descriptor title
+
+#if SNESDS_M7_CAPTURE
+static const char *s_status = "Ready";
+static unsigned s_number;
+
+void SnesDs_M7Status(const char *status, unsigned number)
+{
+    s_status = status;
+    s_number = number;
+    if (!s_log) return;
+    consoleSelect(&s_con);
+#if SNESDS_M7_CAPTURE_X
+    printf("\x1b[8;0HX saves M7    %-7s #%u    ", status, number);
+#else
+    printf("\x1b[8;0HL+R+Sel M7    %-7s #%u    ", status, number);
+#endif
+    fflush(stdout);
+    consoleSelect(s_log);
+}
+#endif
 
 void SnesDs_StatsInit(PrintConsole *log, const char *title)
 {
@@ -88,10 +109,21 @@ static void Row(int row, const char *label, u32 bytes, u32 of)
 static struct {
     u32 fps10, fps_min10, fps_max10, shown10, vblank10, avg_ms10, max_ms10;
     u32 arm9, arm7, spc, dsp;
+#if SNESDS_DSP_MIX_GUARD
+    u32 mixer;
+#endif
     u32 used, memory[9], arena, arena_free;
     u32 rom_capacity, rom_loads, rom_peak;
 } s_panel;
-static const uint8_t kPanelRows[] = {0, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+static const uint8_t kPanelRows[] = {0,
+#if SNESDS_VIDEO_M7_STEP_DMA
+    1,
+#endif
+    2, 3, 4, 5,
+#if SNESDS_DSP_MIX_GUARD
+    6,
+#endif
+    7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
 static unsigned s_panel_row = sizeof kPanelRows;
 
 static void DrawNextRow(void)
@@ -108,6 +140,17 @@ static void DrawNextRow(void)
     case 0:
         printf("\x1b[0;0H%-17s%s video", s_title, SNESDS_VIDEO_SW ? "software" : "hardware");
         break;
+#if SNESDS_VIDEO_M7_STEP_DMA
+    case 1: {
+        const SnesDsVideoHwStats *v = &g_snesds_video_hw_stats;
+        printf("\x1b[1;0HStep%6lu Z%4lu RAM%3lu Late%3lu",
+               (unsigned long)(v->step_frames % 1000000u),
+               (unsigned long)(v->zero_matrix_frames % 10000u),
+               (unsigned long)(v->raster_ram % 1000u),
+               (unsigned long)(v->raster_late % 1000u));
+        break;
+    }
+#endif
     case 2:
         printf("\x1b[2;0HFPS %2lu.%lu avg  %2lu-%2lu min/max ",
                (unsigned long)(s_panel.fps10 / 10u), (unsigned long)(s_panel.fps10 % 10u),
@@ -128,6 +171,13 @@ static void DrawNextRow(void)
         printf("\x1b[5;0HARM7 %3lu%%  (SPC %lu%%, DSP %lu%%)    ",
                (unsigned long)s_panel.arm7, (unsigned long)s_panel.spc, (unsigned long)s_panel.dsp);
         break;
+#if SNESDS_DSP_MIX_GUARD
+    case 6:
+        printf("\x1b[6;0HMix %3u Ch %u Peak %3u Fix %3u  ",
+               (unsigned)(s_panel.mixer & 127), (unsigned)(s_panel.mixer >> 8 & 15),
+               (unsigned)(s_panel.mixer >> 16 & 127), (unsigned)(s_panel.mixer >> 24));
+        break;
+#endif
     case 7:
         Size(b, s_panel.used);
         printf("\x1b[7;0HMain RAM %8s  %2lu%% of %uM  ", b,
@@ -167,7 +217,11 @@ static void DrawNextRow(void)
 static void SamplePanel(u32 now)
 {
     SnesDsShared *sh = (SnesDsShared *)SNESDS_SHARED_ARM9;
-    DC_InvalidateRange((void *)&sh->ring_read, 32);
+    // DSP and mixer fields extend beyond the first ARM7 cache line.
+    DC_InvalidateRange((void *)&sh->ring_read, sizeof *sh - offsetof(SnesDsShared, ring_read));
+#if SNESDS_DSP_MIX_GUARD
+    s_panel.mixer = sh->mixer_status;
+#endif
     const u32 arm7_busy = sh->busy_ticks, arm7_dsp = sh->dsp_ticks;
     const u32 frames = s.frame_count, vblanks = g_snesds_vblanks;
     const u32 commits = SNESDS_VIDEO_SW ? frames : g_snesds_video_hw_stats.commits;
@@ -191,6 +245,9 @@ static void SamplePanel(u32 now)
         consoleSelect(&s_con);
         consoleClear();
         consoleSelect(s_log);
+#if SNESDS_M7_CAPTURE
+        SnesDs_M7Status(s_status, s_number);
+#endif
         s.drawn = true;
     }
 
@@ -272,4 +329,9 @@ void SnesDs_StatsFrame(u32 busy_ticks)
     DrawNextRow();
 }
 
+#elif SNESDS_M7_CAPTURE
+void SnesDs_M7Status(const char *status, unsigned number)
+{
+    printf("M7 %s #%u\n", status, number);
+}
 #endif

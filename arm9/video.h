@@ -24,6 +24,9 @@ typedef struct {
     uint32_t mode_frames[8];
     uint8_t last_bgmode, last_main, last_sub;
     uint32_t commits, maps_converted, unsplit_layers, priority_clamps;
+#if SNESDS_VIDEO_M7_STEP_DMA
+    uint32_t step_frames, zero_matrix_frames, raster_ram, raster_late;
+#endif
 } SnesDsVideoHwStats;
 extern SnesDsVideoHwStats g_snesds_video_hw_stats;
 

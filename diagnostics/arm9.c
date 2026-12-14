@@ -7,6 +7,7 @@
 #include <string.h>
 #include <errno.h>
 #include "contention.h"
+#include "../arm9/video_updates.h"
 
 // Reserve the same RAM for the ring and ARM7-private data as the stock port.
 extern char *fake_heap_end;
@@ -31,7 +32,7 @@ static unsigned errors, used;
 static struct Result {
     const char *test;
     unsigned bytes, pass, ticks, ops, aux, bad;
-} rows[1500];
+} rows[4300];
 static const char *volume;
 
 static u32 Now(void)
@@ -187,6 +188,8 @@ static void StartRaster(unsigned words, unsigned channels)
 
 static void Raster(unsigned words, unsigned channels)
 {
+    memset(affine,0,sizeof affine);
+    memset(scroll,0,sizeof scroll);
     for (unsigned i=0;i<385;++i) {
         const unsigned line=i%192;
         display[i]=MODE_2_2D | ((line&1) ? DISPLAY_WIN0_ON : 0);
@@ -227,6 +230,10 @@ static void Raster(unsigned words, unsigned channels)
         Add("raster_reads",bytes,p,elapsed,loops,channels,0);
     }
 }
+
+#include "video.inc"
+#include "scan.inc"
+#include "irq.inc"
 
 static void Cadence(void)
 {
@@ -326,11 +333,16 @@ static bool Save(void)
     if (!f) return false;
     fprintf(f,"# snesds-timing-v1,hz,%d,rows,%u,flagged,%u\n",Hz,used,errors);
     fprintf(f,"# arm7-v2,1,sleep,2,spin,3,game_no_tick,4,game,5,main_gate,6,local_gate,7,fifo\n");
+    fprintf(f,"# scan-loads-v1,ARM7 gates,affine VRAM G,vertical step\n");
+    fprintf(f,"# irq-v1,%u,main,%u,local,%u,input224,%u,quiet\n",
+            LocalGate,LocalBoth,LateInput,QuietInput);
+    fprintf(f,"# video-v3,1,blank,2,draw,3,raster_draw,4,audio_draw,5,audio_blank\n");
     fprintf(f,"# cp15,control,%08x,icache,%08x,dcache,%08x,buffer,%08x,itcm,%08x,dtcm,%08x\n",
             (unsigned)CP15_GetControl(),(unsigned)CP15_GetInstructionCachable(),
             (unsigned)CP15_GetDataCachable(),(unsigned)CP15_GetDataBufferable(),
             (unsigned)CP15_GetITCM(),(unsigned)CP15_GetDTCM());
     for (unsigned i=0;i<8;++i) fprintf(f,"# region,%u,%08x\n",i,(unsigned)CP15_GetRegion(i));
+    SaveScans(f);
     fprintf(f,"test,bytes,trial,ticks,operations,detail,errors\n");
     for (unsigned i=0;i<used;++i) {
         const struct Result *r=rows+i;
@@ -355,14 +367,15 @@ int main(void)
     const bool fat=fatInit(2,false);
     do {
         consoleClear();
-        printf("SNESDS timing  v2  ARM7\n\n");
+        printf("SNESDS timing v3.2 IRQ\n\n");
         used=errors=0;
         printf("CPU, memory and VRAM\n");
         Memory();
         printf("ARM7 FIFO\n");
         Ping();
         printf("ARM7 contention and SPC\n");
-        if (!Contention()) {
+        const bool audioReady=Contention();
+        if (!audioReady) {
             Switch(Stop);
             Add("a7_error",0,0,0,0,sequence,1);
             printf("ARM7 check failed\n");
@@ -374,6 +387,12 @@ int main(void)
         Raster(4,4);
         Raster(5,4);
         Raster(11,4);
+        printf("Video uploads\n");
+        Video(audioReady);
+        printf("Checking affine pixels\n");
+        Scanout(audioReady);
+        printf("Checking VBlank and input IRQs\n");
+        InputTiming(audioReady);
         printf("Storage and BIOS LZ10\n");
         Storage(nitro,fat);
         printf("%u rows, %u flagged\n",used,errors);

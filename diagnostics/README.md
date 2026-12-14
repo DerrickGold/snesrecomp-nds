@@ -14,13 +14,16 @@ sh diagnostics/build.sh
 
 Copy `build/nds/diagnostics/SnesDsTiming.nds` to a writable flashcart. Launch
 it with the same settings as the game, including any launcher options that
-change CPU speed, storage access or interrupt handling. Leave the lid open. Wait for **Saved to card root**. The top screen
-stays blank during the synthetic raster tests. The console is on the bottom.
+change CPU speed, storage access or interrupt handling. Leave the lid open. Wait for **Saved to card root**. The bottom screen reports progress. The top screen is initially blank,
+then shows a synthetic pattern during the affine checks. No game input
+or photography is required.
 
 Each run appends a block to `snesds-timing.csv` at the root. A repeats all tests.
 The write test creates a free `sdprNNNN.tmp` file at the root and removes that
 file on completion. A block ends with `# end`. With both NitroFS and writable
-FAT available, expect 1,441 rows in v2 (511 in v1). Keep flagged rows for diagnosis. The flags
+FAT available, expect **3,936 timing rows in v3.2** (3,520 in v3.1,
+3,392 in v3, 1,441 in v2 and 511 in v1).
+Keep flagged rows for diagnosis. The flags
 include unexpected transfer contents, line-control errors and FIFO timeouts.
 A missing storage path can reduce the row count without producing errors.
 
@@ -60,9 +63,182 @@ A ratio above one means the device took longer. Invalid trials are excluded
 from medians and counted in the last columns. With a single card model, repeat
 at least once to expose intermittent stalls.
 
+## Video transfers
+
+Use the same cartridge revision for both runs. The first command works with one
+capture. The second compares the emulator and device, in that order.
+
+```sh
+sh tools/snesds compare --video /path/to/card/snesds-timing.csv > device-video.csv
+sh tools/snesds compare --video timing-stock/files/snesds-timing.csv \
+    /path/to/card/snesds-timing.csv > comparison-video.csv
+```
+
+The probe runs 71 transfers under five loads in five rotated passes.
+Engine A fetches a real affine map in bank A and tiles in bank B. Every
+palette entry shows the same colour during this sweep. Sprites are disabled.
+Display capture stays off until the separate pixel checks.
+
+| Load ID | Display phase | Background activity |
+|---|---|---|
+| 1 blank | VBlank | ARM7 parked |
+| 2 draw | Visible | ARM7 parked |
+| 3 raster_draw | Visible | Three HBlank DMA channels, ARM7 parked |
+| 4 audio_draw | Visible | Same DMA with the local ARM7 polling loop and 1 kHz DSP timer |
+| 5 audio_blank | VBlank | Same ARM7 load, HBlank channels armed for the next scanout |
+
+Active triggers target line 16 and blank triggers line 208. The three channels
+send seven affine/window words, one scroll word and one backdrop word per
+visible line. DMA 3 remains free. The audio control uses the silent probe
+with an empty ring. The separate `scan_busy` case also submits SPC work.
+
+- `video_floor` includes timer reads and a write-buffer drain. Treat it as
+  a timing floor. The reported transfer times include setup, completion
+  and interrupts. A single short operation is sensitive to this overhead.
+- `video_store16` and `video_store32` use register values from ITCM.
+  Compare the 512-byte runs with the same loops targeting DTCM. `video_fill`
+  uses DMA 3's fill register, avoiding a stream of main RAM reads.
+- `video_map_cpu` uses ARM block loads/stores with a scalar tail. The CPU
+  and `video_map_dma` start with a flushed main RAM source. `video_warm_cpu`
+  touches each source cache line first. `video_map_flush_dma` changes a word
+  per cache line and includes the flush in the timing. Do not add it twice.
+  The CPU and DMA paths overlap in size from 8 B through 16 KiB.
+- `video_scatter_*` uses 32 spans at 128-byte intervals in both source and
+  destination. Compare 32 × 8, 32 × 32 and 32 × 64 bytes with dense transfers
+  of 256 B, 1 KiB and 2 KiB. The other pairs measure bank B tiles, bank E
+  sprite data, the object palette and OAM.
+
+The raw rows store bytes per span, elapsed ticks for the batch and the span
+count in operations. Detail is `load × 1000000 + first_line × 1000 + last_line`.
+Readback checks the destination and gaps after timing. The reports exclude
+failed transfers and phase crossings. The normal summary reports microseconds
+per batch. `--video` reports time per span and effective payload MiB/s. The
+latency ratio is device divided by reference. Positive deltas mean a slower
+device. For calibration, compare large-size slopes separately from short-call
+overhead. Check register stores and DMA fills before attributing a slow
+main RAM copy to VRAM. Use the scatter and display-load cases as cross-checks.
+
+## Affine scanout
+
+```sh
+sh tools/snesds compare --scan /path/to/card/snesds-timing.csv > scanout.csv
+```
+
+The probe checks 16 frames per case, 496 captures in v3.2. It arms
+[engine A capture](https://mgba-emu.github.io/gbatek/#ds-video-capture-and-main-memory-display-mode)
+into LCDC bank D for the second of two refreshes. Every one of the 256 × 192
+pixels is checked after scanout. The synthetic texture encodes a source row,
+horizontal phase and old/new map marker. In the basic tests the affine origin
+changes every row with no automatic vertical advance. A new table shifts the
+origin by eight rows. Capture uses an extra bank and can change bus traffic. It observes the
+composited image before the LCD. A clean synthetic run cannot exclude a
+fault in a game's own tables or timing.
+
+| Case | Expected result |
+|---|---|
+| `scan_fresh`, `scan_limit` | Replace the active table at line 199 or at the last allowed restart line, 258. All rows use the new origin. |
+| `scan_repeat` | Skip a restart. The second copy of the original table produces the same frame. |
+| `scan_publish` | Begin a 16 KiB map upload on line 199, then publish the new origin. All markers change together. |
+| `scan_spill` | Start an unchanged 16 KiB DMA at 262, intentionally outside the normal upload window. Cross into active drawing with the old stream running. |
+| `scan_same_dma`, `scan_same_cpu` | Rewrite the same 16 KiB during drawing. The start moves from line 16 through 136 across trials. Any visible difference is unexpected. |
+| `scan_busy`, `scan_four` | Add 8,192 SPC cycles alongside the same-map DMA, or use four raster channels. Both put additional ARM9 read pressure on main RAM. |
+| `scan_change` | Positive control. Swap the map during line 80. Old and new markers must both appear, with intact geometry. |
+| `scan_inject` | Positive control. Repeat row 79 on rows 80–87 and stretch rows 112–119. Expect eight repeated Y rows, eight X-only rows and zero flags. |
+
+`--scan` preserves failures. Check `first`, `last`, the first mismatch
+column `x` and the expected and observed RGB555 values. A missing position
+is 999. `wrong_y` checks the left edge, `repeated_y` counts the subset
+matching the prior row and `x_only` counts rows with the right origin but
+other pixel errors. `old`, `new` and `mixed` count rows with each marker
+combination. `first_new` and `last_old` locate a map transition. These signatures help narrow down the cause. The captured pixels alone
+cannot identify the delayed register.
+
+Flags are a bitmask. Bit values 1, 2, 4, 8 and 16 indicate a missed timing
+window, unfinished capture, geometry failure, map-marker failure and SPC
+failure respectively. The standard seven-column `scan_*` rows time the
+transfer or table operation only. Operations counts differing geometry
+pixels, including the deliberate injection. Detail stores
+`start_line × 1000 + end_line`. The extended `# scan` records remain in
+the same block and do not count toward the timing row count.
+
+### Repeated source rows under load
+
+The [first device run](../PERFORMANCE.md#affine-origins-under-memory-load)
+found repeated origins during main RAM traffic, sometimes 63 lines apart.
+Version 3.1 adds one set of paired tests. They run automatically on the same
+cartridge and append to the same file. Earlier tests retain their names.
+Use the same binary when comparing timings.
+
+All cases below run ARM9 reads of new main RAM cache lines during display.
+They restart the affine table at line 199 without a bulk upload during
+capture. For each pass the ARM7 mode starts at the same target line in an
+earlier VBlank. The target advances each pass to vary the timer phase.
+
+| Case | Difference to check |
+|---|---|
+| `scan_load` | Three raster channels, local ARM7 producer polling and the 1 kHz DSP timer. The ARM7 queue stays empty. |
+| `scan_parked`, `scan_timer`, `scan_poll` | Neither polling nor DSP timer, timer only, polling only. System interrupts remain active. Compare with `scan_load`. |
+| `scan_vram3`, `scan_vram4` | Source DMA 0's entire affine table from LCDC bank G. Compare with `scan_load` and `scan_four` respectively. Other streams still use main RAM. |
+| `scan_step3`, `scan_step4` | Keep the table in main RAM. Program BG3PD to advance one source row automatically in addition to sending absolute origins. The expected image stays identical on this linear Y sweep. |
+
+The `bad_lines` column lists every differing row separated by `|`.
+For the bank G cases, `stage_ticks` measures staging 10,780 bytes before
+the capture. Divide by 33.513982 to get microseconds. Bit value 32 in
+`flags` means staged data did not match main RAM. Check that the loaded
+baseline reproduced errors in the same run before interpreting a clean
+alternative. Allow for staging and bank ownership in any game. The linear
+vertical step is a control for late origin writes. A perspective transform
+would need the actual differences between successive origins.
+
+### Interrupts and input
+
+Version 3.2 tests the interrupt dispatcher and the timer's cost counter
+independently. Compare cases within one run. Both copies of the dispatcher
+come from the same SDK and use the same local scheduler helpers. Older
+probes also fetched those helpers from main RAM. The DSP timer stays on
+for these comparisons.
+
+| Case | What changes |
+|---|---|
+| `scan_load` | Reference with the dispatcher and per-tick counter update in shared RAM. |
+| `scan_irq`, `scan_stats` | Move only the dispatcher or only the counter update to ARM7 local RAM. |
+| `scan_both`, `scan_both4` | Move both. Use three or four raster channels. |
+| `scan_curve`, `scan_curve_step` | Vary scale, rotation and both origins on every line. Compare absolute writes alone with automatic X/Y steps added by the renderer helper. |
+| `scan_curve_local`, `scan_curve_both` | Repeat that pair with both ARM7 changes. |
+| `scan_curve_late`, `scan_curve_vram`, `scan_curve_work` | Start from `scan_curve_both` and move input to line 224, stage the table in VRAM G or run 8,192 synthetic SPC cycles during drawing, respectively. |
+| `scan_curve_fault` | Inject the preceding line's matrix at 80, origin at 96 and both at 112. Expect `80\|96\|112` and zero flags. |
+
+For the curve cases, `--scan` counts rows whose pixels uniquely match the
+preceding matrix (PA/PC), origin (X/Y) or both in `prior_matrix`,
+`prior_origin` and `prior_row`. Partial and ambiguous failures go in
+`other_curve`. A stale matrix can stretch a row even when its left edge
+is correct. These signatures describe pixels. They cannot determine register write timing.
+
+For the input trials, use `--summary` and group `irq_*` by mode (the
+raw detail field). Each mode gets eight trials of two frames each.
+
+| Mode | Dispatcher and tick update | SDK input send |
+|---|---|---|
+| 6 | Shared | VBlank, line 192 |
+| 13 | Local | VBlank, line 192 |
+| 14 | Local | VCount, line 224 |
+| 15 | Local | Suppressed for the trial |
+
+`irq_input` measures total ARM7 time across two input calls (zero in mode
+15). Its operations field counts calls. The other rows encode start and
+end lines as `start × 1000 + end` in operations. The `irq_read160`,
+`irq_read192` and `irq_read224` loops read ARM9 main RAM in bursts of 32
+from eight lines before the named edge until they cross it. Look for a
+delay that moves with input from 192 to 224 and disappears in mode 15.
+Compare with the line 160 control. The second frame times a 1 KiB OAM
+and two 512 B palette copies (`irq_upload`) and a three-channel raster
+restart (`irq_restart`) inside the ARM9 VBlank interrupt. `irq_publish`
+already includes both costs. ARM7 and ARM9 can overlap, so do not add
+the input time to the publication time.
+
 ## ARM7 contention and SPC transport
 
-The v2 cartridge retains the original seven CSV columns and v1 file marker for
+The v2 and v3 cartridges retain the original seven CSV columns and v1 file marker for
 existing readers. A new `# arm7-v2` line gives the mode IDs. Test durations use
 bus ticks. ARM7 samples the divided clock and multiplies its deltas by 64.
 The five trials rotate mode order. To summarize one capture, run
@@ -138,7 +314,7 @@ are the evidence for contention.
 
 Timers 0 and 1 count at 33,513,982 Hz. The CP15 fields record cache and MPU
 settings without changing them. Reported times include interrupt overhead.
-Five trials cover each configuration except the single FAT write and close.
+Each configuration has five trials except the single FAT write and close and the 16 passes per affine capture case.
 
 | Test | Interpretation |
 |---|---|

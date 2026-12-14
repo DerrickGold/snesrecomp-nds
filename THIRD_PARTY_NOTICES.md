@@ -14,7 +14,7 @@ The rest of the toolchain, including libnds and ndstool, is supplied by the deve
 
 ## Portable runtime
 
-The build uses the [snesrecomp-go runtime](https://github.com/DerrickGold/snesrecomp-go/tree/b5d77f06407a1974d73f1536bb6648592c8247cf/runtime) from a separate checkout. Its [notice](https://github.com/DerrickGold/snesrecomp-go/blob/b5d77f06407a1974d73f1536bb6648592c8247cf/runtime/NOTICE.md) and [provenance](https://github.com/DerrickGold/snesrecomp-go/blob/b5d77f06407a1974d73f1536bb6648592c8247cf/runtime/PROVENANCE.md) identify the audio and cartridge implementations and their credits. The portable S-DSP and DSP-1 implementations include work by Eric Tomasso under the [Snaggletooth MIT license](licenses/Snaggletooth-LICENSE.txt). Keep the relevant notices with distributions that include those components.
+The build uses the [snesrecomp-go runtime](https://github.com/DerrickGold/snesrecomp-go/tree/695cd165f2b5305a18440e6f5246403eac9e57e8/runtime) from a separate checkout. Its [notice](https://github.com/DerrickGold/snesrecomp-go/blob/695cd165f2b5305a18440e6f5246403eac9e57e8/runtime/NOTICE.md) and [provenance](https://github.com/DerrickGold/snesrecomp-go/blob/695cd165f2b5305a18440e6f5246403eac9e57e8/runtime/PROVENANCE.md) identify the audio and cartridge implementations and their credits. The portable S-DSP and DSP-1 implementations include work by Eric Tomasso under the [Snaggletooth MIT license](licenses/Snaggletooth-LICENSE.txt). Keep the relevant notices with distributions that include those components.
 
 ## Optional melonDS patches
 
