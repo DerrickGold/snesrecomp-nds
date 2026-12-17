@@ -74,6 +74,13 @@
 #endif
 #define SNESRECOMP_LOCAL_DSP 0
 
+/* Speculative ROM reads may inspect resident pages without changing LRU. */
+#if SNESRECOMP_ROM_PAGING
+#ifndef SNESRECOMP_ROM_PEEK
+#define SNESRECOMP_ROM_PEEK 1
+#endif
+#endif
+
 #include "snesrecomp/runtime_config.h"
 
 #endif

@@ -99,12 +99,27 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   The upload mode includes a guarded native slice for the shared SPC700
   boot ROM. Use `SNESDS_ARM7_CFLAGS=-DSNESDS_ARM7_NATIVE_IPL=0` to compare against the
   interpreter with the same packet transport. Rebuild ARM7 after changing it.
-- Packet mode also needs a verified upload-loop callback in
-  `SnesDsGame.spc_packet_wait`. The shared backend sends its bounded chunks
-  to ARM7 and retains the normal port path for other traffic. The callback
-  owns the game's source pointer, token convention, and CPU continuation.
-  Validate those details against the original loop before registering a
-  callback for another driver.
+- With a matching snesrecomp-go that lists `ipl-streams` in regeneration
+  help, `SNESDS_SPC_BATCHING=upload` can use a proven startup byte loop.
+  Generate compact shipping code with `-fipl-streams` and rebuild with
+  the corresponding runtime. Set
+  `-DSNESRECOMP_BLOCK_TRACE_MODE=SNESRECOMP_BLOCK_TRACE_LATEST` for both
+  the core and generated code. The default ring disables automatic IPL
+  transfers. Leave `SnesDsGame.spc_packet_wait` unset for automatic handling.
+  A registered callback owns the entire decision,
+  including a decline. The generic path checks for reset timing, masked
+  interrupts, live replies, a safe ROM source and no conflicting observers.
+  It leaves unmatched loops and ordinary gameplay audio on the scalar path.
+  Verify `IPL_STREAMS` in the generator's optimization report and measure
+  completed packets separately. Compare the ordered ARM7 port writes and
+  their visibility times against an unbatched control before enabling it.
+- For eligible word uploads, use `SNESDS_SPC_BATCHING=packets` with
+  `-fword-streams` and a matching compact shipping runtime. Leave
+  `SnesDsGame.spc_packet_wait` unset for automatic batching. The
+  `WORD_STREAMS` count reports emitted sites. Verify completed transfers
+  separately. For manual batching, register a callback after checking
+  the source pointer, token convention and CPU continuation against the
+  original loop. A registered callback disables automatic word batching.
 - For a known driver, validate `SnesDsGame.spc_port_write` against the real
   driver before using it as a fast ARM9 reply policy. The actual SPC700 and
   audio output still run on ARM7. A null policy with live ports disabled

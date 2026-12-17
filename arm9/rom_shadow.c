@@ -442,6 +442,37 @@ void sr_platform_rom_copy(uint32_t offset, void *dest, size_t size)
     }
 }
 
+#if SNESRECOMP_ROM_PEEK
+/* Speculative reads must not load a page or change which slot will be
+ * evicted next. The main thread owns the pager for both passes. */
+bool sr_platform_rom_peek(uint32_t offset, void *dest, size_t size)
+{
+    const size_t rom_size = s.page_count * kPageSize;
+    if (!s.file || offset > rom_size || size > rom_size - offset || (size && !dest))
+        return false;
+    if (!size) return true;
+
+    size_t page = offset / kPageSize;
+    const size_t last = (offset + size - 1u) / kPageSize;
+    /* A missing final page must leave even the resident prefix untouched. */
+    for (size_t i = page; i <= last; ++i)
+        if (s.page_slots[i] == kUncached) return false;
+
+    uint8_t *out = dest;
+    size_t within = offset % kPageSize;
+    while (size) {
+        const size_t available = kPageSize - within;
+        const size_t chunk = size < available ? size : available;
+        memcpy(out, SlotBytes(s.page_slots[page]) + within, chunk);
+        out += chunk;
+        size -= chunk;
+        ++page;
+        within = 0;
+    }
+    return true;
+}
+#endif
+
 bool sr_platform_rom_patch(uint32_t offset, const void *bytes, size_t size)
 {
     const size_t rom_size = s.page_count * kPageSize;
