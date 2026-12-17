@@ -343,9 +343,21 @@ GPU frames in the experimental build.
 - `-DSNESDS_VIDEO_M7_TILE0=1` enables the experimental Mode 7 tile-zero
   backdrop. It uses the second affine background and an HBlank window to
   show tile zero outside a non-wrapping Mode 7 map when M7SEL requests it.
-  The fill is skipped on lines where its mask overlaps the colour window
-  in a way the DS windows cannot represent. Verify the port’s Mode 7
-  scenes before enabling it.
+  The indexed path supports this option alongside sparse uploads and
+  `SNESDS_VIDEO_M7_VRAM_G`. Ordinary lines keep their original BG3 origins.
+  When the second background is needed, the renderer enables it two rows
+  early where the layer is free, with transparent samples until the split.
+  The tile-zero map shares slot 3 with text and uploads in VBlank.
+  - When both window masks are constant, two copies of the nine-word
+    stream plus a restart row use 13,860 bytes in bank G.
+  - With changing masks and fixed scroll, DMA 1 supplies the masks from
+    RAM. DMA 0 still reads the nine-word affine stream from bank G.
+  - With moving scroll as well, the complete eleven-word stream stays in
+    RAM. Its 16,940 bytes exceed bank G. A late VBlank can also fall back
+    to RAM. All paths keep the repeat frames and restart row.
+  - A scanline that needs conflicting tint and track windows keeps the
+    existing tint and skips fill. Test the split, overlays, both edges and
+    frame timing with the port's own inputs before enabling this option.
 
 - `SNESRECOMP_FAST_BUS` defaults to 1 here (bank-zero bus entry points; see
   snesrecomp-go `docs/PROJECT_INTEGRATION.md`). A port's `core.mk` raises it to

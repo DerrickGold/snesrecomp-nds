@@ -146,6 +146,9 @@ SnesDsVideoHwStats g_snesds_video_hw_stats;
 #endif
 
 #include "video_updates.h"
+#if SNESDS_VIDEO_M7_TILE0
+#include "video_m7_fill.h"
+#endif
 
 #ifndef SNESDS_VIDEO_M7_SPLIT_ADD
 #define SNESDS_VIDEO_M7_SPLIT_ADD 0
@@ -178,9 +181,8 @@ enum {
     // Leave most of VBlank for the VRAM uploads, and a few lines for the
     // register writes that publish the completed frame.
     kLastMode7UploadLine = 199, kLastRasterPublishLine = 258,
-    kM7TrackWord = SNESDS_VIDEO_M7_TILE0 ? 4 : 0,
-    kM7WindowWord = kM7TrackWord + 4,
-    kAffineWords = SNESDS_VIDEO_M7_TILE0 ? 11 : 4 + SNESDS_VIDEO_M7_WINDOW + 2 * SNESDS_VIDEO_M7_SPLIT_ADD
+    kM7TrackWord = 0, kM7WindowWord = 4,
+    kAffineWords = 4 + (SNESDS_VIDEO_M7_WINDOW || SNESDS_VIDEO_M7_TILE0) + 2 * SNESDS_VIDEO_M7_SPLIT_ADD
 };
 static SNESRECOMP_HOT_DISPATCH_DATA int kCropTop = 16; // 224 -> 192: the first SNES line shown
 static SNESRECOMP_HOT_DISPATCH_DATA int s_bg3_crop_top = -1, s_bg3_hud_rows, s_bg3_hud_top;
@@ -246,9 +248,8 @@ typedef struct {
 // displaying the same frame if VBlank cannot restart HBlank DMA.
 typedef struct {
     uint32_t scroll[kRasterRows][4];  // BG0HOFS|BG0VOFS<<16 .. BG3
-    // BG3PA through BG3Y, plus window edges when enabled. Tile-zero fill
-    // extends this transfer from BG2PA through WINOUT. Split addition
-    // extends the BG3 transfer through WINOUT to select the visible planes.
+    // Keep BG3 capture compact even when the exterior fill is enabled.
+    // Only frames that need BG2 expand into the spare raster palette buffer.
     uint32_t affine[kRasterRows][kAffineWords];
     uint32_t bgcnt[kRasterRows][2];    // BG0CNT|BG1CNT<<16, BG2CNT|BG3CNT<<16
     uint32_t dispcnt[kRasterRows];
@@ -263,10 +264,15 @@ typedef struct {
     uint16_t changes;                // lines k > 0 with src[k] == k: 0 = uniform frame
     bool use_affine, use_fixed_window, use_raster_subtract;
     bool raster_affine, raster_bgcnt, raster_dispcnt;
-#if SNESDS_SPARSE_AFFINE && !SNESDS_VIDEO_M7_TILE0
+#if SNESDS_SPARSE_AFFINE
     bool raster_scroll;
 #endif
     bool use_m7_window;
+#if SNESDS_VIDEO_M7_TILE0
+    uint8_t fill_words;  // 0 for BG3 only, 9 for fixed masks, 11 for per-line masks
+    bool fill_mask_dma;
+    uint32_t fill_masks;
+#endif
     bool window_moves, window_obj_math, use_layer_window;
     uint8_t layer_window_inside, layer_window_outside;
     uint8_t window_bg;
@@ -295,6 +301,9 @@ _Static_assert(sizeof(SplitRaster) <= 16384 && sizeof(FixedRaster) <= 16384,
 // Only non-affine frames use raster palette subtraction.
 static union {
     uint32_t palette[kLines + 1][kRasterPaletteWords];
+#if SNESDS_VIDEO_M7_TILE0
+    uint32_t fill[kRasterRows * kFullFillWords];
+#endif
 #if SNESDS_VIDEO_M7_STEP_DMA
     SplitRaster split;
     FixedRaster fixed;
@@ -828,6 +837,22 @@ static bool RasterPublishWindow(unsigned line)
     return line >= kLines && line <= kLastRasterPublishLine;
 }
 
+static inline unsigned AffineWords(const LineTables *t)
+{
+#if SNESDS_VIDEO_M7_TILE0
+    if (t->fill_words) return t->fill_words;
+#endif
+    return kAffineWords;
+}
+
+static inline const uint32_t *AffineRows(const LineTables *t)
+{
+#if SNESDS_VIDEO_M7_TILE0
+    if (t->fill_words) return s_raster[t == &s_tables[1]].fill;
+#endif
+    return t->affine[0];
+}
+
 #if SNESDS_VIDEO_M7_VRAM_G
 #if SNESDS_M7_CAPTURE
 static bool s_capture_vram;
@@ -838,14 +863,13 @@ static UploadSpan s_affine_words;
 
 static void PlanAffineUpload(const LineTables *t)
 {
-    const unsigned frame = kLines * kAffineWords;
+    const unsigned frame = kLines * AffineWords(t);
     s_affine_words = (UploadSpan){0, frame};
-    if (!s_front || !s_front->raster_affine) return;
+    if (!s_front || !s_front->raster_affine || AffineWords(s_front) != AffineWords(t)) return;
 #if SNESDS_VIDEO_M7_STEP_DMA
     if (t->compact || s_front->compact) return;
 #endif
-    s_affine_words = ChangedWords((const uint32_t *)(const void *)s_front->affine,
-                                  (const uint32_t *)(const void *)t->affine, frame);
+    s_affine_words = ChangedWords(AffineRows(s_front), AffineRows(t), frame);
 }
 
 static const void *AffineSource(const LineTables *t)
@@ -857,8 +881,9 @@ static const void *AffineSource(const LineTables *t)
     const bool have_front = s_front && s_staged_affine == s_front;
     s_staged_affine = NULL;
     const unsigned line = REG_VCOUNT;
-    const void *src = t->affine;
-    unsigned size = sizeof t->affine;
+    const unsigned row_words = AffineWords(t);
+    const void *src = AffineRows(t);
+    unsigned size = kRasterRows * row_words * sizeof(uint32_t);
 #if SNESDS_VIDEO_M7_STEP_DMA
     if (t->compact) {
         src = &s_raster[t == &s_tables[1]];
@@ -866,7 +891,9 @@ static const void *AffineSource(const LineTables *t)
     }
 #endif
     if (!t->raster_affine) return src;
-    if (line < kLines || line > 232) {
+    // A full two-frame stream with per-line masks is larger than bank G.
+    // Keep its repeat and guard rows intact and serve those frames from RAM.
+    if (size > 16384 || line < kLines || line > 232) {
 #if SNESDS_VIDEO_M7_STEP_DMA
         ++g_snesds_video_hw_stats.raster_ram;
 #endif
@@ -875,17 +902,17 @@ static const void *AffineSource(const LineTables *t)
     // The last HBlank installs row zero again. Refresh that guard row
     // and every repeated copy. A restart of the old frame, a format
     // change or a previous RAM fallback requires a complete upload.
-    const unsigned stride = kLines * kAffineWords;
+    const unsigned stride = kLines * row_words;
     const unsigned first = s_affine_words.first, end = s_affine_words.end;
-    if (have_front && t != s_front && src == (const void *)t->affine &&
+    if (have_front && t != s_front && src == (const void *)AffineRows(t) &&
         end - first + 32 < stride) {
         if (end > first) {
             uint32_t *dst = (uint32_t *)VRAM_G;
             const uint32_t *words = src;
             for (unsigned i = 0; i < SNESDS_MODE7_RASTER_COPIES; ++i)
                 dmaCopyWords(3, words + first, dst + i * stride + first, (end - first) * 4u);
-            if (first < kAffineWords)
-                dmaCopyWords(3, words, dst + SNESDS_MODE7_RASTER_COPIES * stride, kAffineWords * 4u);
+            if (first < row_words)
+                dmaCopyWords(3, words, dst + SNESDS_MODE7_RASTER_COPIES * stride, row_words * 4u);
         }
     } else {
         dmaCopyWords(3, src, VRAM_G, size);
@@ -921,10 +948,17 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
     }
     const bool uniform = t->changes == 0;  // every line repeats line 0's registers
     if (t->use_affine) {
-#if SNESDS_VIDEO_M7_TILE0
-        volatile void *affine = &REG_BG2PA;
-#else
         volatile void *affine = &REG_BG3PA;
+#if SNESDS_VIDEO_M7_TILE0
+        if (t->fill_words) {
+            affine = &REG_BG2PA;
+            if (t->fill_words == kFillWords) {
+                REG_WIN0V = kLines;
+                REG_WIN1V = kLines;
+                REG_WININ = (uint16_t)t->fill_masks;
+                REG_WINOUT = (uint16_t)(t->fill_masks >> 16);
+            }
+        }
 #endif
         // Affine origins must reach the PPU before the next line begins.
         // DMA 0 wins arbitration when the affine, scroll and control tables all run.
@@ -957,10 +991,10 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
         }
 #endif
 #else
-        const uint32_t *source = t->affine[0];
+        const uint32_t *source = AffineRows(t);
 #endif
-        HblankStart(0, source, kAffineWords, affine, !t->raster_affine);
-#if SNESDS_SPARSE_AFFINE && !SNESDS_VIDEO_M7_TILE0
+        HblankStart(0, source, AffineWords(t), affine, !t->raster_affine);
+#if SNESDS_SPARSE_AFFINE
 #if SNESDS_VIDEO_M7_SPLIT_ADD
         if (t->split_add) {
             HblankStart(1, t->scroll[0], 4, &REG_BG0HOFS, true);
@@ -970,6 +1004,13 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
 #endif
         {
             HblankStart(1, t->scroll[0], 4, &REG_BG0HOFS, !t->raster_scroll);
+#if SNESDS_VIDEO_M7_TILE0
+            // With constant scroll, channel 1 can update the masks while
+            // DMA 0 keeps both affine origins in the shorter VRAM stream.
+            if (t->fill_mask_dma)
+                HblankStart(1, s_raster[t == &s_tables[1]].fill + kFillWords * kRasterRows,
+                            1, &REG_WININ, false);
+#endif
         }
 #else
         HblankStart(1, t->scroll[0], 4, &REG_BG0HOFS, uniform);
@@ -1188,28 +1229,8 @@ static void PrepareMode7(const FrameRegs *r, bool full)
 }
 
 #if SNESDS_VIDEO_M7_TILE0
-enum { kFillMap = 40 * 1024, kM7Limit = 1024 * 256 };
+enum { kFillMap = 40 * 1024 };
 static bool s_fill_map_ready;
-
-// Intersect [left, right) with the screen pixels that sample this map axis.
-static bool ClipMode7Axis(int start, int step, int *left, int *right)
-{
-    if (step < 0) {
-        start = kM7Limit - 1 - start;
-        step = -step;
-    }
-    const int end = start + 255 * step;
-    if (end < 0 || start >= kM7Limit) return false;
-    if (start < 0) {
-        const int first = (step - 1 - start) / step;
-        if (first > *left) *left = first;
-    }
-    if (end >= kM7Limit) {
-        const int last = (kM7Limit - start + step - 1) / step;
-        if (last < *right) *right = last;
-    }
-    return *left < *right;
-}
 
 // The track's inside span and the existing tint can share the two rectangular
 // windows if the tint is wholly on one side of the track mask.
@@ -1242,17 +1263,15 @@ static void PrepareMode7Fill(LineTables *t)
     bool filled = false;
 
     for (int k = 0; k < kLines; ++k) {
-        uint32_t *out = t->affine[k];
+        uint32_t *track = t->affine[k];
 #if !SNESDS_VIDEO_M7_WINDOW
-        out[kM7WindowWord] = 0;
+        track[kM7WindowWord] = 0;
 #endif
-        out[9] = kLines | kLines << 16;
-        out[10] = 0x001f3f3fu;
+        // The ordinary window DMA channel is unused on affine frames.
+        t->window_dma[k] = 0x001f3f3fu;
         const FrameRegs *r = &t->regs[t->src[k]];
-        if (!(t->dispcnt[k] & DISPLAY_BG3_ACTIVE) || PPU_mode(r) != 7) continue;
-
-        if (!PPU_m7largeField(r) || !PPU_m7charFill(r)) continue;
-        const uint32_t *track = out + kM7TrackWord;
+        if (!(t->dispcnt[t->raster_dispcnt ? k : 0] & DISPLAY_BG3_ACTIVE) ||
+            PPU_mode(r) != 7 || !PPU_m7largeField(r) || !PPU_m7charFill(r)) continue;
         const int x = (int32_t)track[2], y = (int32_t)track[3];
         const int dx = (int16_t)track[0], dy = (int16_t)track[1];
         if ((uint32_t)(x | y | (x + 255 * dx) | (y + 255 * dy)) < kM7Limit) continue;
@@ -1260,22 +1279,63 @@ static void PrepareMode7Fill(LineTables *t)
         int left = 0, right = 256;
         const bool interior = ClipMode7Axis(x, dx, &left, &right) &&
                               ClipMode7Axis(y, dy, &left, &right);
-        if (interior && !Mode7FillWindows(&out[kM7WindowWord], &out[10], left, right))
+        if (interior && !Mode7FillWindows(&track[kM7WindowWord], &t->window_dma[k], left, right))
             continue;
-        memcpy(out, track, 4 * sizeof *track);
+        if (!filled) {
+            if (!t->raster_dispcnt)
+                for (int i = 1; i < kLines; ++i) t->dispcnt[i] = t->dispcnt[0];
+            if (!t->raster_bgcnt)
+                for (int i = 1; i < kLines; ++i) memcpy(t->bgcnt[i], t->bgcnt[0], sizeof t->bgcnt[0]);
+            t->raster_dispcnt = t->raster_bgcnt = true;
+            filled = true;
+        }
         t->dispcnt[k] = (t->dispcnt[k] & ~7u) | 2u | DISPLAY_BG2_ACTIVE;
         if (interior) t->dispcnt[k] |= DISPLAY_WIN1_ON;
         t->bgcnt[k][1] = (t->bgcnt[k][1] & ~(0xffffu | (BG_WRAP_ON << 16))) | grass;
-        filled = true;
     }
+    if (!filled) return;
 
-    if (filled && !s_fill_map_ready) {
-        volatile uint32_t *map = (volatile uint32_t *)((uint8_t *)BG_GFX + kFillMap);
-        for (int i = 0; i < 64; ++i) map[i] = 0;
+    Mode7MaskPlan plan = {0};
+    for (int k = 0; k < kLines; ++k)
+        Mode7RequireMasks(&plan, t->affine[k][kM7WindowWord], t->window_dma[k]);
+    const bool varying = (plan.required & plan.forbidden) != 0;
+#if SNESDS_SPARSE_AFFINE
+    t->fill_mask_dma = varying && !t->raster_scroll;
+#endif
+    t->fill_words = varying && !t->fill_mask_dma ? kFullFillWords : kFillWords;
+    t->fill_masks = 0x001f3f3fu & ~plan.forbidden;
+    uint32_t *dst = s_raster[s_back].fill;
+    if (t->fill_mask_dma) {
+        uint32_t *masks = dst + kFillWords * kRasterRows;
+        memcpy(masks, t->window_dma, kLines * sizeof *masks);
+        FlushRasterTable(masks, sizeof *masks, true);
+    }
+    for (int k = 0; k < kLines; ++k, dst += t->fill_words) {
+        if (Mode7PrimeFill(t->dispcnt + k, kLines - k)) {
+            t->dispcnt[k] = (t->dispcnt[k] & ~7u) | 2u | DISPLAY_BG2_ACTIVE;
+            t->bgcnt[k][1] = (t->bgcnt[k][1] & 0xffff0000u) | (grass & ~BG_WRAP_ON);
+            dst[0] = dst[1] = dst[3] = 0;
+            dst[2] = 128u << 8;
+        } else {
+            // BG2 samples tile zero at the same texel phase as BG3.
+            memcpy(dst, t->affine[k], 4 * sizeof *dst);
+        }
+        memcpy(dst + 4, t->affine[k], 5 * sizeof *dst);
+        if (t->fill_words == kFullFillWords) {
+            dst[9] = kLines | kLines << 16;
+            dst[10] = t->window_dma[k];
+        }
+    }
+    if (!s_fill_map_ready) {
+        // Slot 3 shares this address with a text map on non-affine frames.
+        // Stage it for VBlank and invalidate the previous map's cache key.
+        memset(s_map_stage[3], 0, 256);
+        MarkWords(&s_map_upload[3], 0, 64);
+        s_map_key[3] = 0;
         s_fill_map_ready = true;
     }
 #if SNESDS_VIDEO_M7_WINDOW
-    if (filled && t->use_m7_window) s_bldcnt |= BLEND_SRC_BG2;
+    if (t->use_m7_window) s_bldcnt |= BLEND_SRC_BG2;
 #endif
 }
 #endif
@@ -2646,7 +2706,7 @@ _Static_assert(kLines <= UINT8_MAX, "source row index must hold the end sentinel
 static uint8_t s_register_rows[kLines + 1];
 #endif
 
-#if SNESDS_SPARSE_AFFINE && !SNESDS_VIDEO_M7_TILE0
+#if SNESDS_SPARSE_AFFINE
 // BG3 is affine in DS mode 1. Only BG0..2 consume HOFS/VOFS and
 // only rows enabling a layer constrain its scroll and control word.
 // Use a single setting if all visible rows agree. DISPCNT (including
@@ -3180,7 +3240,7 @@ void SnesDs_VideoHwPrepare(void)
             for (int slot = 0; slot < m0_count; slot++) t->scroll[k][slot] = by_layer[m0_bg[slot]];
         }
 #endif
-#if SNESDS_SPARSE_AFFINE && !SNESDS_VIDEO_M7_TILE0
+#if SNESDS_SPARSE_AFFINE
     const bool sparse = m7 && !uniform && !gpu && L->low_layer[0] < 0 && L->low_layer[1] < 0;
 #else
     const bool sparse = false;
@@ -3418,10 +3478,6 @@ void SnesDs_VideoHwPrepare(void)
         t->bgcnt[k][0] = cnt[0] | (uint32_t)cnt[1] << 16;
         t->bgcnt[k][1] = cnt[2] | (uint32_t)cnt[3] << 16;
     }
-#if SNESDS_VIDEO_M7_TILE0
-    if (m7) PrepareMode7Fill(t);
-    else s_fill_map_ready = false;
-#endif
     t->window_dma[kLines] = t->window_dma[kLines - 1];
 
 
@@ -3431,7 +3487,7 @@ void SnesDs_VideoHwPrepare(void)
     s_brightness = s_forced_blank ? -16 : PPU_brightness(&t->regs[0]) * 16 / 15 - 16;
     // A HUD scroll split can leave all the control registers constant.
     // Use HBlank DMA for a register group only if one of its values changes.
-#if SNESDS_SPARSE_AFFINE && !SNESDS_VIDEO_M7_TILE0
+#if SNESDS_SPARSE_AFFINE
     if (sparse) {
         PrepareAffineControls(t);
 #if SNESDS_VIDEO_M7_SPLIT_ADD
@@ -3451,7 +3507,7 @@ void SnesDs_VideoHwPrepare(void)
         t->raster_bgcnt = bgcnt_change != 0;
         t->raster_dispcnt = dispcnt_change != 0;
     }
-#if SNESDS_SPARSE_AFFINE && !SNESDS_VIDEO_M7_TILE0
+#if SNESDS_SPARSE_AFFINE
 #if SNESDS_VIDEO_M7_SPLIT_ADD
     if (t->use_affine && !t->split_add) {
         for (int k = 0; k < kLines; ++k) {
@@ -3470,6 +3526,14 @@ void SnesDs_VideoHwPrepare(void)
     }
 #endif
 #endif
+#if SNESDS_VIDEO_M7_TILE0
+    // Indexed rows are now expanded for every changing control word.
+    // The track edge can move even within a run of identical registers.
+    t->fill_words = 0;
+    t->fill_mask_dma = false;
+    if (m7) PrepareMode7Fill(t);
+    else s_fill_map_ready = false;
+#endif
     t->raster_affine = t->use_affine;
 #if !SNESDS_VIDEO_M7_TILE0 && !SNESDS_VIDEO_M7_WINDOW
     if (t->use_affine) t->raster_affine = !SetAffineLineStep(t);
@@ -3478,7 +3542,7 @@ void SnesDs_VideoHwPrepare(void)
     if (!t->compact)
 #endif
     {
-#if SNESDS_SPARSE_AFFINE && !SNESDS_VIDEO_M7_TILE0
+#if SNESDS_SPARSE_AFFINE
 #if SNESDS_VIDEO_M7_SPLIT_ADD
         if (t->split_add) {
             FlushRasterTable(t->backdrop, sizeof t->backdrop[0], true);
@@ -3499,7 +3563,12 @@ void SnesDs_VideoHwPrepare(void)
 #if SNESDS_VIDEO_M7_VRAM_G
             PlanAffineUpload(t);
 #endif
-            FlushRasterTable(&t->affine, sizeof t->affine[0], true);
+#if SNESDS_VIDEO_M7_TILE0
+            if (t->fill_words)
+                FlushRasterTable(s_raster[s_back].fill, t->fill_words * sizeof(uint32_t), true);
+            else
+#endif
+                FlushRasterTable(&t->affine, sizeof t->affine[0], true);
         }
         if (t->raster_bgcnt) FlushRasterTable(&t->bgcnt, sizeof t->bgcnt[0], t->use_affine);
         if (t->raster_dispcnt) FlushRasterTable(&t->dispcnt, sizeof t->dispcnt[0], t->use_affine);

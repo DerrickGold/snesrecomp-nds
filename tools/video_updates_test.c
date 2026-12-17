@@ -6,6 +6,7 @@
 
 #define SNESDS_VIDEO_SPARSE_UPDATES 1
 #include "../arm9/video_updates.h"
+#include "../arm9/video_m7_fill.h"
 
 static uint32_t seed = 0x42;
 static uint32_t sample(void)
@@ -298,6 +299,44 @@ static void CheckSpans(void)
     assert(!s.first && s.end == 16);
 }
 
+static void CheckMode7Fill(void)
+{
+    // The lower field can start two rows after BG2 was last enabled. A
+    // pre-existing text background still owns its line, even near a split.
+    const uint32_t display[] = {0x801, 0x801, 0x801, 0xc02, 0x701, 0xc02, 0x801};
+    for (unsigned i = 0; i < 7; ++i)
+        assert(Mode7PrimeFill(display + i, 7 - i) == (i == 1 || i == 2));
+    assert(!Mode7PrimeFill(display + 1, 2));
+    assert(Mode7PrimeFill(display + 2, 2));
+
+    Mode7MaskPlan plan = {0};
+    Mode7RequireMasks(&plan, 0, 0x001f3f3fu);
+    Mode7RequireMasks(&plan, 0x10000000u, 0x001f1b3fu);
+    Mode7RequireMasks(&plan, 0x00001820u, 0x001f3f3fu);
+    assert(!(plan.required & plan.forbidden));
+    assert((0x001f3f3fu & ~plan.forbidden) == 0x001f1b3fu);
+    // WIN1 is now used for a tint. Its mask cannot be constant.
+    Mode7RequireMasks(&plan, 0x10180000u, 0x001f3f3fu);
+    assert(plan.required & plan.forbidden);
+    assert(kFillWords * 385 * sizeof(uint32_t) <= 16384);
+    assert(kFullFillWords * 385 * sizeof(uint32_t) > 16384);
+
+    // Check the clipped interval against independent per-pixel sampling.
+    for (int n = 0; n < 25000; ++n) {
+        int x = (int)(sample() % 900000u) - 300000;
+        int y = (int)(sample() % 900000u) - 300000;
+        int dx = n % 5 ? (int16_t)sample() : 0;
+        int dy = n % 7 ? (int16_t)sample() : 0;
+        int left = 0, right = 256;
+        bool visible = ClipMode7Axis(x, dx, &left, &right) && ClipMode7Axis(y, dy, &left, &right);
+        for (int i = 0; i < 256; ++i) {
+            bool inside = (unsigned)(x + i * dx) < 1024u * 256u &&
+                          (unsigned)(y + i * dy) < 1024u * 256u;
+            assert(inside == (visible && left <= i && i < right));
+        }
+    }
+}
+
 int main(void)
 {
     CheckPalettes();
@@ -308,6 +347,7 @@ int main(void)
     CheckSteps();
     CheckPriority();
     CheckScroll();
-    puts("PASS  Palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 65539 affine step pairs, RAM priority transitions and 1024 scroll tables");
+    CheckMode7Fill();
+    puts("PASS  Palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions and 1024 scroll tables");
     return 0;
 }
