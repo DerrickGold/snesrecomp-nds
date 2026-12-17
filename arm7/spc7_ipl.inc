@@ -8,7 +8,7 @@ static const uint8_t kIplUploadLoop[] = {
 
 // Run straight through the parts of the upload loop that cannot write an
 // output port. The caller caps the slice at the next queued input write.
-ARM7_COLD static unsigned Spc7IplQuiet(Cpu7 *cpu, uint8_t *ram, uint64_t base, unsigned limit)
+ARM7_UPLOAD static unsigned Spc7IplQuiet(Cpu7 *cpu, uint8_t *ram, uint64_t base, unsigned limit)
 {
     unsigned cycles = 0;
     switch (cpu->pc) {

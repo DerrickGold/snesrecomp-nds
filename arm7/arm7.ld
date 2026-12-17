@@ -37,6 +37,7 @@ ASSERT((__irq_user_stack_size & 3) == 0, "__irq_user_stack_size must be a multip
 
 PHDRS {
     crt0  PT_LOAD FLAGS(7);
+    vram7 PT_LOAD FLAGS(7);
     arm7  PT_LOAD FLAGS(7);
     arm7i PT_LOAD FLAGS(0x100007); /* (DSi flag for ndstool | 7) */
 }
@@ -45,6 +46,10 @@ MEMORY {
     /* Reserve just the retail image slot unless the build explicitly selects zero. */
     ewram : ORIGIN = 0x02380000, LENGTH = (DEFINED(snesds_stock_ram) ? snesds_stock_ram : 1) ? 64K : (12M - 512K)
     iwram : ORIGIN = 0x03800000 - __shared_wram_size, LENGTH = 65536 + __shared_wram_size
+
+    /* snes-ds: the start of the VRAM lent to the ARM7 (SNESDS_ARM7_PCM_VRAM), after the
+       index of the sample cache. Code that pays for main RAM's slow loads runs here. */
+    vram7 : ORIGIN = 0x06000400, LENGTH = 8K
 
     twl_ewram : ORIGIN = 0x02e80000, LENGTH = 512K - 64K
     twl_iwram : ORIGIN = 0x03000000, LENGTH = 256K
@@ -131,6 +136,19 @@ SECTIONS
         *libnds7.a:*(.bss.global_fifo_pool)
         . = ALIGN(4);
     } >ewram :crt0
+
+    /* snes-ds: loaded with the rest, and copied to the lent VRAM by Spc7_Pump once the
+       ARM9 has mapped the banks (snesds/arm7/spc7.h, ARM7_UPLOAD). The sample cache
+       starts after the whole region. */
+    .vram7_text :
+    {
+        __vram7_text_start = .;
+        *(.vram7_text .vram7_text.*)
+        . = ALIGN(4);
+        __vram7_text_end = .;
+    } >vram7 AT>ewram :vram7
+    __vram7_text_lma = LOADADDR(.vram7_text);
+    __vram7_end = ORIGIN(vram7) + LENGTH(vram7);
 
     .text :
     {

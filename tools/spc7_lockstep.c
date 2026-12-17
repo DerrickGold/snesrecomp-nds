@@ -23,9 +23,9 @@ static uint8_t s_hidden[0x40];
 #include "spc.c"
 #define SPC7_RAM (s_cur->ram)
 #include "spc7_core.inc"
-#define ARM7_COLD
+#define ARM7_UPLOAD
 #include "spc7_ipl.inc"
-#undef ARM7_COLD
+#undef ARM7_UPLOAD
 
 // A deterministic I/O model, the same for both sides: timer counters tick from the cycle,
 // ports change with the cycle.

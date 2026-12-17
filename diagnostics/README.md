@@ -273,7 +273,8 @@ Compare 1 with 2 for an active ARM7 with no shared polling. Compare 3 with
 placement. Faster polling can itself increase data traffic. Check the loop
 rate as well as ARM9 timings. Mode 7 measures the trade with wake latency.
 All modes keep input and system interrupts. Diagnostic code uses the shared
-SPC interpreter and DSP with a silent synthetic program. To respect the stock
+SPC interpreter and DSP with a silent synthetic program. As in the game, the
+ARM9 lends VRAM C to the ARM7, which runs its upload code there. To respect the stock
 linker's stack reserve, diagnostic Thumb code uses -Os and SPC uses -O2
 with small function inlining disabled. The game build flags stay unchanged.
 

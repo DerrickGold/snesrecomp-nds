@@ -41,7 +41,12 @@
 #endif
 #define PCM_INDEX ((PcmEntry *)PCM_REGION)
 #define PCM_INDEX_MAX 64u
+#if SNESDS_ARM7_PCM_VRAM
+extern char __vram7_end[];  // the ARM7's code in VRAM comes first (snesds/arm7/arm7.ld)
+#define PCM_BASE ((int16_t *)__vram7_end)
+#else
 #define PCM_BASE ((int16_t *)(PCM_REGION + 0x400u))
+#endif
 #if SNESDS_M7_CAPTURE && SNESDS_ARM7_PCM_VRAM
 #define PCM_END ((int16_t *)(PCM_REGION + 0x20000u)) // bank D captures the display
 #else

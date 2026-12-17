@@ -99,6 +99,11 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   The upload mode includes a guarded native slice for the shared SPC700
   boot ROM. Use `SNESDS_ARM7_CFLAGS=-DSNESDS_ARM7_NATIVE_IPL=0` to compare against the
   interpreter with the same packet transport. Rebuild ARM7 after changing it.
+  In the steady state of that loop the ARM7 computes each handshake instead
+  of interpreting it, with the same cycles, ARAM, registers and port evidence
+  (`tools/spc7_transfer_test.sh`). F-Zero's startup upload took 11.7 s in the
+  4 MiB interpreter runner before and 3.5 s after, Mario Kart's 12.9 s and
+  3.9 s. Uploads through a game's own uploader in ARAM still poll.
 - With a matching snesrecomp-go that lists `ipl-streams` in regeneration
   help, `SNESDS_SPC_BATCHING=upload` can use a proven startup byte loop.
   Generate compact shipping code with `-fipl-streams` and rebuild with
@@ -291,7 +296,12 @@ GPU frames in the experimental build.
   interpreter. The loader still reads loose `pXXXX-sN.bin` files when no archive
   is present.
 - Stock-RAM builds keep the ARM7's 256 KiB decoded-sample cache in VRAM
-  banks C and D, which the ARM9 maps to the ARM7 at startup. The 256 KiB of
+  banks C and D, which the ARM9 maps to the ARM7 at startup. The first 9 KiB
+  hold the cache's index and the ARM7's upload code (`ARM7_UPLOAD`, region
+  `vram7` in `arm7/arm7.ld`). In the interpreter runner a nonsequential word
+  access there, such as the fetch after a load, store or branch, takes two
+  cycles, against nine in main RAM. Moving that code there cut F-Zero's
+  startup upload from 5.1 s to 3.5 s. Confirm it on hardware. The 256 KiB of
   main RAM this frees is a second run of ROM cache pages below the audio
   area, and the bottom-screen console uses bank H. The composite renderers
   need bank D, so they are limited to expanded-memory builds. Confirm audio
