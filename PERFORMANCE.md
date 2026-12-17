@@ -200,10 +200,15 @@ on DMA 3. This reduces nine HBlank words to seven in the scrolling case.
 The older path rewrites both absolute origins every row. The new path
 sets them once in VBlank and advances by exactly representable steps.
 It trades a source of late writes for sensitivity to any missed step.
-Preserve the absolute path for discontinuities. With fixed windows
-and changing display enables, stage four affine words, four scroll
-words and one display word. That layout takes 13,860 bytes in G with
-the standard repeat count. Both share the non-affine palette workspace.
+Preserve the absolute path for discontinuities.
+
+With fixed windows, retain four affine words per row. Only stage scroll
+or display controls that change across lines. Constant controls are set
+once from row zero. The active streams are contiguous in bank G and keep
+both the repeated frame and the row-zero guard. With the standard 385
+rows the transfer takes 6,160 bytes for affine alone, 7,700 with display,
+12,320 with scroll or 13,860 with both. This reduces transfer traffic.
+The maximum allocation stays the same and shares the palette workspace.
 
 On one 4 MiB interpreter drive, all 359,200 visible field rows agreed
 with their prepared matrices and origins in both paths. `Step` counts incremental

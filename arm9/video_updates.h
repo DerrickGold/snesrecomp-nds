@@ -164,6 +164,19 @@ static inline void SetMode7RamPriority(volatile uint16_t *control, int *saved,
         *control = (current & ~kArm7RamPriority) | want;
 }
 
+// A fixed-window raster starts with four affine words per DMA row.
+// Only changing controls need an HBlank stream. Keep the streams adjacent
+// so a single DMA can publish the used prefix to bank G.
+typedef struct {
+    unsigned display, words; // offset in controls, total including affine
+} FixedRasterLayout;
+
+static inline FixedRasterLayout FixedLayout(unsigned rows, bool scroll, bool display)
+{
+    const unsigned offset = scroll ? 4u * rows : 0;
+    return (FixedRasterLayout){offset, 4u * rows + offset + (display ? rows : 0)};
+}
+
 // Reduce deltas modulo the 28-bit origin before checking signed 8.8.
 // Keep each representable axis as a backup on absolute-origin DMA.
 // Only an entirely exact field can omit absolute writes.

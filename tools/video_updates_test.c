@@ -339,6 +339,14 @@ static void CheckMode7Fill(void)
 
 int main(void)
 {
+    // Two frames and the wrap guard, with any combination of controls.
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        const unsigned rows = 385;
+        const FixedRasterLayout layout = FixedLayout(rows, mask & 1, mask & 2);
+        assert(layout.display == ((mask & 1) ? 4 * rows : 0));
+        assert(layout.words == rows * (4 + (mask & 1) * 4 + (mask >> 1)));
+        assert(layout.words * sizeof(uint32_t) <= 16384);
+    }
     CheckPalettes();
     CheckSpans();
     CheckSpriteWords();

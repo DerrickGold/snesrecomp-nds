@@ -225,7 +225,8 @@ does not need them compiles the renderer it had.
   origins for the whole field. A separate channel supplies the windows.
   All four DMA channels can be busy, so the following bulk upload may
   run on ARM9. Fixed-window layouts with varying display control retain
-  absolute origins. Both layouts stage all active streams in bank G
+  absolute origins. Constant scroll and display controls need only one
+  write at restart. Both layouts stage all active streams in bank G
   when early enough. See [transfer costs and checks](PERFORMANCE.md#compact-affine-transfers).
   For intermittent corruption use the [rolling hardware log](diagnostics/MODE7.md).
 - The hardware renderer gives ARM9 main RAM priority while an affine

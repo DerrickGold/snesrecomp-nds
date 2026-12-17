@@ -293,7 +293,7 @@ typedef struct {
     uint32_t backdrop[kRasterRows], scroll[kRasterRows];
 } SplitRaster;
 typedef struct {
-    uint32_t affine[kRasterRows][4], scroll[kRasterRows][4], display[kRasterRows];
+    uint32_t affine[kRasterRows][4], controls[5 * kRasterRows];
 } FixedRaster;
 _Static_assert(sizeof(SplitRaster) <= 16384 && sizeof(FixedRaster) <= 16384,
                "Compact DMA tables must fit bank G");
@@ -887,7 +887,8 @@ static const void *AffineSource(const LineTables *t)
 #if SNESDS_VIDEO_M7_STEP_DMA
     if (t->compact) {
         src = &s_raster[t == &s_tables[1]];
-        size = t->split_add ? sizeof(SplitRaster) : sizeof(FixedRaster);
+        size = t->split_add ? sizeof(SplitRaster) :
+            FixedLayout(kRasterRows, t->raster_scroll, t->raster_dispcnt).words * sizeof(uint32_t);
     }
 #endif
     if (!t->raster_affine) return src;
@@ -984,8 +985,10 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
                 const FixedRaster *r = source;
                 HblankStart(0, r->affine[0], 4, affine, false);
                 HblankStart(1, &t->affine[0][4], 3, &REG_WIN0H, true);
-                HblankStart(1, r->scroll[0], 4, &REG_BG0HOFS, !t->raster_scroll);
-                HblankStart(3, r->display, 1, &REG_DISPCNT, !t->raster_dispcnt);
+                const FixedRasterLayout layout = FixedLayout(kRasterRows, t->raster_scroll, t->raster_dispcnt);
+                HblankStart(1, t->raster_scroll ? r->controls : t->scroll[0], 4, &REG_BG0HOFS, !t->raster_scroll);
+                HblankStart(3, t->raster_dispcnt ? r->controls + layout.display : t->dispcnt,
+                            1, &REG_DISPCNT, !t->raster_dispcnt);
             }
             return true;
         }
@@ -2923,12 +2926,18 @@ static uint8_t CompactFixedWindows(const LineTables *t)
         // Non-split window Y and masks were set to constants by Prepare.
         if (t->affine[k][4] != t->affine[0][4]) return 0;
         memcpy(r->affine[k], t->affine[k], sizeof r->affine[k]);
-        memcpy(r->scroll[k], t->scroll[t->raster_scroll ? k : 0], sizeof r->scroll[k]);
-        r->display[k] = t->dispcnt[t->raster_dispcnt ? k : 0];
     }
     FlushRasterTable(r->affine, sizeof r->affine[0], true);
-    FlushRasterTable(r->scroll, sizeof r->scroll[0], true);
-    FlushRasterTable(r->display, sizeof r->display[0], true);
+    if (t->raster_scroll) {
+        memcpy(r->controls, t->scroll, kLines * sizeof t->scroll[0]);
+        FlushRasterTable(r->controls, sizeof t->scroll[0], true);
+    }
+    if (t->raster_dispcnt) {
+        const FixedRasterLayout layout = FixedLayout(kRasterRows, t->raster_scroll, true);
+        uint32_t *display = r->controls + layout.display;
+        memcpy(display, t->dispcnt, kLines * sizeof t->dispcnt[0]);
+        FlushRasterTable(display, sizeof t->dispcnt[0], true);
+    }
     return kLines;
 }
 #endif
@@ -3510,14 +3519,18 @@ void SnesDs_VideoHwPrepare(void)
 #if SNESDS_SPARSE_AFFINE
 #if SNESDS_VIDEO_M7_SPLIT_ADD
     if (t->use_affine && !t->split_add) {
+#if SNESDS_VIDEO_M7_AUTO_STEP
+        bool active = Mode7LayerOn(t, 0);
+#endif
         for (int k = 0; k < kLines; ++k) {
             t->affine[k][5] = kLines | kLines << 16;
             t->affine[k][6] = 0x001f3f3f;
 #if SNESDS_VIDEO_M7_AUTO_STEP
             // Title and menu planes can have a different layout from a
             // split field. Never advance through an inactive line or wrap.
-            const bool step = k + 1 < kLines && Mode7LayerOn(t, k) && Mode7LayerOn(t, k + 1);
-            SetMode7RowStep(t->affine[k], step ? t->affine[k + 1] : NULL);
+            const bool next = k + 1 < kLines && Mode7LayerOn(t, k + 1);
+            SetMode7RowStep(t->affine[k], active && next ? t->affine[k + 1] : NULL);
+            active = next;
 #endif
         }
 #if SNESDS_VIDEO_M7_STEP_DMA
