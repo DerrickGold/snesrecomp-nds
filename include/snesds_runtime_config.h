@@ -74,6 +74,15 @@
 #endif
 #define SNESRECOMP_LOCAL_DSP 0
 
+/* The resident split executor can trade repeated inline bus checks for
+ * shared helpers. Keep the choice independent of the guest and script mode.
+ * Layouts without the transfer budget retain their existing placement. */
+#if SNESDS_ITCM_EXECUTOR && SNESDS_ITCM_TRANSFERS && SNESDS_LTO_ITCM && SNESDS_FAST_RESIDENT
+#ifndef SNESRECOMP_SHARED_BUS
+#define SNESRECOMP_SHARED_BUS 1
+#endif
+#endif
+
 /* Speculative ROM reads may inspect resident pages without changing LRU. */
 #if SNESRECOMP_ROM_PAGING
 #ifndef SNESRECOMP_ROM_PEEK
@@ -82,5 +91,16 @@
 #endif
 
 #include "snesrecomp/runtime_config.h"
+
+/* Older generators do not release the required ITCM. Limit allocation to
+ * paired compiler/runtime builds that implement shared accessors. */
+#if defined(SNESRECOMP_HAS_SHARED_BUS) && SNESRECOMP_SHARED_BUS && SNESDS_ITCM_EXECUTOR && SNESDS_ITCM_TRANSFERS && SNESDS_LTO_ITCM && SNESDS_FAST_RESIDENT
+#ifndef SNESRECOMP_HOT_DSP1_MATH
+#define SNESRECOMP_HOT_DSP1_MATH(name) SNESRECOMP_HOT_TRANSFER(name)
+#endif
+#ifndef SNESRECOMP_DSP1_FAST_STORAGE
+#define SNESRECOMP_DSP1_FAST_STORAGE __attribute__((section(".itcm.dsp1_state")))
+#endif
+#endif
 
 #endif

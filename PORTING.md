@@ -327,6 +327,19 @@ GPU frames in the experimental build.
   runtime changes together were 9.5%. `-DSNESDS_SCANOUT_ITCM=1` adds the DS
   layer's per-line capture (about 0.7 KB). The linker fails when ITCM
   overflows: check the fit in `build/game/game.map`.
+- **Shared bus layout.** A port that opts into all four of
+  `SNESDS_ITCM_EXECUTOR`, `SNESDS_ITCM_TRANSFERS`, `SNESDS_LTO_ITCM`
+  and `SNESDS_FAST_RESIDENT` requests the shared layout. Regenerate with
+  a matching runtime. Bus level 2, compact shipping, a split executor with
+  secondary calls and repeated eligible memory accesses are needed for the
+  packed executor savings. The transfer section also holds routed script
+  returns and, where linked, DSP-1 projection math and state. Other video
+  dispatch functions can move back to main RAM.
+  `SNESRECOMP_HAS_SHARED_BUS` signals runtime support only. Stale output
+  or different handler selections may save no space. Check the final ITCM
+  map against 32 KiB on every build, including release. To keep the older
+  layout set `SNESRECOMP_SHARED_BUS=0` across the build. Compare identical
+  generated sources and record both code and data placement when timing.
 - `-DSNESDS_VIDEO_M7_TILE0=1` enables the experimental Mode 7 tile-zero
   backdrop. It uses the second affine background and an HBlank window to
   show tile zero outside a non-wrapping Mode 7 map when M7SEL requests it.
