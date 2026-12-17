@@ -2684,6 +2684,9 @@ static void PrepareAffineControls(LineTables *t)
         t->bgcnt[0][0] = control[0] | ((uint32_t)control[1] << 16);
         t->bgcnt[0][1] = control[2] | ((uint32_t)control[3] << 16);
     }
+#if !SNESDS_VIDEO_M7_SPLIT_ADD
+    unsigned pending_scroll = 0;
+#endif
 #if SNESDS_RASTER_ROW_INDEX
     for (int r = 0, k = 0, end; k < kLines; k = end) {
         end = s_register_rows[++r];
@@ -2696,12 +2699,18 @@ static void PrepareAffineControls(LineTables *t)
             for (int j = k + 1; j < end; ++j) t->dispcnt[j] = val;
         }
         if (moving) {
-            const uint32_t a = t->scroll[k][0], b = t->scroll[k][1], c = t->scroll[k][2];
-            for (int j = k + 1; j < end; ++j) {
-                t->scroll[j][0] = a;
-                t->scroll[j][1] = b;
-                t->scroll[j][2] = c;
-            }
+#if SNESDS_VIDEO_M7_SPLIT_ADD
+            // Split addition can replace DISPCNT with window masks later.
+            ExpandTextScroll(t->scroll, k, end);
+#else
+            // Only affine BG3 has independent origins. Use the final DS
+            // enables, including any layers forced on for blending.
+            const unsigned show = t->dispcnt[k];
+            const bool text = (show & (7u * DISPLAY_BG0_ACTIVE)) ||
+                              (show & 7u) != (MODE_1_2D & 7u);
+            StageMode7Scroll(t->scroll, kLines, SNESDS_MODE7_RASTER_COPIES,
+                             &pending_scroll, k, end, text);
+#endif
         }
         if (reconfigure) {
             const unsigned a = t->bgcnt[k][0], b = t->bgcnt[k][1];
@@ -3474,6 +3483,12 @@ void SnesDs_VideoHwPrepare(void)
         if (t->split_add) {
             FlushRasterTable(t->backdrop, sizeof t->backdrop[0], true);
             if (t->raster_scroll) FlushRasterTable(t->split_scroll, sizeof t->split_scroll[0], true);
+        } else
+#else
+        if (sparse) {
+            // PrepareAffineControls already mirrored the visible ranges
+            // and wrote the row-zero guard. Publish the entire DMA source.
+            if (t->raster_scroll) DC_FlushRange(t->scroll, sizeof t->scroll);
         } else
 #endif
         if (t->raster_scroll) FlushRasterTable(t->scroll, sizeof t->scroll[0], t->use_affine);

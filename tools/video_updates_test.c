@@ -14,6 +14,42 @@ static uint32_t sample(void)
     return seed;
 }
 
+static void CheckScroll(void)
+{
+    enum { lines = 192, max_copies = 3, capacity = lines * max_copies + 2 };
+    static uint32_t buffers[2][capacity][4], expected[capacity][4];
+    memset(buffers, 0xcd, sizeof buffers);
+    for (unsigned frame = 0; frame < 1024; ++frame) {
+        uint32_t (*rows)[4] = buffers[frame & 1];
+        const unsigned copies = 1 + (frame / 2) % max_copies;
+        memcpy(expected, rows, sizeof expected);
+        unsigned pending = 0;
+        for (unsigned k = 0, end; k < lines; k = end) {
+            // Exercise hidden starts/ends, single-row transitions and long
+            // runs. Poisoned words from the previous frame may stay hidden.
+            const unsigned pattern = frame % 8;
+            end = k + (pattern == 2 ? 1 : 1 + (sample() >> 27));
+            if (end > lines) end = lines;
+            const bool text = pattern == 0 ? false : pattern == 1 ? true :
+                              pattern == 2 ? (k & 1) : (sample() >> 31);
+            for (unsigned l = 0; l < 4; ++l)
+                expected[k][l] = rows[k][l] = sample();
+            if (text) {
+                for (unsigned j = k + 1; j < end; ++j)
+                    memcpy(expected[j], expected[k], 3 * sizeof(uint32_t));
+            }
+            for (unsigned i = 1; i < copies; ++i) {
+                for (unsigned j = k; j < end; ++j)
+                    if (text || !j) memcpy(expected[i * lines + j], expected[j], sizeof *rows);
+            }
+            StageMode7Scroll(rows, lines, copies, &pending, k, end, text);
+        }
+        memcpy(expected[copies * lines], expected[0], sizeof *rows);
+        // Check guards, untouched hidden offsets and the canary after DMA.
+        assert(!memcmp(rows, expected, sizeof expected));
+    }
+}
+
 static void CheckPriority(void)
 {
     for (unsigned start = 0; start < 2; ++start) {
@@ -271,6 +307,7 @@ int main(void)
     CheckPlanes();
     CheckSteps();
     CheckPriority();
-    puts("PASS  Palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 65539 affine step pairs and RAM priority transitions");
+    CheckScroll();
+    puts("PASS  Palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 65539 affine step pairs, RAM priority transitions and 1024 scroll tables");
     return 0;
 }

@@ -2,8 +2,39 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct { uint16_t first, end; } UploadSpan;
+
+static inline void ExpandTextScroll(uint32_t (*rows)[4], unsigned first, unsigned end)
+{
+    const uint32_t a = rows[first][0], b = rows[first][1], c = rows[first][2];
+    for (unsigned j = first + 1; j < end; ++j) {
+        rows[j][0] = a;
+        rows[j][1] = b;
+        rows[j][2] = c;
+    }
+}
+
+// Submit source runs in order, starting with pending = 0. HBlank still reads
+// every row. Hidden text offsets are ignored, and the first visible line
+// after a gap installs all its own offsets. Mirror adjacent visible runs in
+// one copy, retaining row zero for every restart even if it is hidden.
+static inline void StageMode7Scroll(uint32_t (*rows)[4], unsigned lines, unsigned copies,
+                                    unsigned *pending, unsigned first, unsigned end, bool text)
+{
+    if (text) {
+        ExpandTextScroll(rows, first, end);
+        if (end != lines) return;
+    }
+    const unsigned stop = text ? end : (first ? first : 1);
+    if (*pending < stop) {
+        for (unsigned i = 1; i < copies; ++i)
+            memcpy(rows + i * lines + *pending, rows + *pending, (stop - *pending) * sizeof *rows);
+    }
+    *pending = end;
+    if (end == lines) memcpy(rows + copies * lines, rows, sizeof *rows);
+}
 
 // The staging buffer is also the last published image. BeginScanout waits
 // for VBlank to consume it before it can be reused. A fade can change the
