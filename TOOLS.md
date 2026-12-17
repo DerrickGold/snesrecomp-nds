@@ -70,11 +70,67 @@ Always start a split or record rewrite with a fresh working copy of the generate
 | `code-pages plan` | Use `--full DIR --reference-elf ELF --capacity BYTES --target-bytes BYTES --output FILE` to estimate a partition from the unsplit image. `--seed FILE` preserves groups and `--keep SYMBOL` retains a resident entry. |
 | `code-pages split` | Start with `--output` containing a copy of `--resident`. Use `--full` for the complete source. The partition is a JSON array of arrays of symbol names. The command writes resident entry points, overlay C files and a link manifest. Use `--native-first FILE` for resident native guards and `--scenes FILE --scene-routes HEADER` for [scene copies](#scene-routing). |
 | `code-pages link` | After compiling the generated C, pass `--manifest FILE --objects DIR --resident-elf ELF --output DIR --capacity BYTES` and one `--origin ADDRESS` per cache slot. The linker checks actual size, writable state and entry offsets. See `--help` for wider slots, support objects and parallel shards. |
+| `fit` | Use the [program report and trial link](#automatic-placement-with-fit) to plan ITCM, pages and a budget for fast code. |
 | `pack-pages DIR OUTPUT` | Collect `pXXXX-sN.bin` images into an indexed `pages.bin` for NitroFS. Use a clean image directory so old slots cannot enter the archive. |
 | `pack-ir SOURCE ASSETS` | Rewrite compact runs and put the matching `ir-*.bin` in the asset directory. The default is paged. `--hot-records FILE` takes one 24-digit hexadecimal hash per line. Add `--direct-hot` for direct access to the preloaded prefix. Use `--resident-image` alone for the entire pool. `--manifest FILE` records byte offset, length and symbol as TSV. |
 | `itcm-objects LIST[,LIST...] LIB OUTDIR` | Copy selected objects with function sections renamed for ITCM. Lists accept `symbol`, `symbol@member.o`, a leading `?` for optional symbols and `#` comments. Object paths go to standard output. |
 | `check-separation ROOT PLATFORM_OBJS GAME_OBJS RUNTIME_OBJS NAME_REGEX` | Check platform sources and object dependencies. The game-name scan skips Markdown so documentation can link to example ports. Supply colon-separated game object directories, the permitted runtime directory and a Go regular expression for game names. The checker uses `arm-none-eabi-gcc-nm` for LTO objects when available. |
 | `fix-arm7 CARTRIDGE` | Update the expanded-memory build's ARM7 addresses and header CRC in place. The retail build skips this step. |
+
+### Automatic placement with fit
+
+Generate code and the report together. Pass `--program-report build/fit/program.json`
+to the same recompiler invocation that builds the banks. Enable promoted bodies
+with `-O2`, `-O3` or `-fpromote-state`. The report describes loops, interrupts,
+calls, ordinary entries and fast bodies. The planner uses static estimates and
+linked sizes. It needs no replay.
+
+**Ports with ITCM lists** can use the shared ARM9 script directly. Run this
+from the game's build directory after configuring its environment and compiling
+the core archive with function sections. Keep the report outside `build/game`,
+which the script recreates. Include any extra lists from the port in
+`SNESDS_ITCM_LIST`.
+
+```sh
+export SNESDS_ITCM_LIST="$SNESDS_ROOT/itcm_runtime.txt,$SNESDS_ROOT/itcm_compact.txt"
+export SNESDS_FIT_REPORT=build/fit/program.json
+sh "$SNESDS_ROOT/tools/build_arm9.sh"
+```
+
+The script compiles the adapter once. It links a temporary program with the
+seed lists, uses `fit` to move helpers and fill remaining ITCM, then links
+`build/game/game.elf` with the new list. Inspect `build/game/itcm.txt` for
+the list, `build/game/fit.json` for the estimates and `build/game/game.map`
+for the final layout. This driver applies only the ITCM plan. Unset
+`SNESDS_FIT_REPORT` to keep the seed lists or before disabling ITCM.
+
+**Ports managing their own links or overlays** can call the planner directly.
+Use `-Wl,--emit-relocs,--noinhibit-exec` for the trial link so that the
+planner can read relocations even when ITCM overflows. Apply the same exception
+to any intermediate link used only to collect symbols. Leave these options
+off the final cartridge link, which must fit.
+
+```sh
+sh "$SNESDS_ROOT/tools/snesds" fit \
+  --report build/fit/program.json --map build/fit/trial.map \
+  --lib build/fit/trial.elf --elf build/fit/trial.elf \
+  --itcm-lists "$SNESDS_ITCM_LIST" --itcm-output build/fit/itcm.txt \
+  --output build/fit/pages.json >build/fit/plan.json
+```
+
+- For list placement, link with `--itcm-output`'s list in place of the
+  original lists. For placement by source attributes, use `--cold-header FILE`
+  instead of the two list options. Define `SNESDS_FIT_HEADER` as an empty
+  header for the trial build and as the generated header for the final build.
+- For paging, supply `--partition PLAN` to seed the groups and `--capacity BYTES`
+  for each slot. Repeat `--lib` as needed for archives, objects or object
+  directories containing bodies absent from the linked program. Pass the
+  resulting page plan to `code-pages split`. The planner moves ordinary
+  fallbacks to pages and estimates their sizes. Check the final linked pages
+  against slot capacity.
+- Set `--heap BYTES` to reserve room for the heap. If `promote_budget` in
+  the plan is non-null, regenerate with `--promote-budget` set to that
+  value, refresh the report and check the new layout.
 
 ### Scene routing
 

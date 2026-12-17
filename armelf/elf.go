@@ -41,8 +41,16 @@ type Relocation struct {
 	Target  Symbol `json:"target"`
 }
 
-// Image holds allocated symbols and optional relocations from allocated sections.
+// Section is an allocated output section.
+type Section struct {
+	Name    string `json:"name"`
+	Address uint32 `json:"address"`
+	Size    uint32 `json:"size"`
+}
+
+// Image holds allocated sections and symbols and optional relocations from allocated sections.
 type Image struct {
+	Sections    []Section    `json:"sections,omitempty"`
 	Symbols     []Symbol     `json:"symbols"`
 	Relocations []Relocation `json:"relocations"`
 }
@@ -65,6 +73,11 @@ func Read(path string, relocs bool) (Image, error) {
 	// debug/elf omits the null symbol. Keep original indices for r_info.
 	table := make([]Symbol, len(syms)+1)
 	image := Image{Symbols: []Symbol{}, Relocations: []Relocation{}}
+	for _, s := range f.Sections {
+		if s.Flags&elf.SHF_ALLOC != 0 {
+			image.Sections = append(image.Sections, Section{s.Name, uint32(s.Addr), uint32(s.Size)})
+		}
+	}
 	for i, s := range syms {
 		entry := Symbol{Name: s.Name, Address: uint32(s.Value), Size: uint32(s.Size), Kind: uint8(elf.ST_TYPE(s.Info))}
 		if elf.ST_TYPE(s.Info) == elf.STT_FUNC {

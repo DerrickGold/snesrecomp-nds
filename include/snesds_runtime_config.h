@@ -5,9 +5,24 @@
 #define SNESRECOMP_HOT_BSS __attribute__((section(".sbss")))
 #define SNESRECOMP_HOT_DATA __attribute__((section(".dtcm")))
 
+/* snesds fit can write a header that takes functions out of ITCM, where others
+ * are worth more. It defines SNESDS_COLD_name as "~," for each of them, which
+ * moves the attribute out of the place that SNESDS_PLACE picks. */
+#ifdef SNESDS_FIT_HEADER
+#include SNESDS_FIT_HEADER
+#endif
+#define SNESDS_SECOND(first, second, ...) second
+#define SNESDS_PICK(...) SNESDS_SECOND(__VA_ARGS__)
+#define SNESDS_PLACE(name) SNESDS_PICK(SNESDS_COLD_##name, __attribute__((section(".itcm." #name))), )
+/* The other way around for bodies of guest routines: they are in main memory
+ * unless fit has room and defines SNESDS_WARM_name with the attribute. */
+#ifdef SNESDS_FIT_HEADER
+#define SR_PROMOTED_CODE(name) SNESDS_PICK(SNESDS_WARM_##name, , )
+#endif
+
 /* Source attributes keep the selected functions in ITCM through LTO. */
 #if SNESDS_LTO_ITCM
-#define SNESRECOMP_HOT_CODE(name) __attribute__((section(".itcm." #name)))
+#define SNESRECOMP_HOT_CODE(name) SNESDS_PLACE(name)
 #endif
 
 // Optional placement for ports with space beyond the common ITCM list.
@@ -33,7 +48,7 @@
 #define SNESRECOMP_HOT_VIDEO(name)
 #define SNESRECOMP_HOT_VIDEO_DISPATCH(name)
 #define SNESRECOMP_HOT_PACKED_HELPER(name) SNESRECOMP_HOT_CODE(name)
-#define SNESRECOMP_COMPACT_RUN_ATTRIBUTES __attribute__((target("arm"), optimize("O2"), section(".itcm.sr_compact_run")))
+#define SNESRECOMP_COMPACT_RUN_ATTRIBUTES __attribute__((target("arm"), optimize("O2"))) SNESDS_PLACE(sr_compact_run)
 #define SNESRECOMP_COMPACT_COLD_ATTRIBUTES __attribute__((target("thumb"), optimize("Os")))
 /* Only emitted for an explicit split of the secondary pointer table. */
 #define SNESRECOMP_COMPACT_LOW_TABLE_ATTRIBUTES __attribute__((section(".dtcm.secondary")))
@@ -91,6 +106,13 @@
 #endif
 
 #include "snesrecomp/runtime_config.h"
+
+/* With a plan from snesds fit the chip's code is in ITCM in every layout. */
+#if defined(SNESDS_FIT_HEADER) && SNESDS_LTO_ITCM && defined(SNESRECOMP_HAS_SHARED_BUS)
+#ifndef SNESRECOMP_HOT_DSP1_MATH
+#define SNESRECOMP_HOT_DSP1_MATH(name) SNESDS_PLACE(name)
+#endif
+#endif
 
 /* Older generators do not release the required ITCM. Limit allocation to
  * paired compiler/runtime builds that implement shared accessors. */

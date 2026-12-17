@@ -31,7 +31,7 @@ Place the two repositories side by side. For an existing checkout, set `SNESDS_R
 
 ```sh
 git clone https://github.com/DerrickGold/snesrecomp-go.git
-git -C snesrecomp-go checkout --detach 695cd165f2b5305a18440e6f5246403eac9e57e8
+git -C snesrecomp-go checkout --detach f076c1b5708a8e6596729215a5b4027d1de427a1
 git clone https://github.com/DerrickGold/snesrecomp-nds.git
 cd snesrecomp-nds
 
@@ -58,10 +58,42 @@ scene changes and preservation of card ownership.
 
 ```sh
 sh tools/snesds --help
+sh tools/snesds fit --help
 sh tools/snesds code-pages split --help
 ```
 
 For repeated builds, [compile the CLI once](TOOLS.md#run-the-tools) and set `SNESDS_TOOL`. Ports upgrading from the individual scripts need to [update their build wrappers](TOOLS.md#updating-a-port).
+
+### Plan fast memory and overlays with `snesds fit`
+
+[`fit`](TOOLS.md#automatic-placement-with-fit) uses the recompiler's static
+program report and a trial ARM9 link to decide which helpers and guest
+routines fit in the 32 KiB instruction memory (ITCM). It uses linked sizes
+and estimated work per byte. It needs no replay. The compiler produces
+portable C and the DS tool handles the memory layout.
+
+For a port that already uses an ITCM list, add `-O2 --program-report build/fit/program.json`
+to its existing full regeneration command. Keep the other game and runtime
+options. Before invoking the usual ARM9 driver from the game's directory, set
+
+```sh
+export SNESDS_FIT_REPORT=build/fit/program.json
+# Keep the port's existing SNESDS_ITCM_LIST and other build settings.
+sh "$SNESDS_ROOT/tools/build_arm9.sh"
+```
+
+The driver compiles once, plans placement, then links the final image with
+the normal memory limits. Inspect `build/game/fit.json` and
+`build/game/itcm.txt`. Unset `SNESDS_FIT_REPORT` for the original list.
+List placement alone does not create overlays. For a paged game, use the
+[page plan and budget workflow](TOOLS.md#automatic-placement-with-fit) to
+move ordinary fallback bodies to overlays and limit the number of fast
+bodies if the resident image still exceeds the available heap budget.
+
+Guest `-O2` and `-O3` enable promotion. Optional `-fdrop-unreached` is a
+separate size trade-off. Check computed transfers and host entry points
+before using it. Keep the placement policy constant when measuring a
+compiler change.
 
 ## Add the platform to a port
 

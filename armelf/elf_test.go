@@ -53,6 +53,9 @@ func TestThumbSymbolsAndLinkedPointers(t *testing.T) {
 	if len(img.Symbols) != 1 || len(img.Relocations) != 2 || img.Symbols[0].Name != "fn" || img.Symbols[0].Address != 0x02000000 {
 		t.Fatal(img)
 	}
+	if len(img.Sections) != 1 || img.Sections[0].Address != 0x02000000 || img.Sections[0].Size != 8 {
+		t.Fatal(img.Sections)
+	}
 	branch, pointer := img.Relocations[0], img.Relocations[1]
 	if !BranchRelocation(branch.Kind) || branch.Target != img.Symbols[0] || branch.Address != 0x02000000 || pointer.Address != 0x02000005 || BranchRelocation(pointer.Kind) {
 		t.Fatal(img)
