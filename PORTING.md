@@ -359,6 +359,14 @@ GPU frames in the experimental build.
 
 ## Measuring optimizations
 
+When using `code-layout`, regenerate the region inventory with the same
+compiler as the game. Recent reports supply `from_block`, `target_m` and
+`target_x`. These let the tool weight a call by its actual loop and the
+widths reaching the target, including calls after a mode change. Older
+inventories use the instruction PC and caller entry widths. Treat the
+weights as layout hints. Check linked sizes and cache misses alongside
+modeled work on the same replay before drawing a performance conclusion.
+
 Start with the [hardware measurements](PERFORMANCE.md), the
 [synthetic probe](diagnostics/README.md) and the optional
 [melonDS runners](patches/melonDS/README.md).

@@ -78,6 +78,46 @@ func TestGraphAndDirectCalls(t *testing.T) {
 	}
 }
 
+func TestLayoutTransferHints(t *testing.T) {
+	// Blocks 0 and 1 have the same start PC. Only block 0 is in the loop.
+	// The caller enters with M1X1 and can change both widths before the call.
+	for _, tc := range []struct {
+		name, ref string
+		want      [4]int // M0X0, M0X1, M1X0, M1X1
+	}{
+		{"call inside first block", `{"kind":"call","from":14,"to":20,"from_block":0,"target_m":0,"target_x":0}`, [4]int{8, 2, 2, 2}},
+		{"outside loop at same PC", `{"kind":"external_successor","from":10,"to":20,"from_block":1,"target_m":1,"target_x":0}`, [4]int{1, 1, 4, 1}},
+		{"only block known", `{"kind":"call","from":14,"to":20,"from_block":0}`, [4]int{2, 2, 2, 8}},
+		{"only width known", `{"kind":"call","from":10,"to":20,"target_m":0,"target_x":1}`, [4]int{2, 8, 2, 2}},
+		{"legacy non-leading call", `{"kind":"call","from":14,"to":20}`, [4]int{1, 1, 1, 4}},
+		{"legacy loop PC", `{"kind":"call","from":10,"to":20}`, [4]int{2, 2, 2, 8}},
+		{"invalid block and partial width", `{"kind":"call","from":10,"to":20,"from_block":-1,"target_m":0}`, [4]int{2, 2, 2, 8}},
+		{"past end and invalid width", `{"kind":"call","from":14,"to":20,"from_block":2,"target_m":0,"target_x":2}`, [4]int{1, 1, 1, 4}},
+		{"negative width", `{"kind":"call","from":14,"to":20,"from_block":0,"target_m":-1,"target_x":0}`, [4]int{2, 2, 2, 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var caller routine
+			src := `{"symbol":"caller","pc":10,"m":1,"x":1,"inventory":{
+				"blocks":[{"pc":10},{"pc":10}],"loops":[{"blocks":[-1,0,2]}],
+				"references":[` + tc.ref + `]}}`
+			if err := json.Unmarshal([]byte(src), &caller); err != nil {
+				t.Fatal(err)
+			}
+			graph := []routine{caller}
+			sizes := map[string]int{"caller": 20}
+			want := weights{}
+			for i, name := range []string{"w00", "w01", "w10", "w11"} {
+				graph = append(graph, routine{Symbol: name, PC: 20, M: i >> 1, X: i & 1})
+				sizes[name] = 20
+				want[keyPair("caller", name)] = tc.want[i]
+			}
+			if got := links(graph, sizes, nil); !maps.Equal(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestAffinityAndNeighborOrder(t *testing.T) {
 	sizes := map[string]int{"a": 12, "b": 12, "c": 12, "d": 12, "e": 12, "f": 12}
 	calls := []pair{{"large", "a"}, {"large", "b"}, {"large", "a"}, {"large", "barrier"}, {"large", "d"}, {"other", "a"}, {"other", "b"}}

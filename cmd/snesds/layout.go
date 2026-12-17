@@ -21,8 +21,11 @@ type routine struct {
 		Blocks     []struct{ PC int }
 		Loops      []struct{ Blocks []int }
 		References []struct {
-			From, To int
-			Kind     string
+			From, To  int
+			Kind      string
+			FromBlock *int `json:"from_block"`
+			TargetM   *int `json:"target_m"`
+			TargetX   *int `json:"target_x"`
 		}
 	}
 }
@@ -106,10 +109,12 @@ func links(inventory []routine, sizes map[string]int, calls []pair) weights {
 			continue
 		}
 		graph := r.Inventory
+		loopBlock := make([]bool, len(graph.Blocks))
 		loopPC := map[int]bool{}
 		for _, loop := range graph.Loops {
 			for _, i := range loop.Blocks {
 				if i >= 0 && i < len(graph.Blocks) {
+					loopBlock[i] = true
 					loopPC[graph.Blocks[i].PC] = true
 				}
 			}
@@ -118,13 +123,26 @@ func links(inventory []routine, sizes map[string]int, calls []pair) weights {
 			if ref.Kind != "call" && ref.Kind != "external_successor" {
 				continue
 			}
+			// From is an instruction PC. Only the source block identifies
+			// its loop when the call follows other instructions or the same
+			// PC occurs in several decode contexts.
+			inLoop := loopPC[ref.From]
+			if b := ref.FromBlock; b != nil && *b >= 0 && *b < len(loopBlock) {
+				inLoop = loopBlock[*b]
+			}
+			// Widths can change within a routine. Older reports lack these
+			// hints, so retain their entry-width heuristic as a fallback.
+			m, x := r.M, r.X
+			if ref.TargetM != nil && ref.TargetX != nil && uint(*ref.TargetM) <= 1 && uint(*ref.TargetX) <= 1 {
+				m, x = *ref.TargetM, *ref.TargetX
+			}
 			for _, i := range targets[ref.To] {
 				dst := inventory[i]
 				v := 1
-				if r.M == dst.M && r.X == dst.X {
+				if m == dst.M && x == dst.X {
 					v = 4
 				}
-				if loopPC[ref.From] {
+				if inLoop {
 					v *= 2
 				}
 				add(r.Symbol, dst.Symbol, v)
