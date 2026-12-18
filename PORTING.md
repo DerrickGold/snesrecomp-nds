@@ -436,6 +436,40 @@ time in interpreter mode. Keep SPC on ARM7 in both builds so the
 fixture measures rendering work. `g_snesds_gpu_frames` counts presented
 GPU frames in the experimental build.
 
+### Game-owned 3D layer
+
+A game that draws its own scenes with the DS 3D engine (in place of a
+coprocessor's bitmap, for example) passes `-DSNESDS_3D_LAYER=1` in
+`SNESDS_CFLAGS`. It is off by default; builds without it are unchanged.
+The game owns the 3D engine: power, matrices, geometry. The library only
+places its output:
+
+- `SnesDs_VideoHwSet3dLayer(half)` shows the 3D output on DS BG0 in place
+  of SNES BG1 in modes 1 and 2, on lines where BG1 is on the main screen.
+  `half` 0 gives the 3D layer its own slot in the SNES order just behind
+  BG1's low half. That half moves to DS BG3 (or BG2 when BG2 also splits),
+  so what the game draws into BG1 besides the scene stays in front and
+  BG2 stays behind. When BG2 has both halves and the frame allows only one
+  split, the 3D layer takes BG1's low-half level instead, in front of
+  that half. `half` 1 uses BG1's high-half level; -1 turns it off.
+  BG0's scroll is zeroed: shift the geometry yourself for BG1's scroll.
+  Mode 7 frames and `SNESDS_GPU_COMPOSITE` frames do not show it.
+- `SnesDs_VideoHwQueue3dSwap(flush_mode)` queues a `glFlush(flush_mode)`
+  for the next published frame. `SnesDs_VideoHwPrepare` issues it in the
+  critical section that publishes the frame, so the 3D swap and that
+  frame's other layers reach the screen at the same VBlank. A frame that
+  is not published keeps it queued. Call `SnesDs_VideoHwIssue3dSwap()`
+  before sending the next scene's geometry if a swap may still wait.
+- The dual-screen renderer has no 3D layer: Set3dLayer is a no-op and
+  Queue flushes at once.
+
+Stock-RAM builds lend VRAM C and D to the ARM7 sample cache (see
+section 4), and the other banks hold BG, OBJ, palette and console data,
+so no texture bank is free: plan for untextured geometry or trade a
+feature for a bank. The geometry engine's
+time counts against the ARM9 frame; measure a flight with it
+(`Measuring optimizations`).
+
 ## 4. Fit and validate retail memory
 
 - Measure ARM9 text, read-only data, static data, peak heap, stacks, and

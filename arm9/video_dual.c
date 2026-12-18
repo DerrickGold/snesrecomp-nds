@@ -110,6 +110,13 @@ void SnesDs_VideoHwSet3dLayer(int bg1_half)
 {
     (void)bg1_half;  // the dual-screen renderer has no 3D layer
 }
+
+void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode)
+{
+    glFlush(flush_mode);  // no frame queue to wait for
+}
+
+void SnesDs_VideoHwIssue3dSwap(void) {}
 #endif
 
 void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int bg3_hud_top,

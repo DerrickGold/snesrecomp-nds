@@ -36,8 +36,13 @@ void SnesDs_VideoHwInit(int crop_top);
 void SnesDs_VideoHwSetSplitCrop(int top, int lower);
 // With -DSNESDS_3D_LAYER=1: show the DS 3D engine output on DS BG0 in place of SNES BG1
 // in modes 1 and 2, at the DS priority of BG1's low (0) or high (1) half; -1 turns it
-// off. The game owns the 3D engine (power, geometry, swaps). Defined only with the option.
+// off. The game owns the 3D engine (power, geometry). Defined only with the option.
 void SnesDs_VideoHwSet3dLayer(int bg1_half);
+// With the option: queue a glFlush(flush_mode) for the next published frame, so the
+// 3D swap and that frame's other layers reach the screen at the same VBlank. Issue a
+// still queued swap at once (before sending the next scene's geometry) with Issue.
+void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode);
+void SnesDs_VideoHwIssue3dSwap(void);
 void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int bg3_hud_top,
                                bool bg2_fixed, int (*sprite_crop)(uint16_t, uint16_t));
 void SnesDs_VideoHwBeginScanout(void);  // before RtlGameDrawPpuFrame: skip pixel work

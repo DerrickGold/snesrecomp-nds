@@ -1969,6 +1969,7 @@ typedef struct {
     uint8_t bg[3][2];   // DS priority per SNES layer, [layer][high]
     uint8_t obj[4];     // DS priority per SNES OBJ priority
     int8_t low_layer[2];  // SNES layers with low halves on DS BG2 and BG3, -1 = unused
+    int8_t layer3d;     // DS priority of a 3D layer placed in the order, -1 = none
 } Layering;
 
 static Layering s_layering;
@@ -1981,12 +1982,19 @@ static int LowBg(const Layering *layers, int layer)
 }
 
 static Layering AssignLayering(bool mode2, bool bg3prio, const bool present[3][2], const bool obj_present[4],
-                               bool allow_split, bool allow_two_splits, bool record_stats)
+                               bool allow_split, bool allow_two_splits, bool record_stats, bool keep_bg1_low)
 {
-    enum { kObj = 4 };
+    enum { kLayer3d = 3, kObj = 4 };
     typedef struct { int8_t layer, high; } Slot;  // layer kObj+p = OBJ priority p
-    Slot order[11];
+    Slot order[12];
     int n = 0;
+    // keep_bg1_low (SNESDS_3D_LAYER): the 3D layer takes DS BG0 and its own slot just
+    // behind BG1's low half. That half (what the game draws into the picture besides
+    // the 3D scene) moves to DS BG3 or BG2, in front of the 3D output. The slot sits
+    // between BG2's halves, so a two-half BG2 needs the second split; without it,
+    // the 3D layer keeps BG1's level in front of that half.
+    keep_bg1_low = keep_bg1_low && allow_split && present[0][0] &&
+                   (allow_two_splits || !present[1][0] || !present[1][1]);
 #if SNESDS_VIDEO_MODE2 || SNESDS_VIDEO_MODE3
     if (mode2) {
         // Modes 2 and 3: each OBJ priority sits immediately above its matching
@@ -1994,6 +2002,7 @@ static Layering AssignLayering(bool mode2, bool bg3prio, const bool present[3][2
         for (int i = 0; i < 4; ++i) {
             order[n++] = (Slot){kObj + 3 - i, 0};
             order[n++] = (Slot){i & 1, i < 2};
+            if (keep_bg1_low && i == 2) order[n++] = (Slot){kLayer3d, 0};
         }
     } else
 #endif
@@ -2002,25 +2011,29 @@ static Layering AssignLayering(bool mode2, bool bg3prio, const bool present[3][2
         order[n++] = (Slot){kObj + 3, 0};
         order[n++] = (Slot){0, 1}; order[n++] = (Slot){1, 1};
         order[n++] = (Slot){kObj + 2, 0};
-        order[n++] = (Slot){0, 0}; order[n++] = (Slot){1, 0};
+        order[n++] = (Slot){0, 0};
+        if (keep_bg1_low) order[n++] = (Slot){kLayer3d, 0};
+        order[n++] = (Slot){1, 0};
         order[n++] = (Slot){kObj + 1, 0};
         if (!bg3prio) order[n++] = (Slot){2, 1};
         order[n++] = (Slot){kObj + 0, 0};
         order[n++] = (Slot){2, 0};
     }
 
-    bool on[11];
+    bool on[12];
     int pos[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
     for (int i = 0; i < n; i++) {
         const Slot o = order[i];
-        on[i] = o.layer >= kObj ? obj_present[o.layer - kObj] : present[o.layer][o.high];
-        if (o.layer < kObj) pos[o.layer][o.high] = i;
+        on[i] = o.layer == kLayer3d || (o.layer >= kObj ? obj_present[o.layer - kObj] : present[o.layer][o.high]);
+        if (o.layer < kLayer3d) pos[o.layer][o.high] = i;
     }
     // A layer needs splitting if something present sits between its two halves.
-    Layering L = {.low_layer = {-1, -1}};
+    Layering L = {.low_layer = {-1, -1}, .layer3d = -1};
+    if (keep_bg1_low) L.low_layer[1] = 0;
     int merge_drop[3] = {-1, -1, -1};  // for unsplit two-half layers: the half not placed
     for (int l = 0; l < 3; l++) {
         if (!present[l][0] || !present[l][1]) continue;
+        if (keep_bg1_low && l == 0) continue;  // already split for the 3D layer
         const int a = pos[l][1], b = pos[l][0];
         bool between = false;
         for (int i = a + 1; i < b; i++) between |= on[i];
@@ -2045,12 +2058,18 @@ static Layering AssignLayering(bool mode2, bool bg3prio, const bool present[3][2
             L.obj[o.layer - kObj] = (uint8_t)(level > 3 ? 3 : level);
             continue;
         }
-        if (merge_drop[o.layer] == o.high) continue;
-        const int low = LowBg(&L, o.layer);
-        const int index = !o.high && low >= 0 ? low : o.layer;
+        if (o.layer < kLayer3d && merge_drop[o.layer] == o.high) continue;
+        const int low = o.layer < kLayer3d ? LowBg(&L, o.layer) : -1;
+        const int index = o.layer == kLayer3d ? 0 : !o.high && low >= 0 ? low : o.layer;
         if (index < max_index) { level++; max_index = -1; }
         if (record_stats && level > 3) g_snesds_video_hw_stats.priority_clamps++;
         const uint8_t ds = (uint8_t)(level > 3 ? 3 : level);
+        if (o.layer == kLayer3d) {
+            L.layer3d = (int8_t)ds;
+            if (index > max_index) max_index = index;
+            bg_here = true;
+            continue;
+        }
         L.bg[o.layer][o.high] = ds;
         if (merge_drop[o.layer] == 0) L.bg[o.layer][0] = ds;  // the merged low half
         if (index > max_index) max_index = index;
@@ -2248,11 +2267,30 @@ void SnesDs_VideoHwInit(int crop_top)
 
 #if SNESDS_3D_LAYER
 static int8_t s_3d_layer = -1;  // BG1 half whose DS priority the 3D layer takes, -1 = off
+static bool s_3d_swap_queued;    // a 3D buffer swap waits for the next published frame
+static uint32_t s_3d_swap_mode;  // its glFlush argument
 
 void SnesDs_VideoHwSet3dLayer(int bg1_half)
 {
     s_3d_layer = (int8_t)(bg1_half < 0 ? -1 : bg1_half > 0);
 }
+
+void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode)
+{
+    s_3d_swap_mode = flush_mode;
+    s_3d_swap_queued = true;
+}
+
+void SnesDs_VideoHwIssue3dSwap(void)
+{
+    if (!s_3d_swap_queued) return;
+    s_3d_swap_queued = false;
+    glFlush(s_3d_swap_mode);
+}
+// The 3D layer at BG1's low half: that half's tiles stay visible in front of it.
+#define KEEP_BG1_LOW(regs) (s_3d_layer == 0 && (PPU_mode(regs) == 1 || PPU_mode(regs) == 2))
+#else
+#define KEEP_BG1_LOW(regs) false
 #endif
 
 void SnesDs_VideoHwSetSplitCrop(int top, int lower)
@@ -3367,7 +3405,7 @@ void SnesDs_VideoHwPrepare(void)
     const FrameRegs *mode1 = src[0] ? src[0] : src[1] ? src[1] : src[2] ? src[2] : &t->regs[0];
     const bool mode2_order = TwoLayerMode(PPU_mode(mode1)) && !src[2];
     s_layering = AssignLayering(mode2_order, PPU_bg3priority(mode1), present, obj_present, !m7,
-                                !m7 && !src[2] && !subscreen_bg3, true);
+                                !m7 && !src[2] && !subscreen_bg3, true, KEEP_BG1_LOW(mode1));
     const Layering *L = &s_layering;
     const int split = L->low_layer[1];
     const bool sub_bg2 = !t->changes && !m7 && src[0] && split < 0 &&
@@ -3397,10 +3435,11 @@ void SnesDs_VideoHwPrepare(void)
     if (!gpu) s_gpu_texture_valid = false;
 #endif
 #if SNESDS_3D_LAYER
-    // The game's 3D output replaces SNES BG1 on DS BG0. Use the requested half's DS
-    // level, or the other half's when the requested one has no tiles this frame.
+    // The game's 3D output replaces SNES BG1 on DS BG0. Use its own slot behind BG1's
+    // low half when AssignLayering placed one, else the requested half's DS level, or
+    // the other half's when the requested one has no tiles this frame.
     const int half3d = s_3d_layer >= 0 && !gpu && !m7 ? s_3d_layer : -1;
-    const unsigned priority3d = half3d < 0 ? 0u
+    const unsigned priority3d = half3d < 0 ? 0u : L->layer3d >= 0 ? (unsigned)L->layer3d
         : L->bg[0][present[0][half3d] || !present[0][!half3d] ? half3d : !half3d];
     if (half3d >= 0)
         for (int k = 0; k < kRasterRows; k++) t->scroll[k][0] = 0;
@@ -3548,7 +3587,7 @@ void SnesDs_VideoHwPrepare(void)
         memcpy(low_present, present, sizeof low_present);
         low_present[1][1] = false;
         const Layering low = AssignLayering(false, PPU_bg3priority(mode1), low_present,
-                                            obj_present, true, false, false);
+                                            obj_present, true, false, false, KEEP_BG1_LOW(mode1));
         if (memcmp(low.low_layer, L->low_layer, sizeof L->low_layer) == 0 &&
             memcmp(low.obj, L->obj, sizeof L->obj) == 0 &&
             memcmp(low.bg[0], L->bg[0], sizeof L->bg[0]) == 0 &&
@@ -3959,13 +3998,20 @@ void SnesDs_VideoHwPrepare(void)
         FlushUpdates(plan, s_obj_tile_stage[half]);
     }
     s_regs_valid = false;
-#ifdef SNESDS_GPU_COMPOSITE
+#if defined(SNESDS_GPU_COMPOSITE) || SNESDS_3D_LAYER
     const int irq = enterCriticalSection();
+#endif
+#ifdef SNESDS_GPU_COMPOSITE
     s_gpu_back = gpu;
     if (gpu) glFlush(0);
 #endif
+#if SNESDS_3D_LAYER
+    // The 3D engine swaps at the first VBlank after this command, the one that
+    // commits this frame: the 3D picture and the other layers change together.
+    SnesDs_VideoHwIssue3dSwap();
+#endif
     s_pending = true;
-#ifdef SNESDS_GPU_COMPOSITE
+#if defined(SNESDS_GPU_COMPOSITE) || SNESDS_3D_LAYER
     leaveCriticalSection(irq);
 #endif
 #ifdef SNESDS_FRAMETIME
