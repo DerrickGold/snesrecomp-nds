@@ -24,6 +24,7 @@ var commands = []command{
 	{"code-pages", "plan|split|link|index [flags]", codePages},
 	{"fit", "--report FILE --lib ARCHIVE --map FILE --output PLAN [--partition PLAN] [--heap BYTES] [--packed-plan FILE [--packed-check N]] | --final-map FILE [--elf ELF]", fit},
 	{"code-layout", "install|measure [flags]", codeLayout},
+	{"hold-layout", "--reference MAP --map MAP --output ORDER [--code-way BYTES] [--data-way BYTES]", holdLayout},
 	{"arm-elf", "ELF [--no-relocs]", elfReport},
 	{"pack-ir", "SOURCE ASSETS [--hot-records FILE] [--manifest FILE] [--resident-image | --direct-hot]", packIR},
 	{"pack-pages", "PAGES OUTPUT", packPages},

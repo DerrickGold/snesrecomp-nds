@@ -78,7 +78,8 @@ case " $* " in
   *" -Wl,--emit-relocs,--noinhibit-exec "*) echo trial >> trace; exit "${FAIL_TRIAL:-0}" ;;
   *--noinhibit-exec*|*--emit-relocs*) exit 3 ;;
   *" -Wl,--warn-unresolved-symbols "*) echo unresolved >> trace ;;
-  *" placed.o "*) echo final >> trace; exit "${FAIL_LINK:-0}" ;;
+  *" placed.o "*" -Wl,--section-ordering-file=build/game/hold.ld "*) echo held >> trace; exit "${FAIL_HELD:-0}" ;;
+  *" placed.o "*) echo final >> trace; : > build/game/game.map; exit "${FAIL_LINK:-0}" ;;
   *" seed.o "*) echo legacy >> trace ;;
   *) exit 4 ;;
 esac
@@ -87,6 +88,11 @@ esac
 case "$1:$2" in
   itcm-objects:seed.txt) echo seed.o ;;
   itcm-objects:build/game/itcm.txt) echo placed.o ;;
+  hold-layout:--reference)
+    [ "$#" -eq 7 ] && [ "$3:$4:$5:$6:$7" = "$SNESDS_LAYOUT_REFERENCE:--map:build/game/game.map:--output:build/game/hold.ld" ] || exit 5
+    echo hold >> trace
+    echo '[]'
+    exit "${FAIL_HOLD:-0}" ;;
   fit:--final-map)
     [ "$#" -eq 5 ] && [ "$3" = build/game/game.map ] && [ "$4:$5" = --elf:build/game/game.elf ] || exit 5
     echo final-map >> trace
@@ -253,6 +259,9 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 		{"failed plan", "FAIL_PLAN=1", plan, false},
 		{"failed check", "FAIL_CHECK=1", check, false},
 		{"failed strict link", "FAIL_LINK=1", check + "final\n", false},
+		{"held layout", "SNESDS_LAYOUT_REFERENCE=ref.map", check + "final\nhold\nheld\nfinal-map\n", true},
+		{"failed hold plan", "SNESDS_LAYOUT_REFERENCE=ref.map FAIL_HOLD=1", check + "final\nhold\n", false},
+		{"failed held link", "SNESDS_LAYOUT_REFERENCE=ref.map FAIL_HELD=1", check + "final\nhold\nheld\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := arm9TestCommand(t, "report file.json", "-c", script)

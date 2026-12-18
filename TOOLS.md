@@ -224,6 +224,36 @@ verification, and its check can suggest another smaller count. Drivers
 can stop at any point and use the unsplit core. These
 options require list placement and cannot move source attributes.
 
+### Holding a layout for measurements
+
+The ARM946E-S caches select a line by address modulo the way size: 2 KiB
+for instructions, 1 KiB for data. A small change moves everything linked
+after it, and the moved layout can cost more time than the change saves.
+To measure the change alone, keep the rest where an earlier link had it:
+
+```sh
+SNESDS_LAYOUT_REFERENCE=build/measure/control.map make ...
+```
+
+`build_arm9.sh` links as usual, then runs `snesds hold-layout` on the map
+of that link and relinks with
+`-Wl,--section-ordering-file=build/game/hold.ld`. The ordering file puts
+every input section of `.text`, `.rodata`, `.data` and `.bss` that has the
+same file and name in both maps first, in the reference's order. Before
+each one, fill moves the location to its reference address modulo the way.
+A section that changed size keeps its start. Fill takes up what shrank or
+was removed, and a section that grew pushes the next one into the next
+way. New sections follow in the linker's order. Sections that appear twice
+in one map, linker stubs and merged strings and constants are not held.
+`build/game/hold.json` counts held sections and bytes, and the changed,
+removed, new and ambiguous sections. `build/game/game.plain.map` keeps the
+ordinary layout.
+
+The fill costs heap, and `fit --final-map` checks the held image like any
+other. The reference must be a final map of the same port with the same
+linker scripts and ITCM objects. The mode keeps a layout. It does not
+look for a better one.
+
 ### Custom links and overlays
 
 **Ports managing their own links or overlays** can call the planner directly.
@@ -300,6 +330,7 @@ and writes `build/game/snesds.nds`.
 | `compare --summary FILE`, `compare --arm7 FILE`, `compare REFERENCE DEVICE` | Summarize the last complete timing capture, report ARM7 contention or compare two runs. See the [timing guide](diagnostics/README.md). |
 | `compare --video FILE [DEVICE]`, `compare --scan FILE` | Summarize or compare [video transfers](diagnostics/README.md#video-transfers) by load and span size, or export [captured affine rows](diagnostics/README.md#affine-scanout) with error locations and map changes. |
 | `coverage-report [--core-lib ARCHIVE]... ELF MAP GEN_DIR NAME=FILE.cov...` | Attribute [main RAM coverage](#measure-code-coverage) to linked functions, by object and replay. |
+| `hold-layout --reference MAP --map MAP --output ORDER [--code-way BYTES] [--data-way BYTES]` | Write a section ordering file that [holds a reference layout](#holding-a-layout-for-measurements). |
 | `profile-report ELF DUMP [N]` | Resolve sampled ARM9 PCs and optional destination addresses. The default is the top 30. |
 | `rom-census-report DIR [NAME...]` | Read `NAME.rw` ROM watch traces, measure working sets and estimate page loads for a 1 MiB ROM. Omitting names selects all traces in the directory. |
 

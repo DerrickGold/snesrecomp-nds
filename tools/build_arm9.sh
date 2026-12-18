@@ -13,6 +13,8 @@
 #                     Plan ITCM from a trial link using SNESDS_ITCM_LIST as the seed.
 # fit_arm9.sh uses --fit-packed-plan and --fit-packed-check=N to stop
 # before publication only when it needs to regenerate the core.
+# SNESDS_LAYOUT_REFERENCE optional: map of an earlier final link. Relink so that
+#                     unchanged sections keep its cache positions (snesds hold-layout).
 # Test options: SNESDS_CFLAGS (both halves), SNESDS_LDFLAGS, SNESDS_NO_ITCM=1,
 # SNESDS_ROM_SHADOW=1 or SNESDS_ROM_PAGING=1 (build the core with the same option).
 # snes-ds is compiled with only the runtime, snesds/ and libnds on its include path, so a game
@@ -160,6 +162,14 @@ if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
 fi
 rc=0
 link_arm9 build/game/game >build/game/link.log 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && [ -n "${SNESDS_LAYOUT_REFERENCE:-}" ]; then
+  # Opt-in, for measurements: relink with the sections this link shares
+  # with the reference map at their reference cache positions.
+  sh "$S/tools/snesds" hold-layout --reference "$SNESDS_LAYOUT_REFERENCE" --map build/game/game.map \
+    --output build/game/hold.ld >build/game/hold.json
+  mv build/game/game.map build/game/game.plain.map
+  link_arm9 build/game/game -Wl,--section-ordering-file=build/game/hold.ld >>build/game/link.log 2>&1 || rc=$?
+fi
 grep -oE "undefined reference to \`[^']+'" build/game/link.log | sed "s/undefined reference to \`//;s/'$//" | sort -u > build/game/unresolved.txt
 echo "link rc=$rc, unresolved symbols: $(wc -l < build/game/unresolved.txt)"
 [ -f build/game/game.elf ] && arm-none-eabi-size build/game/game.elf
