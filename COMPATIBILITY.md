@@ -18,11 +18,11 @@ The [hardware renderer](arm9/video_hw.c) captures SNES scanline state and transl
 | Feature | Status | Behavior and limits |
 | --- | --- | --- |
 | 256 × 192 display | Supported | `crop_top` selects 192 lines of the 224-line scene. The adapter can give the world, HUD and sprites different crop origins through [`SnesDsGame`](include/snesds.h). |
-| Mode 0 | Partial | Enable `-DSNESDS_VIDEO_MODE0=1`. Up to three 2 bpp layers can appear when the frame has no visible Mode 1 or Mode 2 layers. Each gets one priority. A fourth layer is dropped. |
+| Mode 0 | Partial | Enable `-DSNESDS_VIDEO_MODE0=1`. Up to three 2 bpp layers can appear when the frame has no visible Mode 1, 2 or 3 layers. Each gets one priority. A fourth layer is dropped. |
 | Mode 1 tilemaps and scrolling | Supported | BG1 and BG2 use 4 bpp, BG3 uses 2 bpp. The renderer converts dirty tiles and handles 32- and 64-tile map dimensions, flips and per-line scroll. |
 | Mode 1 priority and layer changes | Partial | Spare backgrounds can split high and low priority tiles. Both 4 bpp layers can split if BG3 and competing effects leave enough space. Other combinations can merge priorities. A separate BG2-only band can change tile and map sources. |
 | Mode 2 | Partial | Enable `-DSNESDS_VIDEO_MODE2=1` for two 4 bpp layers, OBJ priorities and uniform scroll overrides from the BG3 offset table. See [renderer limits](PORTING.md#opt-in-tiled-renderer-features). |
-| Mode 3 | Unsupported | No hardware mapping for its 8 bpp and 4 bpp text layers. |
+| Mode 3 | Partial | Enable `-DSNESDS_VIDEO_MODE3=1`. BG1 becomes a 256-color layer that indexes CGRAM directly, and BG2 keeps the 4 bpp path. Both handle dirty tiles, 32- and 64-tile maps, flips, scroll and the OBJ priority order. A frame with an 8 bpp BG1 shows no BG3. Direct color and 16 × 16 tiles are unsupported. See [renderer limits](PORTING.md#opt-in-tiled-renderer-features). |
 | Mode 4 | Unsupported | No hardware translation for this offset-per-tile mode. |
 | Modes 5 and 6 | Unsupported | No high-resolution background path. |
 | Mode 7 affine BG1 | Supported | The renderer de-interleaves the tilemap and pixels, tracks per-line origins and transforms, and handles flips, wrap and transparent edges. |
@@ -38,8 +38,8 @@ The [hardware renderer](arm9/video_hw.c) captures SNES scanline state and transl
 | Mid-frame OAM replacement | Partial | `-DSNESDS_OBJ_TABLES=2` captures a second table. A sprite crossing the boundary appears whole. `split_top` and `split_lower` can select two 96-line bands on one screen. |
 | DMA, HDMA and line IRQs | Supported | The runtime runs scanout and the game's handlers. Eligible DMA transfers have bulk paths. Remaining transfers use normal bus accesses. |
 | Raster effects and mixed modes | Partial | HBlank tables drive selected scroll, affine, layer and window changes. A Mode 7 area can share a frame with Mode 1. Arbitrary mid-line writes and palette changes are outside the general mapping. |
-| Layer and color windows | Partial | Mode 1 handles selected single-interval masks and color windows. Mode 2 can also combine two layer windows into a shared mask. `-DSNESDS_VIDEO_M7_WINDOW=1` approximates certain fixed-color additions with brightness inside the window. `SNESDS_VIDEO_M7_SPLIT_ADD` can use per-line backdrop addition on eligible mixed Mode 1 and 7 frames. [Renderer options](PORTING.md) |
-| Color math | Partial | Add, half-add, fixed-color palette adjustments and selected subtraction effects depend on the available layers and palettes. Multiple overlapping blend operations, sprite math and rounding can differ. |
+| Layer and color windows | Partial | Mode 1 handles selected single-interval masks and color windows. Modes 2 and 3 can also combine two layer windows into a shared mask. `-DSNESDS_VIDEO_M7_WINDOW=1` approximates certain fixed-color additions with brightness inside the window. `SNESDS_VIDEO_M7_SPLIT_ADD` can use per-line backdrop addition on eligible mixed Mode 1 and 7 frames. [Renderer options](PORTING.md) |
+| Color math | Partial | Add, half-add, fixed-color palette adjustments and selected subtraction effects depend on the available layers and palettes. Mode 3 also maps fixed-color subtraction of white to a DS brightness decrease. Multiple overlapping blend operations, sprite math and rounding can differ. |
 | Brightness and forced blank | Partial | Master brightness comes from the first displayed line. Forced blank there blacks the frame. Per-line fade levels are unavailable. |
 
 Some hardware runs have shown intermittent distortion during animated Mode 7 transitions. On eligible split frames, `SNESDS_VIDEO_M7_AUTO_STEP` gives the affine unit the next row's displacement in case an origin write arrives late. It cannot correct a late scale or window change. Check a rotating or scaling scene on a physical DS even if the emulator looks stable.

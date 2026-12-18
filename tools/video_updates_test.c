@@ -5,6 +5,7 @@
 #include <string.h>
 
 #define SNESDS_VIDEO_SPARSE_UPDATES 1
+#define SNESDS_VIDEO_MODE3 1
 #include "../arm9/video_updates.h"
 #include "../arm9/video_mode2.h"
 #include "../arm9/video_m7_fill.h"
@@ -367,11 +368,12 @@ static void CheckTiles(void)
     // back the tile must be decoded even with an empty global dirty map.
     assert(PendingTiles(dirty, 0, 4, 0, 1) == 0);
     assert(PendingTiles(dirty, 0, 4, 1, 0) == 1);
-    for (unsigned bpp = 2; bpp <= 4; bpp += 2) {
+    for (unsigned bpp = 2; bpp <= 8; bpp *= 2) {
         for (unsigned i = 0; i < 4096; ++i) {
             unsigned block = sample() & 255;
-            dirty[block & 127] = sample();
-            dirty[(block + 1) & 127] = sample();
+            // Sparse words leave some 8bpp tiles clean.
+            for (unsigned b = 0; b < 4; ++b)
+                dirty[(block + b) & 127] = sample() & sample() & sample();
             uint32_t needed = sample(), synced = sample(), expected = 0;
             for (unsigned tile = 0; tile < 32; ++tile) {
                 uint32_t bit = 1u << tile;
@@ -613,6 +615,6 @@ int main(void)
     CheckTextPages();
     CheckInactivePage();
     CheckMode2();
-    puts("PASS  text page ownership, 4096 planar tiles, Mode 2 offsets and windows, palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions, 4096 text page transitions, 6144 tiled and 1024 affine scroll tables");
+    puts("PASS  text page ownership, 4096 planar tiles, Mode 2 offsets and windows, palette and sprite updates, map spans, 12288 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions, 4096 text page transitions, 6144 tiled and 1024 affine scroll tables");
     return 0;
 }

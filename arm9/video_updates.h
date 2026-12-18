@@ -335,6 +335,21 @@ static inline uint32_t PendingTiles(const uint32_t *dirty, unsigned start, unsig
     uint32_t pending = needed & ~synced;
     const unsigned block = (start >> 8) & 127u;
     if (bpp == 2) return pending | (dirty[block] & needed);
+#if SNESDS_VIDEO_MODE3
+    if (bpp == 8) {
+        // An 8bpp tile spans four bits. Each 256-word block holds eight tiles.
+        for (unsigned quarter = 0; quarter < 4; ++quarter) {
+            uint32_t bits = dirty[(block + quarter) & 127u];
+            if (!bits) continue;
+            bits = (bits | bits >> 1 | bits >> 2 | bits >> 3) & 0x11111111;
+            bits = (bits | bits >> 3) & 0x03030303;
+            bits = (bits | bits >> 6) & 0x000f000f;
+            bits = (bits | bits >> 12) & 0xff;
+            pending |= (bits << (8 * quarter)) & needed;
+        }
+        return pending;
+    }
+#endif
     for (unsigned half = 0; half < 2; ++half) {
         uint32_t bits = dirty[(block + half) & 127u];
         if (!bits) continue;

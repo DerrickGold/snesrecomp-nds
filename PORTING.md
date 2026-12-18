@@ -287,7 +287,7 @@ does not need them compiles the renderer it had.
   layers on DS BG0-2, as 256-colour text layers with extended palettes. A
   racing game's horizon above a Mode 7 floor is the case it was written for.
   The layers reuse the Mode 1 tile areas, so a frame shows Mode 0 layers only
-  when no line shows a Mode 1 or Mode 2 layer, and switching modes reconverts
+  when no line shows a Mode 1, 2 or 3 layer, and switching modes reconverts
   the tiles. Each layer has one DS priority (BG1/BG2 in front of BG3/BG4);
   per-tile priority is ignored. A fourth enabled layer is dropped and counted
   in `g_snesds_video_hw_stats.layer_conflicts`.
@@ -300,6 +300,31 @@ does not need them compiles the renderer it had.
   layers together when they share a rule, the masked region fits in
   two intervals per line, and the layer masks stay fixed across partial
   lines. The first visible Mode 2 layer sets brightness for the frame.
+- `-DSNESDS_VIDEO_MODE3=1` maps Mode 3. BG1's 8 bpp tiles convert into the
+  existing 64 KiB BG3 staging buffer and show as a 256-colour text background
+  at DS char base 7. BG2 keeps the 4 bpp path. A frame with an 8 bpp BG1
+  turns off DS extended palettes, so its pixels index CGRAM directly. That
+  frame shows no BG3 or Mode 0 layer, and a Mode 1 line's BG3 is dropped and
+  counted in `layer_conflicts`. A line whose BG1 depth differs from the
+  converted source hides the layer. When BG1 alternates between two tile
+  bases, each referenced tile is converted again and compared with the staged
+  copy, and only changed words are uploaded. Priorities, windows, subscreen
+  blending and brightness follow Mode 2. Two-window masks also need
+  `SNESDS_VIDEO_MODE2`. Fixed-colour subtraction of white
+  becomes a full DS brightness decrease on the BG and backdrop targets. It
+  requires no halving, no subscreen operand, the same math on every line, and
+  clip or prevent regions that do not depend on an enabled colour window. The
+  capture omits the colour window enables, so the registers at the end of the
+  frame decide this, as they do for mosaic. Subtracting zero is left as the
+  identity. OBJ colour math, other subtracted colours, direct colour,
+  16 × 16 tiles and mosaic are not mapped. Measured in one Super FX port
+  with `SNESDS_VIDEO_SPARSE_UPDATES`, the option added 2,152 bytes of ARM9
+  code, 4 bytes of ITCM code and no buffers. A Mode 3 scene with a
+  double-buffered BG1 took 2.5% longer per game frame than the same scene
+  with its layers missing. A Mode 2 scene kept its pictures and executed
+  0.07% more cycles. The added code also moves later functions in the
+  cache, so time a change like this with a
+  [held layout](TOOLS.md#holding-a-layout-for-measurements).
 - `-DSNESDS_OBJ_TABLES=2` handles a game that rewrites OAM part-way down the
   screen, as a split-screen game does for its lower view. Sprites of the first
   table show above the line where the rewrite took effect and sprites of the
