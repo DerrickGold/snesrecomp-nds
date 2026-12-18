@@ -71,6 +71,28 @@ typedef struct {
 extern SnesDs3dUploadStats g_snesds_3d_upload_stats;
 void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int bg3_hud_top,
                                bool bg2_fixed, int (*sprite_crop)(uint16_t, uint16_t));
+// With -DSNESDS_PRESENT_ON_CHANGE=1 (hardware renderer only, off by default): a scanout
+// whose visible result equals the frame on screen converts and publishes nothing, so the
+// next frame never waits for an upload. Visible means: the captured per-line registers and
+// scroll, CGRAM, the OAM snapshot and changed OBJ tiles, and VRAM changes in the tiles and
+// maps of shown layers. The game asks for a present with RequestPresent for anything the
+// test cannot see (its own drawing outside SNES state). Defined only with the option.
+// SnesDs_Pace (main.c) keeps guest frames at or below 60.0988 per second with it.
+#ifndef SNESDS_PRESENT_ON_CHANGE
+#define SNESDS_PRESENT_ON_CHANGE 0
+#endif
+#if SNESDS_PRESENT_ON_CHANGE && (SNESDS_VIDEO_SW || SNESDS_VIDEO_DUAL_SCREEN)
+#error Present on change needs the single-screen hardware renderer (video_hw.c)
+#endif
+#if SNESDS_PRESENT_ON_CHANGE
+void SnesDs_VideoHwRequestPresent(void);
+typedef struct {
+    uint32_t presented, skipped;  // Prepare calls that published a frame / kept the last one
+    // The first reason found per presented frame.
+    uint32_t first, requested, swap3d, layer3d, raster, capture, cgram, obj, vram;
+} SnesDsPresentStats;
+extern SnesDsPresentStats g_snesds_present_stats;
+#endif
 void SnesDs_VideoHwBeginScanout(void);  // before RtlGameDrawPpuFrame: skip pixel work
 void SnesDs_VideoHwPrepare(void);  // read the SNES PPU, convert into staging + VRAM tiles
 void SnesDs_VideoHwCommit(void);   // no-op: the vblank IRQ uploads prepared frames

@@ -534,6 +534,62 @@ cache into main RAM at the expense of ROM cache pages.
 The geometry engine's time counts against the ARM9 frame; measure a
 flight with it (`Measuring optimizations`).
 
+### Present on change
+
+A game that updates its picture less often than every SNES frame (a
+15-20 fps 3D game, for example) can pass `-DSNESDS_PRESENT_ON_CHANGE=1`
+in `SNESDS_CFLAGS`. It needs the single-screen tiled renderer
+(`video_hw.c`, not the GPU or raster compositors). It is off by default;
+builds without it preprocess to the same code.
+
+Every SNES frame still runs its scanout capture. `SnesDs_VideoHwPrepare`
+then compares what the DS would show with the frame already on screen. If
+nothing differs it converts nothing and publishes nothing, so the next
+frame's `SnesDs_VideoHwBeginScanout` does not wait for a VBlank upload. A
+frame is published when any of these changed:
+
+- the per-line capture of the shown lines: registers, scroll, Mode 7 rows,
+  which lines repeat, and the viewport (crop, HUD rows, split point);
+- CGRAM content (rewrites of the same colours do not count);
+- the OAM snapshot, or OBJ tiles the snapshot converted;
+- VRAM that a shown line can reach: a dirty map block of a shown layer, or
+  a dirty tile the last conversion found referenced from that map (without
+  `SNESDS_VIDEO_SPARSE_UPDATES`, any dirty block in the layer's tile range);
+  Mode 7, Mode 0 and other modes count any VRAM write;
+- the 3D layer: a queued swap or `SnesDs_VideoHwSet3dLayer`;
+- OBJ raster bands or a raster BG2 projection: every frame publishes;
+- `SnesDs_VideoHwRequestPresent()`: the game's own reason, for example the
+  3D scene it draws itself.
+
+VRAM dirty bits are cleared only by a conversion, so writes in a skipped
+frame are converted by the next published one; nothing needs replaying.
+When the 3D layer covers all of BG1 (neither half shown on another DS BG,
+no subscreen), BG1-only VRAM writes do not publish; they are converted
+when something else publishes, and the 3D layer turning off always
+publishes. A game that keeps BG1's low half in front of its scene never
+takes this path.
+
+Without the wait for every frame's upload, a light scene could run guest
+frames faster than the SNES. The same option turns on `SNESDS_PACE`: the
+main loop starts guest frame n no earlier than n SNES frames (357,366
+master clocks, 60.0988 Hz) after the first, waiting on ARM9 timer 2. A late
+frame keeps the schedule so uneven frames average out, but by at most
+`SNESDS_PACE_SLACK` frames (default 4); further behind, the schedule
+restarts from that frame, so the game never runs faster to catch up.
+Waits count toward `g_snesds_idle_ticks`.
+
+`g_snesds_present_stats` counts published (`presented`) and kept
+(`skipped`) frames and, per published frame, the first reason found.
+`g_snesds_pace` counts frames, waits, ticks waited (523,656 Hz) and
+schedule restarts. Both are readable with the headless runner's `--dump`.
+
+Measured on a Super FX port with the 3D layer (225 updates of 4 SNES
+frames, timed 4 MiB interpreter): 229 of 898 frames published, the
+225 pictures unchanged, the window 2.86 s shorter (19.67 to 16.81 s).
+The check costs about 0.23 s of that window; the option uses 2,880
+bytes of heap. Every frame still runs its scanout capture, which the
+game's raster interrupts and HDMA need.
+
 ## 4. Fit and validate retail memory
 
 - Measure ARM9 text, read-only data, static data, peak heap, stacks, and

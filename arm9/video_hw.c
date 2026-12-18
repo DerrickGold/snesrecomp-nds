@@ -103,6 +103,10 @@
 
 #if !SNESDS_VIDEO_DUAL_SCREEN
 
+#if SNESDS_PRESENT_ON_CHANGE && (SNESDS_VIDEO_SW || defined(SNESDS_GPU_COMPOSITE) || defined(SNESDS_RASTER_COMPOSITE))
+#error Present on change needs the tiled hardware renderer
+#endif
+
 #if SNESDS_ARM7_PCM_VRAM && (defined(SNESDS_GPU_COMPOSITE) || defined(SNESDS_RASTER_COMPOSITE))
 #error The composite renderers use VRAM D, which stock-RAM builds give to the ARM7
 #endif
@@ -2444,6 +2448,189 @@ void SnesDs_VideoHwIssue3dSwap(void)
 #define KEEP_BG1_LOW(regs) false
 #endif
 
+#if SNESDS_PRESENT_ON_CHANGE
+// Present on change. Prepare first compares what this scanout would show with the frame
+// on screen. If nothing visible differs it converts nothing and leaves s_pending clear, so
+// the next BeginScanout does not wait. Nothing is lost: VRAM dirty bits are cleared only by
+// a conversion, so a skipped frame's writes are converted at the next present.
+SnesDsPresentStats g_snesds_present_stats;
+static bool s_present_request;     // the game asked for the next frame to be published
+static uint64_t s_capture_fp, s_shown_fp;  // per-line capture of this / the shown frame
+static uint32_t s_seen_cgram_gen;  // CGRAM write count when CGRAM last equalled the shown copy
+static uint16_t s_shown_cgram[256], s_shown_oam[256];
+static uint8_t s_shown_high[32];
+#if SNESDS_3D_LAYER
+static int8_t s_shown_3d_layer = -2;
+// BG1 is entirely under the 3D layer in the shown frame (no half of it on another DS BG).
+static bool s_shown_bg1_hidden;
+#endif
+
+void SnesDs_VideoHwRequestPresent(void)
+{
+    s_present_request = true;
+}
+
+static inline uint64_t FingerprintWords(uint64_t h, const void *data, size_t bytes)
+{
+    const uint8_t *p = data;
+    for (size_t i = 0; i + 4 <= bytes; i += 4) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        h = (h ^ w) * UINT64_C(0x100000001b3);  // FNV-1a, a word at a time
+    }
+    return h;
+}
+
+// Everything the per-line capture recorded for the DS lines: which lines repeat, and the
+// registers, scroll and Mode 7 rows of the others, plus the viewport that shaped them.
+static uint64_t CaptureFingerprint(const LineTables *t)
+{
+    const int32_t view[8] = {kCropTop, s_bg3_crop_top, s_bg3_hud_rows, s_bg3_hud_top, s_bg2_fixed,
+                             s_bands, (int32_t)(uintptr_t)s_sprite_crop, 0};
+    uint64_t h = FingerprintWords(UINT64_C(0xcbf29ce484222325), view, sizeof view);
+    h = FingerprintWords(h, t->src, sizeof t->src);
+    for (int k = 0; k < kLines; k++) {
+        const FrameRegs *r = &t->regs[t->src[k]];
+        if (PPU_mode(r) == 7) h = FingerprintWords(h, &t->affine[k][kM7TrackWord], 4 * sizeof(uint32_t));
+        if (t->src[k] != k) continue;
+        h = FingerprintWords(h, r, sizeof *r);
+        const int scrolls = SNESDS_VIDEO_MODE0 && PPU_mode(r) == 0 ? 4 : 3;
+        h = FingerprintWords(h, t->scroll[k], (size_t)scrolls * sizeof t->scroll[k][0]);
+    }
+    return h;
+}
+
+// Any dirty chunk in [word, word + words), wrapping at 32K words.
+static bool RangeDirty(uint32_t word, uint32_t words)
+{
+    for (uint32_t w = 0; w < words; w += 256)
+        if (BlockDirty(word + w)) return true;
+    return false;
+}
+
+// A changed map entry, or a changed tile the map can reach, of layer l as r shows it.
+static bool LayerVramDirty(const FrameRegs *r, int l, int bpp)
+{
+    const MapGeom g = LayerGeom(r, l);
+    if (MapDirty(&g)) return true;
+    const uint32_t base = PPU_bgTileAdr(r, l);
+#if SNESDS_VIDEO_SPARSE_UPDATES
+    // The last conversion scanned this map, which has not changed since: only the tiles
+    // it references (a superset, including the empty tile) can show.
+    const LayerScan *sc = &s_scan[l];
+    if (sc->key == (g.map_word | (uint32_t)g.blocks << 16 | 1u << 31) && !PPU_bigTiles(r, l) &&
+        s_bg_win[l].bpp == bpp && s_bg_win[l].base_word == base) {
+        for (unsigned group = 0; group < 32; ++group)
+            if (PendingTiles(g_sr_ppu_vram_dirty, base + group * (unsigned)bpp * 128u, (unsigned)bpp,
+                             sc->referenced[group], sc->referenced[group]))
+                return true;
+        return false;
+    }
+#endif
+    return RangeDirty(base, 1024u * (uint32_t)bpp * 4u);
+}
+
+// VRAM writes since the last present that a DS line of this frame can show.
+static bool VisibleVramDirty(const LineTables *t)
+{
+    uint32_t any = 0;
+    for (int i = 0; i < 128; i++) any |= g_sr_ppu_vram_dirty[i];
+    if (!any) return false;
+    uint32_t checked[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    for (int k = 0; k < kLines; k++) {
+        if (t->src[k] != k) continue;
+        const FrameRegs *r = &t->regs[k];
+        const unsigned on = (r->screenEnabled[0] | r->screenEnabled[1]) & 0x0fu;
+        if (PPU_forcedBlank(r) || !on) continue;
+        const int mode = PPU_mode(r);
+        if (mode == 7) {
+            if (RangeDirty(0, 0x4000)) return true;  // the interleaved map and tiles
+            continue;
+        }
+        if (mode != 1 && !TwoLayerMode(mode)) return true;  // Mode 0 and others: any write
+        for (int l = 0; l < (mode == 1 ? 3 : 2); ++l) {
+            if (!(on & (1u << l))) continue;
+#if SNESDS_3D_LAYER
+            if (l == 0 && s_shown_bg1_hidden && (mode == 1 || mode == 2)) continue;
+#endif
+            const int bpp = LayerBpp(mode, l);
+            const uint32_t key = (uint32_t)r->bgXsc[l] | (uint32_t)PPU_bgTileAdr(r, l) << 8 |
+                                 (uint32_t)bpp << 24 | (PPU_bigTiles(r, l) ? 1u << 30 : 0u);
+            if (key == checked[l]) continue;
+            checked[l] = key;
+            if (LayerVramDirty(r, l, bpp)) return true;
+        }
+    }
+    return false;
+}
+
+static bool CgramChanged(const Ppu *ppu)
+{
+    if (g_sr_ppu_cgram_gen == s_seen_cgram_gen) return false;
+    if (memcmp(ppu->cgram, s_shown_cgram, sizeof s_shown_cgram)) return true;
+    s_seen_cgram_gen = g_sr_ppu_cgram_gen;  // rewritten with the same colours
+    return false;
+}
+
+// Sprites, when a line of this frame shows them. The scanout snapshots OAM for main-screen
+// sprites only: sprites on the subscreen alone always publish.
+static bool SpritesChanged(const LineTables *t)
+{
+    if (!s_obj_snapped) {
+        for (int k = 0; k < kLines; k++)
+            if (t->src[k] == k && !PPU_forcedBlank(&t->regs[k]) && (t->regs[k].screenEnabled[1] & 0x10))
+                return true;
+        return false;
+    }
+#if SNESDS_OBJ_TABLES > 1
+    if (s_obj_split) return true;
+#endif
+    for (int h = 0; h < SNESDS_OBJ_TABLES; h++)
+        if (s_obj_changes[h].rows) return true;  // the snapshot converted tiles
+    for (int w = 0; w < kObjWindows; w++)
+        for (int b = 0; b < 16; b++)
+            if (s_obj_prior[w][b]) return true;  // VRAM writes it moved out of the dirty bits
+    return memcmp(s_oam_snap, s_shown_oam, sizeof s_oam_snap) != 0 ||
+           memcmp(s_high_snap, s_shown_high, sizeof s_high_snap) != 0;
+}
+
+static bool PresentNeeded(const Ppu *ppu, const LineTables *t)
+{
+    SnesDsPresentStats *ps = &g_snesds_present_stats;
+    s_capture_fp = CaptureFingerprint(t);
+    if (!s_front) { ++ps->first; return true; }
+    if (s_present_request) { ++ps->requested; return true; }
+#if SNESDS_3D_LAYER
+    if (s_3d_swap_queued) { ++ps->swap3d; return true; }
+    if (s_3d_layer != s_shown_3d_layer) { ++ps->layer3d; return true; }
+#endif
+#if SNESDS_OBJ_TABLES > 1
+    if (s_bands || s_bands_next) { ++ps->raster; return true; }
+#endif
+    if (s_bg2_raster) { ++ps->raster; return true; }
+    if (s_capture_fp != s_shown_fp) { ++ps->capture; return true; }
+    if (CgramChanged(ppu)) { ++ps->cgram; return true; }
+    if (SpritesChanged(t)) { ++ps->obj; return true; }
+    if (VisibleVramDirty(t)) { ++ps->vram; return true; }
+    return false;
+}
+
+// Called with the frame Prepare is about to publish.
+static void RecordPresent(const Ppu *ppu)
+{
+    s_shown_fp = s_capture_fp;
+    s_present_request = false;
+    memcpy(s_shown_cgram, ppu->cgram, sizeof s_shown_cgram);
+    s_seen_cgram_gen = g_sr_ppu_cgram_gen;
+    memcpy(s_shown_oam, s_oam_snap, sizeof s_shown_oam);
+    memcpy(s_shown_high, s_high_snap, sizeof s_shown_high);
+#if SNESDS_3D_LAYER
+    s_shown_3d_layer = s_3d_layer;
+#endif
+    ++g_snesds_present_stats.presented;
+}
+#endif
+
 void SnesDs_VideoHwSetSplitCrop(int top, int lower)
 {
 #if SNESDS_OBJ_TABLES > 1
@@ -3436,6 +3623,16 @@ void SnesDs_VideoHwPrepare(void)
     const Ppu *ppu = g_snes ? g_snes->ppu : NULL;
     if (!ppu || !s_regs_valid) return;  // no scanout this frame: keep the last picture
     LineTables *t = &s_tables[s_back];
+#if SNESDS_PRESENT_ON_CHANGE
+    if (!PresentNeeded(ppu, t)) {
+        // Keep the picture on screen. The scanout's dirty bits, OBJ conversions (none, or
+        // this would present) and back table are taken up by the next present.
+        s_regs_valid = false;
+        s_obj_snapped = false;
+        ++g_snesds_present_stats.skipped;
+        return;
+    }
+#endif
     SnesDsVideoHwStats *st = &g_snesds_video_hw_stats;
     st->frames++;
     if (s_bg2_raster) ProjectScreenBg2(t);
@@ -4149,6 +4346,16 @@ void SnesDs_VideoHwPrepare(void)
         FlushUpdates(plan, s_obj_tile_stage[half]);
     }
     s_regs_valid = false;
+#if SNESDS_PRESENT_ON_CHANGE
+    RecordPresent(ppu);
+#if SNESDS_3D_LAYER
+    // Only a frame whose every shown line puts the 3D layer in BG1's place, with neither
+    // half of BG1 on another DS BG, hides BG1. Its tile and map writes then wait for the
+    // next present for another reason; they stay dirty until converted.
+    s_shown_bg1_hidden = half3d >= 0 && !KEEP_BG1_LOW(mode1) && L->low_layer[0] != 0 &&
+        L->low_layer[1] != 0 && !sub && !sub_bg2 && !(modes_seen & ~6u);
+#endif
+#endif
 #if defined(SNESDS_GPU_COMPOSITE) || SNESDS_3D_LAYER
     const int irq = enterCriticalSection();
 #endif

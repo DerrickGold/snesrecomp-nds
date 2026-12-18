@@ -86,6 +86,66 @@ u32 SnesDs_Clock(void)
     return (u32)hi << 16 | lo;
 }
 
+// Speed cap (-DSNESDS_PACE=1, on by default with SNESDS_PRESENT_ON_CHANGE). Without a wait
+// for every frame's upload, a light scene could run guest frames faster than the SNES.
+// Start guest frame n no earlier than n SNES frames after the first: 357366 master clocks
+// of 21.4772727 MHz each (60.0988 Hz), 8713.25 SnesDs_Clock ticks. A frame that starts late
+// keeps the schedule, so uneven frames average out, but by at most SNESDS_PACE_SLACK frames:
+// further behind, the schedule restarts from now and nothing runs faster to catch up.
+// The wait halts the ARM9 on ARM9 timer 2 (timers 0-1: the clock, 3: test profilers).
+#ifndef SNESDS_PACE
+#define SNESDS_PACE SNESDS_PRESENT_ON_CHANGE
+#endif
+#ifndef SNESDS_PACE_SLACK
+#define SNESDS_PACE_SLACK 4
+#endif
+#if SNESDS_PACE
+// Readable with --dump: waits taken, ticks waited, schedule restarts.
+volatile struct { u32 frames, waits, wait_ticks, restarts; } g_snesds_pace __attribute__((used));
+static volatile bool s_pace_alarm;
+
+static void PaceAlarm(void)
+{
+    TIMER_CR(2) = 0;
+    s_pace_alarm = true;
+}
+
+static void SnesDs_Pace(void)
+{
+    enum { kFrame256 = 2230592, kSlackTicks = SNESDS_PACE_SLACK * 8714 };  // 8713.25 * 256
+    static bool started;
+    static u32 due, fraction;
+    u32 now = SnesDs_Clock();
+    if (!started) {
+        started = true;
+        due = now;
+        irqSet(IRQ_TIMER2, PaceAlarm);
+        irqEnable(IRQ_TIMER2);
+    }
+    int32_t ahead = (int32_t)(due - now);
+    if (ahead > 0) {
+        // Never more than one frame ahead: due moves one frame per call.
+        s_pace_alarm = false;
+        TIMER_CR(2) = 0;
+        TIMER_DATA(2) = (u16)(0x10000u - (u32)(ahead > 0xffff ? 0xffff : ahead));
+        TIMER_CR(2) = TIMER_ENABLE | TIMER_IRQ_REQ | TIMER_DIV_64;
+        // A stale flag only costs another check of s_pace_alarm.
+        while (!s_pace_alarm) swiIntrWait(INTRWAIT_KEEP_FLAGS, IRQ_TIMER2);
+        const u32 waited = SnesDs_Clock() - now;
+        g_snesds_idle_ticks += waited;
+        g_snesds_pace.waits++;
+        g_snesds_pace.wait_ticks += waited;
+    } else if (-ahead > kSlackTicks) {
+        due = now - kSlackTicks;
+        g_snesds_pace.restarts++;
+    }
+    fraction += kFrame256;
+    due += fraction >> 8;
+    fraction &= 255u;
+    g_snesds_pace.frames++;
+}
+#endif
+
 // crt0 sets the heap from the retail RAM size (it ends below 0x02400000). Move it to the
 // free 8 MB in the 32 MB layout before anything allocates (see ds_arm9_32mb.mem).
 extern char *fake_heap_start, *fake_heap_end;
@@ -414,6 +474,9 @@ int SnesDs_Run(const SnesDsGame *game)
 #endif
 #if SNESDS_HW_TRACE
         const u32 start = SnesDs_Clock(), idle = g_snesds_idle_ticks;
+#endif
+#if SNESDS_PACE
+        SnesDs_Pace();
 #endif
         g_snesds_debug.stage = 10;
         { extern uint32_t g_snesds_apu_trace_frame; g_snesds_apu_trace_frame = g_snesds_debug.frames; }
