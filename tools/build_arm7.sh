@@ -28,6 +28,16 @@ case " ${SNESDS_CFLAGS:-} " in
     *" -DSNESDS_M7_CAPTURE=1 "*|*" -DSNESDS_M7_CAPTURE "*)
         SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_M7_CAPTURE=1" ;;
 esac
+# So does a 3D texture bank: the ARM9 keeps bank D as texture slot 0.
+case " ${SNESDS_CFLAGS:-} " in
+    *" -DSNESDS_3D_TEXTURES=1 "*|*" -DSNESDS_3D_TEXTURES "*)
+        SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_3D_TEXTURES=1" ;;
+esac
+# Sample cache counters in the shared header: both sides need the same layout.
+case " ${SNESDS_CFLAGS:-} " in
+    *" -DSNESDS_ARM7_PCM_STATS=1 "*|*" -DSNESDS_ARM7_PCM_STATS "*)
+        SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_ARM7_PCM_STATS=1" ;;
+esac
 mkdir -p $O
 sdk_lib=$BLOCKSDS/libs/libnds/lib
 lib=$sdk_lib

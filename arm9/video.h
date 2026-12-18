@@ -43,6 +43,32 @@ void SnesDs_VideoHwSet3dLayer(int bg1_half);
 // still queued swap at once (before sending the next scene's geometry) with Issue.
 void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode);
 void SnesDs_VideoHwIssue3dSwap(void);
+// With -DSNESDS_3D_TEXTURES=1 as well: bank D is 3D texture slot 0 (128 KiB, texture
+// offset 0 = 0x0000 in TEXIMAGE_PARAM units of 8 bytes) and bank G texture palette slot 0
+// (16 KiB, PLTT_BASE units of 16 bytes for 4/16-colour textures). The ARM7 sample cache
+// keeps only bank C (128 KiB). Targets: 0 texture memory, 1 texture palettes. Offsets and
+// sizes are bytes, multiples of 4. Both start zeroed.
+#define SNESDS_3D_TEXTURE_MEMORY 0
+#define SNESDS_3D_PALETTE_MEMORY 1
+#if SNESDS_3D_TEXTURES && (SNESDS_VIDEO_SW || SNESDS_VIDEO_DUAL_SCREEN)
+#error 3D textures need the single-screen hardware renderer
+#endif
+// Write at once, before the 3D layer is first shown (SnesDs_VideoHwSet3dLayer with
+// bg1_half >= 0): for example decoding textures at boot. False afterwards or out of range.
+bool SnesDs_VideoHwWrite3dMemory(int target, uint32_t offset, const void *src, uint32_t bytes);
+// Afterwards: reserve staging (at most SNESDS_3D_UPLOAD_BYTES in all, default 512 bytes,
+// and 16 writes) to fill now; Commit hands every staged write to the next VBlank, which copies
+// them before the 3D engine starts drawing (line 215). NULL when the staging is full:
+// call Pending, which reaches 0 once the VBlank has copied everything.
+void *SnesDs_VideoHwStage3dUpload(int target, uint32_t offset, uint32_t bytes);
+void SnesDs_VideoHwCommit3dUploads(void);
+unsigned SnesDs_VideoHw3dUploadsPending(void);
+typedef struct {
+    uint32_t uploads, bytes;  // writes copied in VBlank
+    uint32_t late;            // VBlanks entered too late to copy (kept for the next)
+    uint32_t full;            // Stage calls refused
+} SnesDs3dUploadStats;
+extern SnesDs3dUploadStats g_snesds_3d_upload_stats;
 void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int bg3_hud_top,
                                bool bg2_fixed, int (*sprite_crop)(uint16_t, uint16_t));
 void SnesDs_VideoHwBeginScanout(void);  // before RtlGameDrawPpuFrame: skip pixel work

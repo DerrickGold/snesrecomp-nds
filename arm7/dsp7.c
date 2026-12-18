@@ -47,10 +47,14 @@ extern char __vram7_end[];  // the ARM7's code in VRAM comes first (snesds/arm7/
 #else
 #define PCM_BASE ((int16_t *)(PCM_REGION + 0x400u))
 #endif
-#if SNESDS_M7_CAPTURE && SNESDS_ARM7_PCM_VRAM
-#define PCM_END ((int16_t *)(PCM_REGION + 0x20000u)) // bank D captures the display
+#if SNESDS_ARM7_PCM_VRAM
+// Bank C alone when the ARM9 keeps bank D (snesds_shared.h).
+#define PCM_END ((int16_t *)(PCM_REGION + SNESDS_ARM7_PCM_VRAM_SIZE))
 #else
 #define PCM_END ((int16_t *)(PCM_REGION + 0x40000u))
+#endif
+#if SNESDS_ARM7_PCM_STATS
+#define PCM_STAT(field) (((SnesDsShared *)SNESDS_SHARED_ARM7)->field)
 #endif
 #define ECHO_BUF(side) ((uint32_t *)(ECHO_REGION + (side) * 0x4000u))  // 16 KB each
 
@@ -144,6 +148,9 @@ ARM7_COLD void Dsp7_Reset(void)
     s_env_cycles = 0;
     s_pcm_count = 0;
     s_pcm_next = PCM_BASE;
+#if SNESDS_ARM7_PCM_STATS
+    PCM_STAT(pcm_capacity_bytes) = (uint32_t)((PCM_END - PCM_BASE) * 2);
+#endif
     static bool table;
     if (!table) {  // timer = 65536 - 16756991 * 4096 / (32000 * pitch), once at start-up
         for (uint32_t p = 0; p < 0x4000u; ++p) {
@@ -167,6 +174,12 @@ ARM7_COLD static void FlushPcm(void)
     s_pcm_count = 0;
     s_pcm_next = PCM_BASE;
 }
+
+#if SNESDS_ARM7_PCM_STATS
+#define COUNT_FLUSH(field) (++PCM_STAT(field))
+#else
+#define COUNT_FLUSH(field) ((void)0)
+#endif
 
 uint8_t Dsp7_Read(uint8_t reg) { return Spc7_DspReg(reg); }
 
@@ -263,7 +276,10 @@ ARM7_COLD static const PcmEntry *Sample(uint16_t start, uint16_t loop)
 {
     for (uint32_t i = 0; i < s_pcm_count; ++i)
         if (PCM_INDEX[i].start == start && PCM_INDEX[i].loop == loop) return &PCM_INDEX[i];
-    if (s_pcm_count >= PCM_INDEX_MAX) FlushPcm();
+    if (s_pcm_count >= PCM_INDEX_MAX) {
+        COUNT_FLUSH(pcm_flush_index);
+        FlushPcm();
+    }
     const uint8_t *ram = Spc7_Ram();
     uint32_t blocks = 0, loop_n = 0;
     bool loops = false, found_loop = false;
@@ -275,12 +291,30 @@ ARM7_COLD static const PcmEntry *Sample(uint16_t start, uint16_t loop)
     }
     int16_t *out = ReservePcm(s_pcm_next, blocks * 16u);
     if (!out) {
+        COUNT_FLUSH(pcm_flush_space);
         FlushPcm();
         out = ReservePcm(s_pcm_next, blocks * 16u);
-        if (!out) return NULL;
+        if (!out) {
+#if SNESDS_ARM7_PCM_STATS
+            ++PCM_STAT(pcm_failed);
+#endif
+            return NULL;
+        }
     }
+#if SNESDS_ARM7_PCM_STATS
+    const uint32_t t0 = Clock7();
+#endif
     DecodeBrr(ram, start, out, blocks, loop_n, loops && found_loop);
     const uint32_t n = blocks * 16u;
+#if SNESDS_ARM7_PCM_STATS
+    const uint32_t spent = Clock7() - t0;
+    ++PCM_STAT(pcm_decodes);
+    PCM_STAT(pcm_blocks) += blocks;
+    PCM_STAT(pcm_decode_ticks) += spent;
+    if (spent > PCM_STAT(pcm_decode_peak)) PCM_STAT(pcm_decode_peak) = spent;
+    const uint32_t end = (uint32_t)((out + n - PCM_BASE) * 2);
+    if (end > PCM_STAT(pcm_peak_bytes)) PCM_STAT(pcm_peak_bytes) = end;
+#endif
     PcmEntry *e = &PCM_INDEX[s_pcm_count++];
     e->start = start; e->loop = loop; e->pcm = out;
     e->words = n >> 1;
@@ -566,10 +600,43 @@ void Dsp7_PublishTicks(void)
 }
 #endif
 static void Tick(void) __attribute__((optimize("Os")));
+#if SNESDS_ARM7_PCM_STATS
+// The highest ARM7 load (replay plus S-DSP tick, like the stats panel) over
+// windows of 1024 S-DSP ticks.
+static void SampleLoad(uint32_t now)
+{
+    static uint32_t start, busy0, dsp0, ticks;
+    if (++ticks < 1024u) return;
+    ticks = 0;
+    const SnesDsShared *sh = (const SnesDsShared *)SNESDS_SHARED_ARM7;
+#if SNESDS_ARM7_LOCAL_IRQ
+    const uint32_t dsp = s_irq_ticks;
+#else
+    const uint32_t dsp = sh->dsp_ticks;
+#endif
+    const uint32_t busy = sh->busy_ticks, elapsed = now - start;
+    if (start && elapsed) {
+        const uint32_t used = (busy - busy0) + (dsp - dsp0);
+        const uint32_t permille = (uint32_t)((uint64_t)used * 1000u / elapsed);
+        if (permille > PCM_STAT(load_peak_permille)) PCM_STAT(load_peak_permille) = permille;
+    }
+    start = now;
+    busy0 = busy;
+    dsp0 = dsp;
+}
+#endif
+
 void Dsp7_Tick(void)
 {
     const uint32_t t0 = Clock7();
     Tick();
+#if SNESDS_ARM7_PCM_STATS
+    {
+        const uint32_t now = Clock7(), spent = now - t0;
+        if (spent > PCM_STAT(dsp_tick_peak)) PCM_STAT(dsp_tick_peak) = spent;
+        SampleLoad(now);
+    }
+#endif
 #if SNESDS_ARM7_LOCAL_IRQ
     const uint32_t ticks = Clock7() - t0;
     s_irq_ticks += ticks;
@@ -585,7 +652,10 @@ void Dsp7_Tick(void)
 static void Tick(void)
 {
     const uint32_t produced = Spc7_Now();
-    if (s_flush_pcm) FlushPcm();
+    if (s_flush_pcm) {
+        COUNT_FLUSH(pcm_flush_upload);
+        FlushPcm();
+    }
     if (!s_playing) {
         if (produced < LATENCY) return;
         s_play = produced - LATENCY;
@@ -607,6 +677,9 @@ static void Tick(void)
             s_starved = true;
 #if SNESDS_HW_TRACE
             ++((SnesDsShared *)SNESDS_SHARED_ARM7)->dsp_underruns;
+#endif
+#if SNESDS_ARM7_PCM_STATS
+            ++PCM_STAT(dsp_starved);
 #endif
         }
         return;

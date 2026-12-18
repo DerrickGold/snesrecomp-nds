@@ -464,11 +464,64 @@ places its output:
   Queue flushes at once.
 
 Stock-RAM builds lend VRAM C and D to the ARM7 sample cache (see
-section 4), and the other banks hold BG, OBJ, palette and console data,
-so no texture bank is free: plan for untextured geometry or trade a
-feature for a bank. The geometry engine's
-time counts against the ARM9 frame; measure a flight with it
-(`Measuring optimizations`).
+section 4), and the other banks hold BG, OBJ, palette and console data.
+For textures, add `-DSNESDS_3D_TEXTURES=1` to `SNESDS_CFLAGS` as well
+(off by default; builds without it are unchanged). It takes bank D back
+from the sample cache, which keeps bank C (128 KiB, see section 4), and
+uses bank G, idle in the tiled renderer:
+
+| Bank | Size | 3D use | Write with |
+| --- | --- | --- | --- |
+| D | 128 KiB | texture slot 0: `TEXIMAGE_PARAM` offsets 0-0x3FFF (8-byte units) | target `SNESDS_3D_TEXTURE_MEMORY` (0) |
+| G | 16 KiB | texture palette slot 0: `PLTT_BASE` 0-0x3FF (16-byte units; 8 for 4-colour textures) | target `SNESDS_3D_PALETTE_MEMORY` (1) |
+
+Both start zeroed. The 3D engine reads them while it draws, from line
+215 to the end of the next frame, so the CPU may write them only before
+the layer is first shown or early in VBlank:
+
+- `SnesDs_VideoHwWrite3dMemory(target, offset, src, bytes)` writes at once.
+  It works only until the first `SnesDs_VideoHwSet3dLayer` with a half of
+  0 or 1, for example to decode a game's textures at boot.
+- Afterwards, `SnesDs_VideoHwStage3dUpload(target, offset, bytes)` returns
+  staging to fill (`SNESDS_3D_UPLOAD_BYTES` in all, default 512, and 16
+  writes) and `SnesDs_VideoHwCommit3dUploads()` hands every staged write to
+  the next VBlank. The VBlank handler copies them first, before any other
+  work, if it starts by line 208; a later one keeps them for the next
+  VBlank (`g_snesds_3d_upload_stats.late`). Write a slot that no scene on
+  screen or queued for a swap still uses: the swap may come one VBlank
+  after the copy.
+- Offsets and sizes are bytes, multiples of 4. Calls outside the bank, or
+  a full staging area, return false or NULL.
+
+The option requires `SNESDS_3D_LAYER` and the single-screen hardware
+renderer, and rejects `SNESDS_GPU_COMPOSITE`, `SNESDS_RASTER_COMPOSITE`,
+`SNESDS_M7_CAPTURE` and `SNESDS_VIDEO_M7_VRAM_G`, which use the same banks.
+`tools/build_arm7.sh` forwards it to the ARM7, which then ends its sample
+cache at 128 KiB.
+
+Measured cost of the smaller cache (emulator, `-DSNESDS_ARM7_PCM_STATS=1`,
+one game's 17,000-frame route with 3D, the same inputs at both
+sizes, though the larger cache's build draws without textures and so
+runs slightly differently; the cache start keeps 1 KiB of index and
+8 KiB of upload code):
+
+| Sample area | Decodes | BRR blocks | Space flushes | Peak use | Decode time | Longest decode | Starved entries | Gain repairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 247 KiB (C and D) | 54 | 12,094 | 1 | 214 KiB | 578 ms | 86.6 ms | 8,646 | 0 |
+| 119 KiB (C) | 79 | 14,500 | 4 | 118 KiB | 694 ms | 86.6 ms | 8,635 | 0 |
+
+The smaller cache decodes 25 more samples (+46%), 115 ms more ARM7
+time over 4.7 minutes, each inside the 1 kHz S-DSP tick at a key-on.
+Starvation (the mixer muted while the SPC timeline is behind) and mixer
+repairs did not change; the longest decode is a first decode at either
+size. Whether the extra decodes are audible must be checked on hardware.
+If they are, the cheapest remedies are, in order: on a full cache,
+reuse space from the start as a ring and drop only the overwritten
+entries, instead of flushing everything (no memory); then extend the
+cache into main RAM at the expense of ROM cache pages.
+
+The geometry engine's time counts against the ARM9 frame; measure a
+flight with it (`Measuring optimizations`).
 
 ## 4. Fit and validate retail memory
 
@@ -496,8 +549,18 @@ time counts against the ARM9 frame; measure a flight with it
   reserve another 8 KiB at the start of bank C. The 256 KiB of
   main RAM this frees is a second run of ROM cache pages below the audio
   area, and the bottom-screen console uses bank H. The composite renderers
-  need bank D, so they are limited to expanded-memory builds. Confirm audio
-  on real hardware. The [bank sweep](PERFORMANCE.md#executing-and-reading-from-vram)
+  need bank D, so they are limited to expanded-memory builds.
+  [3D textures](#game-owned-3d-layer) and the Mode 7 capture take bank D
+  back: the cache then holds 128 KiB (bank C). It decodes each BRR sample
+  once and keeps it until the index (64 samples) or the space is full or a
+  sound upload arrives, then starts over. A smaller cache only adds
+  space-full flushes. Measure them with `-DSNESDS_ARM7_PCM_STATS=1` in
+  `SNESDS_CFLAGS` (ARM9 and, through `build_arm7.sh`, ARM7; measurement
+  only): the shared header (`SnesDsShared`) then ends with cache misses,
+  decoded blocks, flushes by cause (upload, index, space), failed
+  samples, peak and capacity bytes, decode time and peak, the longest
+  S-DSP tick, starvation entries and the peak ARM7 load per second, in
+  ARM7 timer ticks (33.5 MHz / 64). Confirm audio on real hardware. The [bank sweep](PERFORMANCE.md#executing-and-reading-from-vram)
   kept C and D assigned to audio throughout. It measured ARM9 access to G and I.
 - On a single-screen stock build without packed IR or native code overlays,
   add `-DSNESDS_STOCK_RASTER_RESERVE=1` to `SNESDS_CFLAGS` to move both

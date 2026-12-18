@@ -48,6 +48,15 @@
  * leaves unused. Main RAM keeps the pitch table, DSP events and echo lines. */
 #define SNESDS_ARM7_PCM_VRAM 1
 #define SNESDS_ARM7_PCM_VRAM_ADDR 0x06000000u
+/* A port that gives the 3D engine a texture bank (SNESDS_3D_TEXTURES) and
+ * the diagnostic Mode 7 capture (SNESDS_M7_CAPTURE) take bank D back: the
+ * cache then has bank C only. build_arm7.sh forwards both switches, so the
+ * two processors agree. */
+#if SNESDS_M7_CAPTURE || SNESDS_3D_TEXTURES
+#define SNESDS_ARM7_PCM_VRAM_SIZE 0x20000u
+#else
+#define SNESDS_ARM7_PCM_VRAM_SIZE 0x40000u
+#endif
 #if SNESDS_STOCK_PACKED_IR
 /* 64 KiB audio ring. Keep the DSP-private region at its original address. */
 #define SNESDS_SHARED_ARM7 0x0234E000u
@@ -206,6 +215,25 @@ typedef struct SnesDsShared {
     // One snapshot per input IRQ. Low to high bytes: master gain, audible
     // channels, peak channel gain and unexpected master gain restorations.
     volatile uint32_t mixer_status;
+#endif
+#if SNESDS_ARM7_PCM_STATS
+    // Measurement builds: the decoded-sample cache and the S-DSP tick.
+    // Counts are cumulative from power-on; ticks are ARM7 timer ticks
+    // (33.5 MHz / 64). Read them with the runner's --dump.
+    volatile uint32_t pcm_decodes;         // cache misses: samples decoded
+    volatile uint32_t pcm_blocks;          // BRR blocks decoded (16 samples each)
+    volatile uint32_t pcm_flush_upload;    // whole-cache flushes after a sound upload
+    volatile uint32_t pcm_flush_index;     // flushes because the 64-entry index was full
+    volatile uint32_t pcm_flush_space;     // flushes because the decoded samples were full
+    volatile uint32_t pcm_failed;          // samples that did not fit at all (voice silent)
+    volatile uint32_t pcm_peak_bytes;      // highest decoded-sample end, from the cache start
+    volatile uint32_t pcm_capacity_bytes;  // the cache's sample area
+    volatile uint32_t pcm_decode_ticks;    // time spent decoding
+    volatile uint32_t pcm_decode_peak;     // longest single decode
+    volatile uint32_t dsp_tick_peak;       // longest S-DSP tick (IRQ)
+    volatile uint32_t dsp_starved;         // entries into the starved (muted) state
+    volatile uint32_t load_peak_permille;  // highest ARM7 load (SPC + DSP, as the stats
+                                           // panel) over 1024 S-DSP ticks, about a second
 #endif
 } SnesDsShared;
 

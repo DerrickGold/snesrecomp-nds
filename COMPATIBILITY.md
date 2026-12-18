@@ -80,4 +80,4 @@ These are build-time choices. Unsupported hardware effects do not trigger a rend
 | GPU and raster compositors | Experimental | Expanded emulator only. The [Mode 1 experiments](PORTING.md#experimental-gpu-compositing) need VRAM D. Choose one compositor per build. |
 | [Dual-screen presentation](arm9/video_dual.c) | Experimental | Expanded emulator only. `-DSNESDS_VIDEO_DUAL_SCREEN=1` uses VRAM C and can scale two 112-line views onto separate screens for compatible scenes. |
 
-Retail audio uses VRAM C and D for its decoded sample cache. Moving to the 32 MiB debug layout changes that allocation. Verify the final cartridge on the retail layout and [measure sustained gameplay on hardware](PERFORMANCE.md#reproduce-the-measurements).
+Retail audio uses VRAM C and D for its decoded sample cache, or C alone with [3D textures](PORTING.md#game-owned-3d-layer). Moving to the 32 MiB debug layout changes that allocation. Verify the final cartridge on the retail layout and [measure sustained gameplay on hardware](PERFORMANCE.md#reproduce-the-measurements).

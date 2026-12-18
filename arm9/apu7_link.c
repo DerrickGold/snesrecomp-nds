@@ -34,6 +34,8 @@ void SnesDs_Apu7Init(bool live_ports)
     vramSetBankC(VRAM_C_ARM7_0x06000000);
 #if SNESDS_M7_CAPTURE
     vramSetBankD(VRAM_D_LCD);
+#elif SNESDS_3D_TEXTURES
+    // Bank D is the 3D texture slot (SnesDs_VideoHwInit); the cache keeps C only.
 #else
     vramSetBankD(VRAM_D_ARM7_0x06020000);
 #endif

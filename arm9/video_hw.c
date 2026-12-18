@@ -208,6 +208,16 @@ SnesDsVideoHwStats g_snesds_video_hw_stats;
 #if SNESDS_VIDEO_M7_STEP_DMA && (!SNESDS_VIDEO_M7_AUTO_STEP || !SNESDS_VIDEO_M7_VRAM_G)
 #error Compact Mode 7 DMA requires automatic stepping and LCDC bank G
 #endif
+#ifndef SNESDS_3D_TEXTURES
+#define SNESDS_3D_TEXTURES 0
+#endif
+#if SNESDS_3D_TEXTURES && !SNESDS_3D_LAYER
+#error SNESDS_3D_TEXTURES gives the game-owned 3D layer its banks: it needs SNESDS_3D_LAYER
+#endif
+#if SNESDS_3D_TEXTURES && (SNESDS_VIDEO_M7_VRAM_G || SNESDS_M7_CAPTURE || \
+    defined(SNESDS_GPU_COMPOSITE) || defined(SNESDS_RASTER_COMPOSITE))
+#error 3D textures take banks D and G, which this configuration already uses
+#endif
 
 enum {
     kBgCount = 3, kLines = 192, kRasterPaletteWords = 64,
@@ -2210,6 +2220,141 @@ static void PrepareObj(const FrameRegs *r)
     }
 }
 
+// ---- 3D textures ----
+
+#if SNESDS_3D_TEXTURES
+// Bank D is 3D texture slot 0 (128 KiB) and bank G texture palette slot 0
+// (16 KiB). The 3D engine reads both while it draws each frame, from line
+// 215 to the end of the next display, so the CPU writes them only in
+// VBlank before that. Staged writes are copied by the VBlank handler.
+#ifndef SNESDS_3D_UPLOAD_BYTES
+#define SNESDS_3D_UPLOAD_BYTES 512u
+#endif
+#if SNESDS_3D_UPLOAD_BYTES % 4 || SNESDS_3D_UPLOAD_BYTES > 16384u
+#error SNESDS_3D_UPLOAD_BYTES must be a multiple of 4 and at most 16 KiB
+#endif
+enum { k3dUploadEntries = 16, k3dUploadLastLine = 208 };
+static const uint32_t k3dMemoryBytes[2] = {128u * 1024u, 16u * 1024u};
+typedef struct {
+    uint32_t offset;
+    uint16_t at, words;  // staging word index and length
+    uint8_t target;
+} Upload3d;
+static Upload3d s_3d_up[k3dUploadEntries];
+static uint32_t s_3d_stage[SNESDS_3D_UPLOAD_BYTES / 4];
+// Entries [done, committed) are ready to copy, [committed, staged) are being
+// filled. Only Stage3dUpload resets the buffer, once everything is copied.
+static volatile uint32_t s_3d_staged, s_3d_committed, s_3d_done;
+static uint32_t s_3d_cursor;  // staging words in use
+static bool s_3d_shown;       // the layer has been shown: write only in VBlank
+SnesDs3dUploadStats g_snesds_3d_upload_stats;
+
+static volatile uint32_t *Memory3d(int target)
+{
+    return target ? (volatile uint32_t *)VRAM_G : (volatile uint32_t *)VRAM_D;
+}
+
+static void Map3d(int target, bool cpu)
+{
+    if (target) vramSetBankG(cpu ? VRAM_G_LCD : VRAM_G_TEX_PALETTE_SLOT0);
+    else vramSetBankD(cpu ? VRAM_D_LCD : VRAM_D_TEXTURE_SLOT0);
+}
+
+static void Init3dTextures(void)
+{
+    for (int target = 0; target < 2; ++target) {
+        Map3d(target, true);
+        volatile uint32_t *dst = Memory3d(target);
+        for (uint32_t i = 0; i < k3dMemoryBytes[target] / 4; ++i) dst[i] = 0;
+        Map3d(target, false);
+    }
+    s_3d_staged = s_3d_committed = s_3d_done = 0;
+    s_3d_cursor = 0;
+    s_3d_shown = false;
+}
+
+static bool Valid3d(int target, uint32_t offset, uint32_t bytes)
+{
+    return (target == 0 || target == 1) && bytes && !((offset | bytes) & 3u) &&
+           offset < k3dMemoryBytes[target] && bytes <= k3dMemoryBytes[target] - offset;
+}
+
+bool SnesDs_VideoHwWrite3dMemory(int target, uint32_t offset, const void *src, uint32_t bytes)
+{
+    if (s_3d_shown || !Valid3d(target, offset, bytes)) return false;
+    const int irq = enterCriticalSection();
+    Map3d(target, true);
+    volatile uint32_t *dst = Memory3d(target) + offset / 4;
+    const uint32_t *from = (const uint32_t *)src;
+    for (uint32_t i = 0; i < bytes / 4; ++i) dst[i] = from[i];
+    Map3d(target, false);
+    leaveCriticalSection(irq);
+    return true;
+}
+
+void *SnesDs_VideoHwStage3dUpload(int target, uint32_t offset, uint32_t bytes)
+{
+    if (!Valid3d(target, offset, bytes) || bytes > SNESDS_3D_UPLOAD_BYTES) return NULL;
+    void *p = NULL;
+    const int irq = enterCriticalSection();
+    if (s_3d_done == s_3d_staged) s_3d_staged = s_3d_committed = s_3d_done = s_3d_cursor = 0;
+    const uint32_t words = bytes / 4;
+    if (s_3d_staged < k3dUploadEntries && s_3d_cursor + words <= SNESDS_3D_UPLOAD_BYTES / 4) {
+        Upload3d *u = &s_3d_up[s_3d_staged];
+        u->offset = offset;
+        u->at = (uint16_t)s_3d_cursor;
+        u->words = (uint16_t)words;
+        u->target = (uint8_t)target;
+        p = s_3d_stage + s_3d_cursor;
+        s_3d_cursor += words;
+        s_3d_staged = s_3d_staged + 1;
+    }
+    leaveCriticalSection(irq);
+    if (!p) ++g_snesds_3d_upload_stats.full;
+    return p;
+}
+
+void SnesDs_VideoHwCommit3dUploads(void)
+{
+    const int irq = enterCriticalSection();
+    s_3d_committed = s_3d_staged;
+    leaveCriticalSection(irq);
+}
+
+unsigned SnesDs_VideoHw3dUploadsPending(void)
+{
+    return s_3d_staged - s_3d_done;
+}
+
+// In the VBlank handler: copy the committed writes before the 3D engine
+// starts the next frame. A late VBlank keeps them for the next one.
+static void Apply3dUploads(void)
+{
+    const uint32_t first = s_3d_done, end = s_3d_committed;
+    if (first == end) return;
+    const unsigned line = REG_VCOUNT;
+    if (line < kLines || line > k3dUploadLastLine) {
+        ++g_snesds_3d_upload_stats.late;
+        return;
+    }
+    bool used[2] = {false, false};
+    for (uint32_t i = first; i < end; ++i) used[s_3d_up[i].target] = true;
+    for (int target = 0; target < 2; ++target)
+        if (used[target]) Map3d(target, true);
+    for (uint32_t i = first; i < end; ++i) {
+        const Upload3d *u = &s_3d_up[i];
+        volatile uint32_t *dst = Memory3d(u->target) + u->offset / 4;
+        const uint32_t *src = s_3d_stage + u->at;
+        for (uint32_t k = 0; k < u->words; ++k) dst[k] = src[k];
+        g_snesds_3d_upload_stats.bytes += u->words * 4u;
+    }
+    for (int target = 0; target < 2; ++target)
+        if (used[target]) Map3d(target, false);
+    g_snesds_3d_upload_stats.uploads += end - first;
+    s_3d_done = end;
+}
+#endif
+
 // ---- Frame ----
 
 void SnesDs_VideoHwInit(int crop_top)
@@ -2237,6 +2382,9 @@ void SnesDs_VideoHwInit(int crop_top)
 #if SNESDS_VIDEO_M7_VRAM_G
     vramSetBankG(VRAM_G_LCD);
     s_staged_affine = NULL;
+#endif
+#if SNESDS_3D_TEXTURES
+    Init3dTextures();
 #endif
     // Slot 2 palettes 0..7 use four colours and a fallback. The remaining
     // entries stay zero for the lifetime of the tiled renderer.
@@ -2273,6 +2421,9 @@ static uint32_t s_3d_swap_mode;  // its glFlush argument
 void SnesDs_VideoHwSet3dLayer(int bg1_half)
 {
     s_3d_layer = (int8_t)(bg1_half < 0 ? -1 : bg1_half > 0);
+#if SNESDS_3D_TEXTURES
+    if (bg1_half >= 0) s_3d_shown = true;
+#endif
 }
 
 void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode)
@@ -4309,6 +4460,10 @@ static void VblankHandler(void)
 {
     extern u32 g_snesds_vblanks;
     g_snesds_vblanks++;
+#if SNESDS_3D_TEXTURES
+    // First: these few words must land before the 3D engine starts at line 215.
+    Apply3dUploads();
+#endif
     const unsigned enter = REG_VCOUNT;
     const bool keep_raster = (s_front && s_front->use_affine) ||
                              (s_pending && s_tables[s_back].use_affine);
