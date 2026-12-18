@@ -11,7 +11,13 @@
 #define SNESDS_TEST_IPL_PACKETS 1
 #define SNESDS_CHUNK_APU_TRANSFERS 1
 #define SNESRECOMP_APU_IPL_BYTES 1
+#ifndef SNESDS_ARM7_IPL_HANDSHAKE
 #define SNESDS_ARM7_IPL_HANDSHAKE 1
+#endif
+#if SNESDS_ARM7_IPL_HANDSHAKE == 2
+static unsigned computed;
+#define SPC7_IPL_COMPUTED(n) (computed += (n))
+#endif
 #include "snesds_shared.h"
 #include "snesrecomp/apu_packets.h"
 #undef SNESDS_SHARED_ARM7
@@ -24,6 +30,7 @@ static struct {
 #define SNESDS_SHARED_ARM7 ((uintptr_t)&shared)
 #define SPC7_H
 #define ARM7_COLD
+#define ARM7_UPLOAD
 static unsigned Clock7(void) { return 0; }
 static void Dsp7_Reset(void) {}
 static uint8_t Dsp7_Read(uint8_t r) { (void)r; abort(); }
@@ -166,9 +173,20 @@ static void boot(void)
         save(&expected);
         restore(&before);
         TransferPackets();
+#if SNESDS_ARM7_IPL_HANDSHAKE == 2
+        // Only pending writes are observable. The computed run skips materializing
+        // writes that were consumed before the end of the packet.
+        CHECK(s_qt == expected.s_qt && s_qh == expected.s_qh && s_qt - s_qh <= PORTQ);
+        for (uint32_t q = s_qt; q != s_qh + PORTQ; ++q)
+            expected.s_q[q & (PORTQ - 1u)] = s_q[q & (PORTQ - 1u)];
+#endif
         compare(&expected);
         CHECK(!memcmp(&result, &shared.reply, sizeof result));
     }
+#if SNESDS_ARM7_IPL_HANDSHAKE == 2
+    CHECK(computed > 0);
+    printf("Multi-byte IPL computed %u bytes against the single-beat oracle\n", computed);
+#endif
     CHECK(accepted * 100u > attempts * 95u);
     printf("IPL from reset, %u of %u bytes accelerated, %u poll responses checked\n",
            accepted, attempts, checked);

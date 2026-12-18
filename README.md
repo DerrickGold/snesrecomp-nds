@@ -31,19 +31,21 @@ Place the two repositories side by side. For an existing checkout, set `SNESDS_R
 
 ```sh
 git clone https://github.com/DerrickGold/snesrecomp-go.git
-git -C snesrecomp-go checkout --detach f076c1b5708a8e6596729215a5b4027d1de427a1
+git -C snesrecomp-go checkout --detach d27926f65975087f121337d9ea94ca3ae449ce28
 git clone https://github.com/DerrickGold/snesrecomp-nds.git
 cd snesrecomp-nds
 
 go test ./...
 cc -std=c11 -O2 tools/video_updates_test.c -o /tmp/snesds-video-test
 /tmp/snesds-video-test
+sh tools/gsu_test.sh
 sh tools/spc7_lockstep.sh
 sh tools/spc7_packets_test.sh
+sh tools/spc7_transfer_test.sh
 sh diagnostics/build.sh
 ```
 
-The Go tests use only the standard library. The video test checks dirty masks, sparse Mode 7 writes against full plane copies, affine steps across signed limits and origin wrap, and tile-zero clipping, masks and layer activation. The ARM7 test checks instruction results, timing and upload boundaries against the portable SPC700. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression, ARM7 contention, VRAM transfer timings and pixel checks for affine scanout.
+The Go tests use only the standard library. The video test checks dirty masks, sparse Mode 7 writes against full plane copies, affine steps across signed limits and origin wrap, and tile-zero clipping, masks and layer activation. The Super FX test covers resident, shadowed, paged and indexed cartridge reads. The ARM7 test checks instruction results, timing and upload boundaries against the portable SPC700. The packet and transfer tests compare [upload optimizations](PORTING.md#arm7-upload-options) with individual SPC polls, including a mid-packet boot ROM unmap. They check clocks, acknowledgments, pending writes, memory and register state. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression, ARM7 contention, VRAM transfer timings and pixel checks for affine scanout.
 
 During hardware Mode 7 scanout the renderer gives ARM9 main RAM priority.
 On leaving the affine scene it restores the previous priority. See the

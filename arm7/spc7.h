@@ -3,8 +3,23 @@
 #define SPC7_H
 #include <stdint.h>
 
+#include "snesds_shared.h"
+
 // Cold ARM7 code runs from main RAM (snesds/arm7/arm7.ld), keeping IWRAM for the hot loop and ARAM.
 #define ARM7_COLD __attribute__((section(".ewram_text"), noinline))
+// Code that loads and stores a lot during sound uploads runs from the VRAM lent to the ARM7,
+// where a nonsequential word access, such as the fetch after a load, store or branch, takes
+// 2 cycles instead of main RAM's 9 (melonDS timings). Without that VRAM it stays in main RAM.
+// Every ARM9 that publishes the shared header must lend VRAM C first (snesds/arm9/apu7_link.c).
+#ifndef SNESDS_ARM7_UPLOAD_VRAM
+#define SNESDS_ARM7_UPLOAD_VRAM 0
+#endif
+#define SPC7_UPLOAD_IN_VRAM (SNESDS_ARM7_UPLOAD_VRAM && SNESDS_ARM7_PCM_VRAM && SNESDS_CHUNK_APU_TRANSFERS)
+#if SPC7_UPLOAD_IN_VRAM
+#define ARM7_UPLOAD __attribute__((section(".vram7_text"), noinline))
+#else
+#define ARM7_UPLOAD ARM7_COLD
+#endif
 
 void Spc7_Init(void);
 void Spc7_Pump(void);    // replay what the ARM9 has queued

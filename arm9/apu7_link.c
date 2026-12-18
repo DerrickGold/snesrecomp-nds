@@ -30,6 +30,7 @@ void SnesDs_Apu7Init(bool live_ports)
 {
 #if SNESDS_ARM7_PCM_VRAM
     // The ARM7's sample cache: VRAM C at 0x06000000 and D at 0x06020000 on its bus.
+    // Lend C before publishing the header: the ARM7 then copies its upload code there.
     vramSetBankC(VRAM_C_ARM7_0x06000000);
 #if SNESDS_M7_CAPTURE
     vramSetBankD(VRAM_D_LCD);

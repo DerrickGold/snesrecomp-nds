@@ -7,6 +7,8 @@ cd "$SNESDS_ROOT"
 mkdir -p build
 dir=$(mktemp -d "$PWD/build/spc7-packets.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
-${CC:-cc} -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-sign-compare ${CFLAGS:-} \
-    -Iinclude -Iarm7 -I"$SNESDS_RUNTIME/include" tools/spc7_packets_test.c -o "$dir/test"
-"$dir/test"
+for mode in 1 2; do
+    ${CC:-cc} -DSNESDS_ARM7_IPL_HANDSHAKE=$mode -std=gnu11 -O2 -Wall -Wextra -Wno-unused-function -Wno-sign-compare ${CFLAGS:-} \
+        -Iinclude -Iarm7 -I"$SNESDS_RUNTIME/include" tools/spc7_packets_test.c -o "$dir/test"
+    "$dir/test"
+done

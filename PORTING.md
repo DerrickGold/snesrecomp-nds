@@ -99,17 +99,8 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   The upload mode includes a guarded native slice for the shared SPC700
   boot ROM. Use `SNESDS_ARM7_CFLAGS=-DSNESDS_ARM7_NATIVE_IPL=0` to compare against the
   interpreter with the same packet transport. Rebuild ARM7 after changing it.
-- In upload mode, append `-DSNESDS_ARM7_IPL_HANDSHAKE=1` to
-  `SNESDS_ARM7_CFLAGS` to try the experimental byte handshake. It requires
-  native IPL support and the matching boot loop. ARM7 calculates the first
-  poll after the actual echo when data and index arrive on the same sample.
-  Page rollover, unusual queue timing and special addresses use the existing
-  path. Run `sh tools/spc7_packets_test.sh` in this checkout to compare
-  the handshake and full packets with individual interpreter polls. A
-  packet can change CONTROL and unmap the boot ROM mid-transfer. Always
-  recheck IPL visibility before computing an acknowledgment. The
-  `unmap_during_packet` case in that test covers this transition.
-  Rebuild ARM7 and check both upload timing and playback on your port.
+- The [ARM7 upload options](#arm7-upload-options) enable computed handshakes
+  and placement of upload code in VRAM. Each option is off by default.
 - For byte or word packets received by a driver in sound RAM, append
   `-DSNESDS_ARM7_PACKET_BURST=1` to `SNESDS_ARM7_CFLAGS`. This opt-in
   requires packet transport. While port 0 has no matching value or pending
@@ -438,7 +429,9 @@ GPU frames in the experimental build.
   interpreter. The loader still reads loose `pXXXX-sN.bin` files when no archive
   is present.
 - Stock-RAM builds keep the ARM7's 256 KiB decoded-sample cache in VRAM
-  banks C and D, which the ARM9 maps to the ARM7 at startup. The 256 KiB of
+  banks C and D, which the ARM9 maps to the ARM7 at startup. The index
+  occupies 1 KiB. [Upload code placement](#arm7-upload-options) can
+  reserve another 8 KiB at the start of bank C. The 256 KiB of
   main RAM this frees is a second run of ROM cache pages below the audio
   area, and the bottom-screen console uses bank H. The composite renderers
   need bank D, so they are limited to expanded-memory builds. Confirm audio
@@ -561,3 +554,38 @@ Use `docs/OPTIMIZATION_HANDOVER.md` in the same snesrecomp-go revision
 that generated the port. The guide covers the memory budget, execution
 strategies and performance checks. For scanline and HDMA work, see
 `docs/PROJECT_INTEGRATION.md` in that checkout.
+
+## ARM7 upload options
+
+Set `SNESDS_SPC_BATCHING=upload` for packet transport during verified
+uploads. Normal port accesses stay in lockstep. Append these options to
+`SNESDS_ARM7_CFLAGS` as needed and rebuild ARM7.
+
+| Option | Behavior |
+| --- | --- |
+| `-DSNESDS_ARM7_IPL_HANDSHAKE=0` | Default. Keep the guarded native IPL slice without computing whole byte handshakes. |
+| `-DSNESDS_ARM7_IPL_HANDSHAKE=1` | Compute one byte and its first observable echo for a verified steady-state transfer. |
+| `-DSNESDS_ARM7_IPL_HANDSHAKE=2` | Compute successive safe bytes in one call. Preserve timers, token rollover, echo timing, pending writes and port evidence. Resume ordinary polling at the first unsupported byte. |
+| `-DSNESDS_ARM7_PACKET_BURST=1` | Group unobservable polls in a sound RAM driver until a port write or stop. This is independent of IPL acceleration. |
+| `-DSNESDS_ARM7_UPLOAD_VRAM=1` | In a stock PCM-in-VRAM build with packet transport, place upload routines in the 8 KiB after the 1 KiB index. This reduces decoded sample capacity by 8 KiB. Other builds keep the usual cache size. |
+
+Both handshake modes require native IPL support and the mapped boot loop.
+A write to CONTROL can unmap the ROM partway through a packet. Recheck
+visibility on every entry. The computed run excludes I/O stores so it cannot
+change the mapping internally. For a scalar control set
+`-DSNESDS_ARM7_NATIVE_IPL=0` and leave burst polling off.
+
+With VRAM placement, map bank C to ARM7 before publishing the shared
+header. `Spc7_Pump` copies the linker section `.vram7_text` once, before
+signalling readiness. Check its size in `build/arm7-stock/arm7.map`.
+The linker enforces the 8 KiB limit. Leave placement off on a port that
+reclaims bank C, has insufficient space or depends on the full PCM cache.
+
+Run `sh tools/spc7_packets_test.sh` and `sh tools/spc7_transfer_test.sh`
+from the platform checkout. The first checks both modes, including
+`unmap_during_packet`, against individual beats. The second compares
+randomized multibyte transfers and continued execution with the interpreter.
+Check audio playback, stack space and upload time on hardware before relying
+on a timing gain. Earlier 4 MiB interpreter trials on the development branch
+reduced a boot ROM upload from 11.7 to 3.5 seconds in one port and from 12.9
+to 3.9 in another. A driver in sound RAM can see different results.

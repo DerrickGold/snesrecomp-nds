@@ -178,6 +178,8 @@ static bool Contention(void)
     fifoSetValue32Handler(Control,Confirm,NULL);
     // Initialize only with ARM7 parked. Keep the two ownership domains clean.
     memset(AUDIO,0,sizeof *AUDIO);
+    // Lend VRAM C as the game does. The ARM7 copies its upload code there when it sees the header.
+    vramSetBankC(VRAM_C_ARM7_0x06000000);
     AUDIO->magic=SNESDS_SHARED_MAGIC;
     AUDIO->spc_live_ports=1;
     DC_FlushRange(AUDIO,sizeof *AUDIO);

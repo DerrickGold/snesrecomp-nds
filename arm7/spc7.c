@@ -33,6 +33,18 @@
 #endif
 #endif
 
+// Host comparisons disable every native IPL shortcut on the reference side.
+#ifndef SPC7_IPL_ENGINE
+#define SPC7_IPL_ENGINE 1
+#endif
+
+#ifndef SNESDS_ARM7_IPL_HANDSHAKE
+#define SNESDS_ARM7_IPL_HANDSHAKE 0
+#endif
+#if SNESDS_ARM7_IPL_HANDSHAKE < 0 || SNESDS_ARM7_IPL_HANDSHAKE > 2
+#error SNESDS_ARM7_IPL_HANDSHAKE must be 0 (scalar), 1 (single byte), or 2 (multiple bytes)
+#endif
+
 static uint8_t s_ram[0x10000] __attribute__((aligned(4)));
 static uint8_t s_hidden[0x40];       // ARAM under the boot ROM while it is visible
 static bool s_rom_readable;
@@ -254,7 +266,7 @@ static uint32_t IdleSkip(uint32_t ad, uint64_t t)
 static struct { bool on; uint16_t low, high, repl, addr; uint8_t n, bytes[16]; } s_swap;
 
 // Keep the infrequent PC comparison in Thumb to leave room for the live wait loop.
-#ifndef SNESDS_TEST_IPL_PACKETS
+#if defined(__arm__) && !defined(SNESDS_TEST_IPL_PACKETS)
 __attribute__((target("thumb"), optimize("Os"), noinline))
 #endif
 static void TrySwap(void)
@@ -310,7 +322,7 @@ ARM7_COLD static void Reset(void)
 ARM7_COLD void Spc7_Init(void) { Reset(); }
 
 #if SNESDS_CHUNK_APU_TRANSFERS
-ARM7_COLD
+ARM7_UPLOAD
 #endif
 static void PushPort(uint8_t port, uint8_t val, uint64_t target)
 {
@@ -415,7 +427,8 @@ typedef struct PacketClock {
     uint32_t elapsed, first_cycles;
 } PacketClock;
 
-static inline __attribute__((always_inline)) void PacketBeat(PacketClock *clock)
+// The cycles of the next bus beat.
+static inline __attribute__((always_inline)) uint32_t PacketCycles(PacketClock *clock)
 {
     uint32_t cycles;
     if (clock->elapsed == 0) {
@@ -426,12 +439,17 @@ static inline __attribute__((always_inline)) void PacketBeat(PacketClock *clock)
         cycles = (uint32_t)(next >> SR_APU_PACKET_PHASE_BITS);
         clock->phase = next & (SR_APU_PACKET_PHASE_UNIT - 1u);
     }
-    const uint64_t end = s_now + cycles;
+    clock->elapsed += cycles;
+    return cycles;
+}
+
+static inline __attribute__((always_inline)) void PacketBeat(PacketClock *clock)
+{
+    const uint64_t end = s_now + PacketCycles(clock);
     if (s_next_op < end)
         RunTo(end);
     else
         s_now = end;
-    clock->elapsed += cycles;
 }
 
 #if SNESDS_ARM7_NATIVE_IPL || defined(SPC7_POLL_STOP)
@@ -461,7 +479,7 @@ static inline uint32_t PacketSpan(const PacketClock *clock, unsigned count, uint
 // and the port-zero echo remains empty. Run the same opcodes, including
 // queued input deadlines, but only observe the first beat that can differ.
 // Return zero without side effects if even the first beat needs scalar handling.
-ARM7_COLD static unsigned BurstPolls(PacketClock *clock, uint8_t token, unsigned limit)
+ARM7_UPLOAD static unsigned BurstPolls(PacketClock *clock, uint8_t token, unsigned limit)
 {
     if (!limit || limit > 256 || s_swap.on || s_cpu.stopped || s_out[0] == token ||
         s_port_echoes[0] || clock->phase_step != 16u * SR_APU_PACKET_PHASE_UNIT / 7u ||
@@ -494,11 +512,11 @@ ARM7_COLD static unsigned BurstPolls(PacketClock *clock, uint8_t token, unsigned
 #endif
 
 #if SNESDS_ARM7_NATIVE_IPL
-#if SNESDS_ARM7_IPL_HANDSHAKE
+#if SNESDS_ARM7_IPL_HANDSHAKE == 1 || defined(SNESDS_TEST_IPL_PACKETS)
 #include "spc7_ipl_packet.inc"
 #endif
 
-ARM7_COLD static unsigned SkipIplPolls(PacketClock *clock, unsigned count)
+ARM7_UPLOAD static unsigned SkipIplPolls(PacketClock *clock, unsigned count)
 {
     // The caller checked that the expected token and pending echo were
     // both absent. Reads have no effect until the first output write.
@@ -539,7 +557,11 @@ ARM7_COLD static unsigned SkipIplPolls(PacketClock *clock, unsigned count)
 }
 #endif
 
-ARM7_COLD static uint64_t PacketWrite(SrApuPacketRequest *state, uint64_t sample, unsigned port, uint8_t value)
+#if SNESDS_ARM7_NATIVE_IPL && SNESDS_ARM7_IPL_HANDSHAKE == 2
+#include "spc7_ipl_multi.inc"
+#endif
+
+ARM7_UPLOAD static uint64_t PacketWrite(SrApuPacketRequest *state, uint64_t sample, unsigned port, uint8_t value)
 {
     const unsigned shift = port * 8u;
     const bool hold = (state->valid_mask & (1u << port)) &&
@@ -554,7 +576,7 @@ ARM7_COLD static uint64_t PacketWrite(SrApuPacketRequest *state, uint64_t sample
     return target;
 }
 
-ARM7_COLD static void TransferPackets(void)
+ARM7_UPLOAD static void TransferPackets(void)
 {
     const SrApuPacketRequest *request =
         (const SrApuPacketRequest *)(SNESDS_SHARED_ARM7 + SNESDS_PACKET_REQUEST_OFFSET);
@@ -563,7 +585,7 @@ ARM7_COLD static void TransferPackets(void)
     uint8_t token = (uint8_t)state.token;
     const bool word = state.format == SR_APU_PACKET_WORD;
 #if SNESDS_ARM7_NATIVE_IPL
-    const bool native_ipl = !word && s_rom_readable &&
+    const bool native_ipl = SPC7_IPL_ENGINE && state.format == SR_APU_PACKET_IPL_BYTE && s_rom_readable &&
         memcmp(s_ram + 0xffe2u, kIplUploadLoop, sizeof kIplUploadLoop) == 0;
 #endif
     PacketClock clock = {
@@ -573,12 +595,24 @@ ARM7_COLD static void TransferPackets(void)
     };
     uint32_t count = 0, tail_polls = 0, last_reply = reply->last_reply;
     for (unsigned i = 0; i < state.count; ++i) {
-#if SNESDS_ARM7_NATIVE_IPL && SNESDS_ARM7_IPL_HANDSHAKE
-        if (native_ipl && state.format == SR_APU_PACKET_IPL_BYTE &&
+#if SNESDS_ARM7_NATIVE_IPL && SNESDS_ARM7_IPL_HANDSHAKE == 1
+        if (native_ipl &&
             TryIplByte(&clock, &state, token, (uint8_t)state.words[i], &reply->packets[i])) {
             last_reply = token++;
             ++count;
             continue;
+        }
+#elif SNESDS_ARM7_NATIVE_IPL && SNESDS_ARM7_IPL_HANDSHAKE == 2
+        if (native_ipl) {
+            const unsigned done = IplBytes(&state, &clock, token, i, reply);
+            if (done) {
+                SPC7_IPL_COMPUTED(done);
+                last_reply = s_out[0];
+                token = (uint8_t)(token + done);
+                count += done;
+                i += done - 1u;
+                continue;
+            }
         }
 #endif
         unsigned polls = 0;
@@ -594,7 +628,7 @@ ARM7_COLD static void TransferPackets(void)
             }
 #endif
 #if SNESDS_ARM7_NATIVE_IPL
-            if (native_ipl && s_cpu.pc != 0xffec && s_out[0] != token && !s_port_echoes[0]) {
+            if (native_ipl && s_rom_readable && s_cpu.pc != 0xffec && s_out[0] != token && !s_port_echoes[0]) {
                 polls += SkipIplPolls(&clock, 256u - polls);
                 if (polls == 256u) {
                     last_reply = s_out[0];
@@ -635,10 +669,23 @@ ARM7_COLD static void TransferPackets(void)
 }
 #endif
 
+#if SPC7_UPLOAD_IN_VRAM
+extern uint32_t __vram7_text_start[], __vram7_text_end[], __vram7_text_lma[];
+static bool s_vram7_code;
+#endif
+
 ARM7_COLD void Spc7_Pump(void)
 {
     SnesDsShared *sh = (SnesDsShared *)SNESDS_SHARED_ARM7;
     if (sh->magic != SNESDS_SHARED_MAGIC) return;
+#if SPC7_UPLOAD_IN_VRAM
+    // The ARM9 maps the banks before it publishes the header. VRAM takes no byte writes.
+    if (!s_vram7_code) {
+        for (uint32_t *to = __vram7_text_start, *from = __vram7_text_lma; to < __vram7_text_end; )
+            *to++ = *from++;
+        s_vram7_code = true;
+    }
+#endif
     sh->arm7_ready = 1;
     s_live_ports = sh->spc_live_ports;
     const volatile uint32_t *ring = (const volatile uint32_t *)(SNESDS_SHARED_ARM7 + SNESDS_RING_OFFSET);

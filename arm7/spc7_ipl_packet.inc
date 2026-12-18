@@ -3,7 +3,7 @@
 // become visible on the same sample. The loop cannot observe a different
 // value until its CMP Y,$F4 starts strictly after that sample. No state
 // changes until we have proved the entire transaction fits in this grant.
-ARM7_COLD static bool TryIplByte(PacketClock *clock, SrApuPacketRequest *state,
+ARM7_UPLOAD static bool TryIplByte(PacketClock *clock, SrApuPacketRequest *state,
                                 uint8_t token, uint8_t next, SrApuPacketTiming *timing)
 {
     if (!s_rom_readable || !s_live_ports || s_swap.on || s_cpu.p || s_cpu.stopped ||
