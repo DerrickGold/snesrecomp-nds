@@ -18,8 +18,9 @@ import (
 // programReport is what fit reads of the recompiler's --program-report. Its
 // docs/PROGRAM_REPORT.md describes the format.
 type programReport struct {
-	Version  int      `json:"version"`
-	Routines []routed `json:"routines"`
+	Packed   *packedExecutor `json:"packed_executor,omitempty"`
+	Version  int             `json:"version"`
+	Routines []routed        `json:"routines"`
 }
 
 const programReportVersion = 1
@@ -47,15 +48,16 @@ func (r routed) weight() float64 {
 
 // fitPlan is what fit decides. PromoteBudget is nil if the program fits.
 type fitPlan struct {
-	Pages         int       `json:"pages"`
-	Paged         int       `json:"paged_bodies"`
-	Fallbacks     int       `json:"fallbacks_added"`
-	BytesPaged    int       `json:"bytes_added_to_pages"`
-	FreeHeap      int       `json:"free_heap"`
-	FastBytes     int       `json:"fast_body_bytes"`
-	FastCode      int       `json:"fast_instructions"`
-	PromoteBudget *int      `json:"promote_budget"`
-	Fast          *fastPlan `json:"fast_memory,omitempty"`
+	Packed        *packedPlan `json:"packed_executor,omitempty"`
+	Pages         int         `json:"pages"`
+	Paged         int         `json:"paged_bodies"`
+	Fallbacks     int         `json:"fallbacks_added"`
+	BytesPaged    int         `json:"bytes_added_to_pages"`
+	FreeHeap      int         `json:"free_heap"`
+	FastBytes     int         `json:"fast_body_bytes"`
+	FastCode      int         `json:"fast_instructions"`
+	PromoteBudget *int        `json:"promote_budget"`
+	Fast          *fastPlan   `json:"fast_memory,omitempty"`
 }
 
 // fit arranges a program with fast bodies for a small main memory. The ways
@@ -75,6 +77,7 @@ func fit(args []string) error {
 		return err
 	})
 	linkMap := f.String("map", "", "map of a trial link, also of one that did not fit")
+	final := f.String("final-map", "", "report the actual memory layout of a strict final link and exit")
 	seed := f.String("partition", "", "the port's own page plan (JSON), if it has one")
 	out := f.String("output", "", "page plan to write (JSON), for code-pages split")
 	capacity := f.Int("capacity", 26624, "bytes of one page slot")
@@ -84,11 +87,37 @@ func fit(args []string) error {
 	header := f.String("cold-header", "", "header to write for SNESDS_FIT_HEADER, with the functions that leave fast memory")
 	lists := f.String("itcm-lists", "", "ITCM lists of the port, separated by commas")
 	thin := f.String("itcm-output", "", "list to write in place of --itcm-lists")
+	packedFile := f.String("packed-plan", "", "write recommended primary handler count, empty for no split (list builds)")
+	retryFile := f.String("packed-retry", "", "write smaller unverified count after a measured oversize split, otherwise empty")
+	check := f.Int("packed-check", 0, "verify and place a regenerated split with this many primary handlers")
 	if err := parse(f, args, 0); err != nil {
 		return err
 	}
+	if *final != "" {
+		if f.NFlag() != 1 {
+			return fmt.Errorf("--final-map is a standalone check")
+		}
+		text, err := read(*final)
+		if err != nil {
+			return err
+		}
+		m, err := finalMemory(text)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(m)
+	}
 	if err := required(f, "report", "map", "output"); err != nil {
 		return err
+	}
+	if *packedFile != "" && (*thin == "" || *lists == "" || *program == "" || *header != "") {
+		return fmt.Errorf("--packed-plan requires --elf, --itcm-lists and --itcm-output without --cold-header")
+	}
+	if *check < 0 || *check > 253 || *check > 0 && *packedFile == "" {
+		return fmt.Errorf("--packed-check needs --packed-plan and a count in 1..253")
+	}
+	if *retryFile != "" && (*check == 0 || *retryFile == *packedFile) {
+		return fmt.Errorf("--packed-retry requires --packed-check and a separate output file")
 	}
 	if len(libs) == 0 {
 		return fmt.Errorf("fit needs --lib")
@@ -126,8 +155,33 @@ func fit(args []string) error {
 		if err != nil {
 			return err
 		}
-		list, used := helpers(routines, image)
+		list, used, executor := helpers(routines, image)
 		fast := placeFast(list, used, *itcm)
+		if *packedFile != "" {
+			seedText, err := fast.thinLists(strings.Split(*lists, ","))
+			if err != nil {
+				return err
+			}
+			slot := scanoutSlot(seedText, image)
+			decision := fast.packed(described.Packed, executor, slot, *check)
+			plan.Packed = &decision
+			if *retryFile != "" {
+				retry := ""
+				if decision.Retry > 0 {
+					retry = strconv.Itoa(decision.Retry) + "\n"
+				}
+				if err := writeText(*retryFile, retry); err != nil {
+					return err
+				}
+			}
+			count := ""
+			if decision.Primary > 0 {
+				count = strconv.Itoa(decision.Primary) + "\n"
+			}
+			if err := writeText(*packedFile, count); err != nil {
+				return err
+			}
+		}
 		fast.fill(routines, image)
 		plan.Fast = &fast
 		if *header != "" {
@@ -261,6 +315,7 @@ func functionSizes(paths []string) (sizes map[string]int, paged set, err error) 
 }
 
 var (
+	mapITCMRE   = regexp.MustCompile(`(?m)^\s+0x([0-9a-f]+)\s+__itcm_size = `)
 	mapRegionRE = regexp.MustCompile(`(?m)^ewram\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)`)
 	mapEndRE    = regexp.MustCompile(`(?m)^\s+0x([0-9a-f]+)\s+__end__ = `)
 )
@@ -281,4 +336,24 @@ func freeMemory(text string) (int, error) {
 		n[i] = v
 	}
 	return int(n[0] + n[1] - n[2]), nil
+}
+
+// Trial sections can move between ITCM and main memory and change link
+// padding. Read actual usage back from the final link without replanning.
+type linkedMemory struct {
+	FreeHeap int `json:"final_free_heap"`
+	ITCM     int `json:"final_itcm_bytes"`
+}
+
+func finalMemory(text string) (linkedMemory, error) {
+	free, err := freeMemory(text)
+	if err != nil {
+		return linkedMemory{}, err
+	}
+	itcm := mapITCMRE.FindStringSubmatch(text)
+	if itcm == nil {
+		return linkedMemory{}, fmt.Errorf("the map names no __itcm_size")
+	}
+	used, err := hexNum(itcm[1])
+	return linkedMemory{FreeHeap: free, ITCM: used}, err
 }

@@ -8,6 +8,19 @@
 
 #include "snesrecomp/game.h"  // RtlGameModule
 
+#if SNESRECOMP_SUPERFX
+#include "snesrecomp/gsu.h"
+
+// The port owns this storage for the whole run. Shared GSU work RAM is
+// separate from save RAM. The game schedules sr_gsu_step on the ARM9.
+typedef struct SnesDsGsu {
+    SrGsu *state;
+    const SrGsuProgram *program;
+    uint8_t *ram;
+    uint32_t ram_size;
+} SnesDsGsu;
+#endif
+
 typedef struct Apu Apu;
 
 typedef struct {
@@ -58,6 +71,10 @@ typedef struct SnesDsGame {
     SnesDsViewport (*viewport)(void);
     // Optional screen-space crop for a native OAM entry. Return -1 for the world crop.
     int (*sprite_crop)(uint16_t position, uint16_t attributes);
+#if SNESRECOMP_SUPERFX
+    // Required for a Super FX cartridge. Attached before boot().
+    const SnesDsGsu *gsu;
+#endif
 } SnesDsGame;
 
 // Resolve the flashcart's argv[0] to a drive-qualified .nds path.

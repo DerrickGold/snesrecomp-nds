@@ -51,6 +51,10 @@ _Static_assert(kPageSize && !(kPageSize & (kPageSize - 1u)),
                "ROM cache pages must be a power of two");
 _Static_assert(kCacheSlots > 0 && kCacheSlots < kUncached, "ROM cache slots must fit the page table");
 #if SNESDS_STOCK_RAM
+#if SNESDS_STOCK_RASTER_RESERVE
+_Static_assert(SNESDS_STOCK_ROM_CACHE_SIZE % kPageSize == 0,
+               "Primary ROM cache must use whole pages below the raster tables");
+#endif
 _Static_assert(SNESDS_STOCK_ROM_CACHE2_SIZE <= 256u * 1024u &&
                SNESDS_STOCK_ROM_CACHE2_SIZE % kPageSize == 0,
                "secondary ROM cache must use whole pages within its 256 KiB reservation");

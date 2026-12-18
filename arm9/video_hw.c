@@ -26,6 +26,8 @@
 //     mode 7 at 24 KB (screen base 12). Tiles: BG1 4bpp at 48 KB (char base 3), BG2 4bpp
 //     at 80 KB (5), BG3 2bpp as 8bpp at 112 KB (7), mode 7 8bpp at 176 KB (11).
 //     A separate BG2 band uses tiles at 208 KB (13) and borrows the Mode 7 map area.
+//     A changing 4bpp BG1 can borrow 176-208 KB while neither Mode 7
+//     nor the fixed-colour plane needs it. Its char base changes at VBlank.
 //   bank E = main OBJ, 2D mapping: SNES OBJ table 0 -> tile columns 0-15, table 1 -> 16-31.
 //   bank F = BG extended palette slots 2-3: SNES BG3's 4-colour palettes, so the
 //     standard BG palette is CGRAM as-is for both the 4bpp layers and mode 7.
@@ -44,8 +46,10 @@
 //  -DSNESDS_VIDEO_MODE0=1: bands in SNES Mode 0 show up to three of its 2bpp layers on DS
 //    BG0-2 as 256-colour text layers with extended palettes (a racing game's horizon over
 //    a Mode 7 floor). The layers reuse the Mode 1 tile areas, so a frame shows Mode 0
-//    layers only when no line shows a Mode 1 layer. One DS priority per layer: BG1/BG2 in
+//    layers only when no line shows a Mode 1 or Mode 2 layer. One DS priority per layer: BG1/BG2 in
 //    front of BG3/BG4, per-tile priority ignored.
+//  -DSNESDS_VIDEO_MODE2=1: the two 4bpp backgrounds share Mode 1 tile storage.
+//    Uniform offsets across eligible BG3 table columns become per-line scroll.
 //  -DSNESDS_OBJ_TABLES=2: a game that rewrites OAM part-way down the screen gets both tables:
 //    sprites of the first above the line where the rewrite took effect, sprites of the
 //    second below it, each with the OBSEL in force for it. The second table's OBJ tiles go
@@ -114,6 +118,12 @@
 #define SNESDS_VIDEO_M7_TILE0 0
 #endif
 
+#ifndef SNESDS_VIDEO_MODE2
+#define SNESDS_VIDEO_MODE2 0
+#endif
+#if SNESDS_VIDEO_MODE2
+#include "video_mode2.h"
+#endif
 #ifndef SNESDS_VIDEO_MODE0
 #define SNESDS_VIDEO_MODE0 0
 #endif
@@ -126,7 +136,23 @@
 
 extern Snes *g_snes;
 
-static SNESRECOMP_HOT_DISPATCH_BSS uint32_t s_line_gen, s_window_gen, s_cgram_gen;
+static SNESRECOMP_HOT_DISPATCH_BSS uint32_t s_line_gen, s_capture_gen, s_cgram_gen;
+static inline uint32_t LineRegisterGeneration(void)
+{
+#ifdef SNESRECOMP_HAS_PPU_LINE_GENERATION
+    return sr_ppu_line_register_generation();
+#else
+    return g_sr_ppu_reg_gen;
+#endif
+}
+static inline uint32_t CaptureGeneration(void)
+{
+#ifdef SNESRECOMP_HAS_PPU_LINE_GENERATION
+    return sr_ppu_line_generation();
+#else
+    return g_sr_ppu_reg_gen + g_sr_ppu_window_gen;
+#endif
+}
 static bool s_cgram_valid;
 static uint16_t s_subscreen_fallback, s_subtract_color;
 static uint16_t s_bg2_backdrop;  // bit 15 marks an active backdrop override
@@ -238,12 +264,6 @@ typedef struct {
     uint32_t layer_window_select, layer_window_bounds;
 } FrameRegs;
 
-typedef struct {
-    uint32_t base_word;  // SNES word address of tile 0
-    uint8_t bpp;         // 2 or 4, 0 = not converted yet
-    bool opaque_zero;    // BG3 addend uses a palette entry for empty texels
-} TileWindow;
-
 // Entry k is loaded for DS line k. The trailing copies let Mode 7 keep
 // displaying the same frame if VBlank cannot restart HBlank DMA.
 typedef struct {
@@ -263,10 +283,10 @@ typedef struct {
     uint8_t src[kLines];             // line whose regs/scroll line k repeats (k = its own)
     uint16_t changes;                // lines k > 0 with src[k] == k: 0 = uniform frame
     bool use_affine, use_fixed_window, use_raster_subtract;
-    bool raster_affine, raster_bgcnt, raster_dispcnt;
-#if SNESDS_SPARSE_AFFINE
-    bool raster_scroll;
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+    bool bg1_spare;
 #endif
+    bool raster_affine, raster_bgcnt, raster_dispcnt, raster_scroll;
     bool use_m7_window;
 #if SNESDS_VIDEO_M7_TILE0
     uint8_t fill_words;  // 0 for BG3 only, 9 for fixed masks, 11 for per-line masks
@@ -299,7 +319,7 @@ _Static_assert(sizeof(SplitRaster) <= 16384 && sizeof(FixedRaster) <= 16384,
                "Compact DMA tables must fit bank G");
 #endif
 // Only non-affine frames use raster palette subtraction.
-static union {
+typedef union {
     uint32_t palette[kLines + 1][kRasterPaletteWords];
 #if SNESDS_VIDEO_M7_TILE0
     uint32_t fill[kRasterRows * kFullFillWords];
@@ -308,7 +328,20 @@ static union {
     SplitRaster split;
     FixedRaster fixed;
 #endif
-} s_raster[2] __attribute__((aligned(32)));
+} RasterTable;
+#if SNESDS_STOCK_RASTER_RESERVE
+typedef RasterTable RasterPair[2] __attribute__((aligned(32)));
+_Static_assert(SNESDS_STOCK_VIDEO_STAGE_ADDR + SNESDS_STOCK_VIDEO_STAGE_SIZE <= SNESDS_STOCK_ROM_CACHE_ADDR &&
+               SNESDS_STOCK_ROM_CACHE_ADDR + SNESDS_STOCK_ROM_CACHE_SIZE <= SNESDS_STOCK_RASTER_ADDR &&
+               SNESDS_STOCK_RASTER_ADDR + SNESDS_STOCK_RASTER_SIZE <= SNESDS_STOCK_GAME_STACK_ADDR,
+               "Raster reservation overlaps the staging buffers, ROM cache or game stack");
+_Static_assert(SNESDS_STOCK_RASTER_ADDR % 32u == 0 && sizeof(RasterTable) % 32u == 0 &&
+               sizeof(RasterPair) <= SNESDS_STOCK_RASTER_SIZE,
+               "Both raster DMA tables must fit and start on cache lines");
+#define s_raster (*(RasterPair *)(uintptr_t)SNESDS_STOCK_RASTER_ADDR)
+#else
+static RasterTable s_raster[2] __attribute__((aligned(32)));
+#endif
 static LineTables *volatile s_front;  // read by the vblank handler
 static SNESRECOMP_HOT_DISPATCH_BSS int s_back;
 static bool s_uploaded;  // the pending frame's bulk uploads finished
@@ -417,6 +450,25 @@ enum {
 };
 static const uint32_t kTileBase[3] = {48 * 1024, 80 * 1024, 112 * 1024};
 static const uint8_t kCharBase[3] = {3, 5, 7};
+_Static_assert(kTilesM7 + 1024 * 32 == kBg2BandTiles && kFixedTile == kTilesM7 + 16384,
+               "spare 4bpp window must end before the separate BG2 band");
+
+// Upload the Mode 7 map as usual. If BG1 still owns the tile plane, hold
+// its 16 KiB back until a VBlank can actually publish the new display.
+static inline bool Mode7NeedsTextPage(const LineTables *next)
+{
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+    return s_front && s_front->bg1_spare && next->use_affine;
+#else
+    return false;
+#endif
+}
+
+static inline void RestoreFixedTile(void)
+{
+    volatile uint32_t *dst = (volatile uint32_t *)((uint8_t *)BG_GFX + kFixedTile);
+    for (int row = 0; row < 8; row++) dst[row] = 0x11111111u;
+}
 
 static volatile bool s_pending;  // a prepared frame waits for the next vblank
 static void VblankHandler(void);
@@ -561,19 +613,28 @@ static __attribute__((noinline)) void CaptureLine(const Ppu *ppu, LineTables *t,
 #endif
     }
     const uint32_t window_h = ColourWindow(ppu);
-    const uint32_t layer_window_select = ppu->screenWindowed[0]
+    uint32_t layer_window_select = ppu->screenWindowed[0]
         ? ppu->windowsel & 0xfffffu : 0u;
+#if SNESDS_VIDEO_MODE2
+    // Pack the five two-bit window logic selectors above the five
+    // four-bit inputs. Keep the existing per-line record size.
+    if (layer_window_select && PPU_mode(ppu) == 2)
+        layer_window_select |= (uint32_t)(ppu->wbgobjlog & 0x3ffu) << 20;
+#endif
     const uint32_t layer_window_bounds = layer_window_select
         ? ppu->window1left | (uint32_t)ppu->window1right << 8 |
           (uint32_t)ppu->window2left << 16 | (uint32_t)ppu->window2right << 24 : 0u;
     const FrameRegs *prev = &t->regs[k ? t->src[k - 1] : 0];
-    if (k == 0 || k == s_bg3_hud_rows || g_sr_ppu_reg_gen != s_line_gen ||
+    // A window write can require this check even if its derived bounds
+    // are unchanged. Ignore redundant scroll pairs here as in ScanoutLine.
+    const uint32_t line_gen = LineRegisterGeneration();
+    if (k == 0 || k == s_bg3_hud_rows || line_gen != s_line_gen ||
         prev->window_h != window_h || prev->mosaic != ppu->mosaic ||
         prev->layer_window_select != layer_window_select ||
         prev->layer_window_bounds != layer_window_bounds ||
         prev->screenWindowed[0] != ppu->screenWindowed[0] ||
         prev->screenWindowed[1] != ppu->screenWindowed[1]) {
-        s_line_gen = g_sr_ppu_reg_gen;
+        s_line_gen = line_gen;
         t->regs[k] = (FrameRegs){.inidisp = ppu->inidisp, .obsel = ppu->obsel,
                                  .bgmode = ppu->bgmode, .m7sel = ppu->m7sel, .setini = ppu->setini,
                                  .mosaic = ppu->mosaic,
@@ -598,6 +659,21 @@ static __attribute__((noinline)) void CaptureLine(const Ppu *ppu, LineTables *t,
             t->scroll[k][l] = (ppu->hScroll[l] & 0x3ffu) |
                               ((uint32_t)(ppu->vScroll[l] + top + 1) & 0x3ffu) << 16;
         }
+#if SNESDS_VIDEO_MODE2
+        // VRAM is writable during blanking. Invalidate on blank and
+        // at frame start, then reuse the BG3 rows as HDMA changes the
+        // visible layers' scroll or window registers each scanline.
+        static Mode2Offsets offsets;
+        if (!k || PPU_forcedBlank(ppu)) offsets.key = 0;
+        if (PPU_mode(ppu) == 2 && !PPU_forcedBlank(ppu) && !PPU_bigTiles(ppu, 2)) {
+            Mode2ReadOffsets(&offsets, ppu->vram, ppu->bgXsc[2],
+                             ppu->hScroll[2], ppu->vScroll[2]);
+            for (unsigned l = 0; l < 2; ++l)
+                if ((ppu->screenEnabled[0] & (1u << l)) && !PPU_bigTiles(ppu, l))
+                    t->scroll[k][l] = Mode2Scroll(&offsets, l, ppu->hScroll[l],
+                                                  ppu->vScroll[l], RowOffset(k));
+        }
+#endif
         const int p = k ? t->src[k - 1] : 0;
         // Word compares: a frame with per-line HDMA gets here on every line, and the
         // library's byte-wise memcmp was 4% of such a frame.
@@ -615,7 +691,7 @@ static __attribute__((noinline)) void CaptureLine(const Ppu *ppu, LineTables *t,
     } else {
         t->src[k] = t->src[k - 1];
     }
-    s_window_gen = g_sr_ppu_window_gen;
+    s_capture_gen = CaptureGeneration();
 }
 
 // -DSNESDS_SCANOUT_ITCM=1 links the per-line path into ITCM. It runs once a scanline; a port
@@ -641,11 +717,10 @@ static void ScanoutLine(const Ppu *ppu, int line)
     }
 #endif
     LineTables *t = &s_tables[s_back];
-    // Neither counter moved since the line before was looked at: no register a line is
-    // drawn from was written, bar the Mode 7 matrix, which is read below on every line.
-    // The line before stood for its source's registers, so this one repeats that source.
+    // Repeated HDMA scroll pairs and window bounds can leave the visible
+    // state unchanged. Keep the Mode 7 matrix and OAM checks on every line.
     if (k != 0 && k != s_bg3_hud_rows &&
-        g_sr_ppu_reg_gen == s_line_gen && g_sr_ppu_window_gen == s_window_gen)
+        CaptureGeneration() == s_capture_gen)
         t->src[k] = t->src[k - 1];
     else
         CaptureLine(ppu, t, k);
@@ -931,6 +1006,16 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
     if (!t || !t->use_affine) s_staged_affine = NULL;
 #endif
     if (!t) return true;
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+    // No path can defer publication past here. The old HBlank DMA has
+    // stopped, leaving channel 3 free even for a four-channel scene.
+    if (s_front && s_front->bg1_spare && !t->bg1_spare) {
+        if (t->use_affine)
+            dmaCopyWords(3, (const uint8_t *)s_subtract_stage + kMode7PlaneBytes,
+                         (uint8_t *)BG_GFX + kTilesM7, kMode7PlaneBytes);
+        RestoreFixedTile();
+    }
+#endif
     // Raster effects temporarily borrow entries without changing the staged
     // image. Restore them after the old DMA is stopped, including late retries.
     if (s_front && t != s_front) {
@@ -1019,7 +1104,7 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
         HblankStart(1, t->scroll[0], 4, &REG_BG0HOFS, uniform);
 #endif
     } else {
-        HblankStart(0, t->scroll[0], 4, &REG_BG0HOFS, uniform);
+        HblankStart(0, t->scroll[0], 4, &REG_BG0HOFS, !t->raster_scroll);
         if (t->use_raster_subtract)
             HblankStart(1, s_raster[t == &s_tables[1]].palette[0], kRasterPaletteWords, BG_PALETTE, uniform);
         else if (t->use_fixed_window) {
@@ -1035,21 +1120,6 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
 }
 
 // ---- Tiles ----
-
-// SNES tile at word address `w` -> 8 DS rows (one uint32 each, nibble 0 = left pixel).
-static void ConvertTile(volatile uint32_t *dst, const uint16_t *vram, uint32_t w, int bpp)
-{
-    const uint32_t *L = s_planar_lut;
-    for (int r = 0; r < 8; r++) {
-        const uint16_t a = vram[(w + r) & 0x7fffu];
-        uint32_t row = L[a & 0xff] | L[a >> 8] << 1;
-        if (bpp == 4) {
-            const uint16_t b = vram[(w + 8 + r) & 0x7fffu];
-            row |= L[b & 0xff] << 2 | L[b >> 8] << 3;
-        }
-        dst[r] = row;
-    }
-}
 
 // SNES 2bpp tile -> DS 8bpp (16 uint32, byte = pixel), for the extended-palette layer.
 static void ConvertTile2To8(volatile uint32_t *dst, const uint16_t *vram, uint32_t w,
@@ -1128,12 +1198,12 @@ static void SyncWindow(TileWindow *win, uint32_t base_word, int bpp, int count,
             StageTile2(ds_tiles, slot, vram, w, opaque_zero, full);
         } else if (obj_layout && !full) {
             uint32_t tile[8];
-            ConvertTile(tile, vram, w, bpp);
+            PackTile4(tile, vram, w, s_planar_lut);
             uint32_t *dst = (uint32_t *)ds_tiles + slot * 8;
             if (!memcmp(dst, tile, sizeof tile)) continue;
             memcpy(dst, tile, sizeof tile);
         } else {
-            ConvertTile(ds_tiles + slot * 8, vram, w, bpp);
+            PackTile4(ds_tiles + slot * 8, vram, w, s_planar_lut);
         }
         if (obj_layout) {
             const unsigned window = win - s_obj_win;
@@ -1456,7 +1526,7 @@ static bool PrepareGpuTexture(const FrameRegs *r, const MapGeom *g, const Ppu *p
                                  (tx >= 32 ? 1024 : 0) + (tx & 31u);
             const uint16_t e = ppu->vram[map & 0x7fffu];
             uint32_t tile[8];
-            ConvertTile(tile, ppu->vram, tile_base + (e & 1023u) * 16u, 4);
+            PackTile4(tile, ppu->vram, tile_base + (e & 1023u) * 16u, s_planar_lut);
             const unsigned palette = (e >> 6) & 0x70u;
             volatile uint32_t *out = dst + ty * width * 16 + tx * 2;
             for (unsigned y = 0; y < 8; ++y, out += width * 2) {
@@ -1591,6 +1661,9 @@ static void ScanLayer(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
 // reachable from a map. A newly referenced tile may have changed while
 // hidden, so initialize it even when its dirty bits are clear this frame.
 static uint32_t s_synced_tiles[3][32];
+#ifndef SNESDS_RASTER_COMPOSITE
+static InactiveTextPage s_idle_text;
+#endif
 // A hidden tile needs a fresh conversion when it returns. Its previous
 // decoded bytes are still valid for comparison until the window changes.
 static uint32_t s_staged_bg3[32];
@@ -1618,7 +1691,7 @@ static void SyncMappedTiles(int layer, unsigned base, unsigned bpp,
             const unsigned n = 32 * group + __builtin_ctz(pending);
             const unsigned w = base + n * bpp * 4;
             if (bpp == 2) StageTile2(tiles, n, vram, w, opaque_zero, !(staged & (1u << (n & 31))));
-            else ConvertTile(tiles + n * 8, vram, w, bpp);
+            else PackTile4(tiles + n * 8, vram, w, s_planar_lut);
             ++g_snesds_video_hw_stats.tiles_converted;
         }
     }
@@ -1667,8 +1740,13 @@ static void PrepareBg(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
         if (split) s_map_key[low_bg] = low_key;
         g_snesds_video_hw_stats.maps_converted++;
     }
+    const int owner = layer == 1 && common_tiles ? 0 : layer;
+    unsigned chars = kCharBase[owner];
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+    if (owner == 0 && s_tables[s_back].bg1_spare) chars = kTilesM7 / 16384;
+#endif
     volatile uint32_t *tiles = layer == 2 ? s_bg3_tile_stage :
-        (volatile uint32_t *)((uint8_t *)BG_GFX + kTileBase[layer]);
+        (volatile uint32_t *)((uint8_t *)BG_GFX + chars * 16384u);
 #if SNESDS_VIDEO_SPARSE_UPDATES
     if (layer == 1 && common_tiles) {
         s_bg_win[1].bpp = 0; // Refresh its independent copy when the sources diverge.
@@ -1682,7 +1760,7 @@ static void PrepareBg(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
                tiles, false, opaque_zero);
 #endif
     static const uint16_t kSize[4] = {BG_32x32, BG_64x32, BG_32x64, BG_64x64};
-    const uint16_t common = (uint16_t)(kSize[g->size] | BG_TILE_BASE(kCharBase[layer == 1 && common_tiles ? 0 : layer]) |
+    const uint16_t common = (uint16_t)(kSize[g->size] | BG_TILE_BASE(chars) |
                                        (bpp == 2 ? BG_COLOR_256 : BG_COLOR_16));
     s_layer_cnt[layer] = (uint16_t)(common | BG_MAP_BASE(kMapOffset[layer] / 2048));
     if (split) s_layer_cnt[low_bg] = (uint16_t)(common | BG_MAP_BASE(kMapOffset[low_bg] / 2048));
@@ -1695,7 +1773,10 @@ static void PrepareBg(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
 // palettes: DS BG0 and BG2 both read slot 2 (BG0 through its alternate-slot bit), so BG2
 // takes palettes 8-15 there, and BG1 reads slot 3.
 enum { kM0Layers = 3 };
-static const uint32_t kM0TileBase[kM0Layers] = {112 * 1024, 48 * 1024, 208 * 1024};
+// The three Mode 0 ranges end at, or begin beyond, the borrowed page.
+static const uint32_t kM0TileBase[kM0Layers] = {112 * 1024, 48 * 1024, kBg2BandTiles};
+_Static_assert(112 * 1024 + 1024 * 64 == kTilesM7 && kBg2BandTiles + 768 * 64 == 256 * 1024,
+               "Mode 0 must leave the spare text page untouched");
 static const uint8_t kM0CharBase[kM0Layers] = {7, 3, 13};
 static const uint16_t kM0Tiles[kM0Layers] = {1024, 1024, 768};  // 8bpp tiles each area holds
 static TileWindow s_m0_win[kM0Layers];
@@ -1796,22 +1877,34 @@ static int LowBg(const Layering *layers, int layer)
     return -1;
 }
 
-static Layering AssignLayering(bool bg3prio, const bool present[3][2], const bool obj_present[4],
+static Layering AssignLayering(bool mode2, bool bg3prio, const bool present[3][2], const bool obj_present[4],
                                bool allow_split, bool allow_two_splits, bool record_stats)
 {
     enum { kObj = 4 };
     typedef struct { int8_t layer, high; } Slot;  // layer kObj+p = OBJ priority p
     Slot order[11];
     int n = 0;
-    if (bg3prio) order[n++] = (Slot){2, 1};
-    order[n++] = (Slot){kObj + 3, 0};
-    order[n++] = (Slot){0, 1}; order[n++] = (Slot){1, 1};
-    order[n++] = (Slot){kObj + 2, 0};
-    order[n++] = (Slot){0, 0}; order[n++] = (Slot){1, 0};
-    order[n++] = (Slot){kObj + 1, 0};
-    if (!bg3prio) order[n++] = (Slot){2, 1};
-    order[n++] = (Slot){kObj + 0, 0};
-    order[n++] = (Slot){2, 0};
+#if SNESDS_VIDEO_MODE2
+    if (mode2) {
+        // Each OBJ priority sits immediately above its matching tile
+        // priority: OBJ3, BG1h, OBJ2, BG2h, OBJ1, BG1l, OBJ0, BG2l.
+        for (int i = 0; i < 4; ++i) {
+            order[n++] = (Slot){kObj + 3 - i, 0};
+            order[n++] = (Slot){i & 1, i < 2};
+        }
+    } else
+#endif
+    {
+        if (bg3prio) order[n++] = (Slot){2, 1};
+        order[n++] = (Slot){kObj + 3, 0};
+        order[n++] = (Slot){0, 1}; order[n++] = (Slot){1, 1};
+        order[n++] = (Slot){kObj + 2, 0};
+        order[n++] = (Slot){0, 0}; order[n++] = (Slot){1, 0};
+        order[n++] = (Slot){kObj + 1, 0};
+        if (!bg3prio) order[n++] = (Slot){2, 1};
+        order[n++] = (Slot){kObj + 0, 0};
+        order[n++] = (Slot){2, 0};
+    }
 
     bool on[11];
     int pos[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
@@ -2002,6 +2095,9 @@ void SnesDs_VideoHwInit(int crop_top)
     s_default_crop_top = kCropTop = crop_top;
 #if SNESDS_STOCK_RAM
     memset(s_map_stage, 0, sizeof s_map_stage);
+#if SNESDS_STOCK_RASTER_RESERVE
+    memset(s_raster, 0, sizeof s_raster);
+#endif
 #if SNESDS_STOCK_HYBRID_IR_VIDEO_STAGE
     memset(s_bg3_tile_stage, 0, sizeof s_bg3_tile_stage);
 #endif
@@ -2028,12 +2124,14 @@ void SnesDs_VideoHwInit(int crop_top)
     lcdMainOnTop();
     memset((void *)BG_GFX, 0, 256 * 1024);
     memset((void *)SPRITE_GFX, 0, 32 * 1024);
-    volatile uint32_t *fixed_tile = (volatile uint32_t *)((uint8_t *)BG_GFX + kFixedTile);
-    for (int row = 0; row < 8; row++) fixed_tile[row] = 0x11111111u;
+    RestoreFixedTile();
     for (int i = 0; i < 128; i++) OAM[i * 4] = ATTR0_DISABLED;
     memset(g_sr_ppu_vram_dirty, 0xff, sizeof g_sr_ppu_vram_dirty);
     s_cgram_valid = false;
     s_front = NULL;
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+    s_idle_text = (InactiveTextPage){0};
+#endif
     s_back = 0;
 #ifdef SNESDS_GPU_COMPOSITE
     s_gpu_ready = s_gpu_front = s_gpu_back = s_gpu_texture_valid = false;
@@ -2450,7 +2548,8 @@ static void SnesDs_Blend(const FrameRegs *r, const Layering *layering, bool mode
         r->fixedColor != 0)
         return;
     uint16_t first = 0, second = 0;
-    for (int l = 0; l < 3; l++) {
+    const bool mode2 = SNESDS_VIDEO_MODE2 && PPU_mode(r) == 2;
+    for (int l = 0; l < (mode2 ? 2 : 3); l++) {
         const int low = LowBg(layering, l);
         const uint16_t ds = (uint16_t)(1u << l | (low >= 0 ? 1u << low : 0u));
         if ((math & 1u << l) && (main_on & 1u << l) && !(sub_on & 1u << l)) first |= ds;
@@ -2589,24 +2688,43 @@ static void PrepareFixedWindow(LineTables *t, int lines, int bg)
 typedef struct {
     uint8_t inside, outside;
     uint8_t left, right;
+#if SNESDS_VIDEO_MODE2
+    uint16_t second;
+#endif
 } MainLayerWindow;
 
 static bool DecodeMainLayerWindow(const FrameRegs *r, const Layering *layers,
                                   MainLayerWindow *out)
 {
     *out = (MainLayerWindow){.inside = 0x3f, .outside = 0x3f, .left = 1, .right = 0};
-    if (PPU_forcedBlank(r) || PPU_mode(r) != 1) return true;
-    const unsigned selected = r->screenWindowed[0] & r->screenEnabled[0] & 0x17u;
+    const bool mode2 = SNESDS_VIDEO_MODE2 && PPU_mode(r) == 2;
+    if (PPU_forcedBlank(r) || (PPU_mode(r) != 1 && !mode2)) return true;
+    const unsigned selected = r->screenWindowed[0] & r->screenEnabled[0] & (mode2 ? 0x13u : 0x17u);
     int window = -1;
+#if SNESDS_VIDEO_MODE2
+    unsigned rule = 0;
+#endif
     for (int layer = 0; layer < 5; ++layer) {
         if (!(selected & (1u << layer))) continue;
         const unsigned flags = r->layer_window_select >> (4 * layer) & 15u;
         const unsigned enables = flags & 10u;
         if (!enables) continue;
-        if (enables == 10u) return false;
-        const int selected_window = enables == 2u ? 0 : 1;
+        int selected_window = enables == 2u ? 0 : 1;
+        if (enables == 10u) {
+#if SNESDS_VIDEO_MODE2
+            if (!mode2) return false;
+            selected_window = 2;
+            const unsigned op = r->layer_window_select >> (20 + 2 * layer) & 3u;
+            if (window == 2 && rule != (flags | op << 4)) return false;
+            rule = flags | op << 4;
+#else
+            return false;
+#endif
+        }
         if (window >= 0 && window != selected_window) return false;
         window = selected_window;
+        // For a combined mask (window 2), both inversions are
+        // applied by Mode2Window and bit 4 of the nibble is clear.
         const bool inverted = (flags & (1u << (2 * window))) != 0;
         unsigned planes = 1u << layer;
         const int low = layer < 3 ? LowBg(layers, layer) : -1;
@@ -2614,6 +2732,16 @@ static bool DecodeMainLayerWindow(const FrameRegs *r, const Layering *layers,
         if (inverted) out->outside &= (uint8_t)~planes;
         else out->inside &= (uint8_t)~planes;
     }
+#if SNESDS_VIDEO_MODE2
+    if (window == 2) {
+        Mode2Ranges ranges;
+        if (!Mode2Window(rule & 15u, rule >> 4, r->layer_window_bounds, &ranges)) return false;
+        out->left = ranges.left;
+        out->right = ranges.right;
+        out->second = WindowRange(ranges.left2, ranges.right2);
+        return true;
+    }
+#endif
     if (window >= 0) {
         out->left = (uint8_t)(r->layer_window_bounds >> (16 * window));
         out->right = (uint8_t)(r->layer_window_bounds >> (16 * window + 8));
@@ -2980,6 +3108,9 @@ void SnesDs_VideoHwPrepare(void)
     const FrameRegs *src[3] = {NULL, NULL, NULL}, *m7 = NULL, *obj = NULL;
     uint8_t modes_seen = 0;
     bool subscreen_bg3 = false;
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+    bool fixed_candidate = false;
+#endif
     unsigned bg2_conflicts = 0;
 #if SNESDS_RASTER_ROW_INDEX
     int row_count = 0;
@@ -2996,9 +3127,13 @@ void SnesDs_VideoHwPrepare(void)
         if (PPU_forcedBlank(r)) continue;
         if (!obj && (r->screenEnabled[0] & 0x10)) obj = r;
         if (mode == 7 && !m7 && (r->screenEnabled[0] & 1)) m7 = r;
-        if (mode != 1) continue;
-        subscreen_bg3 |= (r->screenEnabled[1] & 4u) != 0;
-        for (int l = 0; l < 3; l++) {
+        const bool mode2 = SNESDS_VIDEO_MODE2 && mode == 2;
+        if (mode != 1 && !mode2) continue;
+        if (!mode2) subscreen_bg3 |= (r->screenEnabled[1] & 4u) != 0;
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+        if (!mode2 && FixedWindowLine(r)) fixed_candidate = true;
+#endif
+        for (int l = 0; l < (mode2 ? 2 : 3); l++) {
             if (!(r->screenEnabled[0] & (1 << l))) continue;
             if (!src[l]) src[l] = r;
             else if (!SameLayerSource(src[l], r, l)) {
@@ -3013,7 +3148,7 @@ void SnesDs_VideoHwPrepare(void)
     for (int m = 0; m < 8; m++)
         if (modes_seen & (1u << m)) st->mode_frames[m]++;
 #if SNESDS_VIDEO_MODE0
-    // Mode 0 layers show only in a frame with no Mode 1 layer: they use the same tile areas.
+    // Mode 0 layers show only in a frame with no Mode 1 or 2 layer: they use the same tile areas.
     const FrameRegs *m0 = NULL;
     if ((modes_seen & 1u) && !src[0] && !src[1] && !src[2])
         for (int k = 0; k < kLines && !m0; k++) {
@@ -3068,7 +3203,8 @@ void SnesDs_VideoHwPrepare(void)
         }
     }
     const FrameRegs *mode1 = src[0] ? src[0] : src[1] ? src[1] : src[2] ? src[2] : &t->regs[0];
-    s_layering = AssignLayering(PPU_bg3priority(mode1), present, obj_present, !m7,
+    const bool mode2_order = SNESDS_VIDEO_MODE2 && PPU_mode(mode1) == 2 && !src[2];
+    s_layering = AssignLayering(mode2_order, PPU_bg3priority(mode1), present, obj_present, !m7,
                                 !m7 && !src[2] && !subscreen_bg3, true);
     const Layering *L = &s_layering;
     const int split = L->low_layer[1];
@@ -3110,6 +3246,22 @@ void SnesDs_VideoHwPrepare(void)
     const bool common_tiles = SNESDS_VIDEO_SPARSE_UPDATES && src[0] && src[1] &&
         s_scan[0].key && s_scan[1].key && !PPU_bigTiles(src[0], 0) && !PPU_bigTiles(src[1], 1) &&
         PPU_bgTileAdr(src[0], 0) == PPU_bgTileAdr(src[1], 1);
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+    // The displayed and prepared frame can have different owners. No
+    // direct write may borrow a page while the previous scan still reads
+    // it. BeginScanout waits until the last pending frame has committed.
+    const LineTables *front = s_front;
+    const bool was_spare = front && front->bg1_spare;
+    BindTextPages(&s_idle_text, &s_bg_win[0], ppu, ppu->surfaceBindingGeneration);
+    const bool available = front && !front->use_affine && !front->use_fixed_window &&
+        !m7 && !fixed_candidate && !(modes_seen & ~6u);
+    t->bg1_spare = src[0] && UseSpareTextPage(was_spare, available, s_bg_win[0].bpp == 4,
+        s_bg_win[0].base_word, PPU_bgTileAdr(src[0], 0), g_sr_ppu_vram_dirty, s_synced_tiles[0],
+        !s_scan[0].key || PPU_bigTiles(src[0], 0) ? NULL : s_scan[0].referenced,
+        common_tiles ? s_scan[1].referenced : NULL);
+    SwitchTextPage(&s_idle_text, &s_bg_win[0], s_synced_tiles[0], available && src[0],
+                   was_spare, t->bg1_spare, (kFixedTile - kTilesM7) / 32u);
+#endif
     for (int l = 0; l < 3; l++)
         if (src[l]) PrepareBg(src[l], l, l == 2 ? 2 : 4, &geom[l], map_changed[l],
                               LowBg(L, l), (sub || gpu) && l == 2, common_tiles);
@@ -3224,7 +3376,7 @@ void SnesDs_VideoHwPrepare(void)
         bool low_present[3][2];
         memcpy(low_present, present, sizeof low_present);
         low_present[1][1] = false;
-        const Layering low = AssignLayering(PPU_bg3priority(mode1), low_present,
+        const Layering low = AssignLayering(false, PPU_bg3priority(mode1), low_present,
                                             obj_present, true, false, false);
         if (memcmp(low.low_layer, L->low_layer, sizeof L->low_layer) == 0 &&
             memcmp(low.obj, L->obj, sizeof L->obj) == 0 &&
@@ -3254,15 +3406,22 @@ void SnesDs_VideoHwPrepare(void)
 #else
     const bool sparse = false;
 #endif
-    if (!sparse) {
+    // Sparse tiled frames often have just one HUD or window split. With
+    // no independently changing rows, decide each DMA stream from the
+    // captured runs before copying their values over the rest of the screen.
+    const bool text_runs = !uniform && !m7 && !gpu && !bg2_priority_bands &&
+        t->changes < kLines / 2;
+    if (!sparse && !text_runs) {
         for (int k = 1; k < lines; k++)
             if (t->src[k] != k) memcpy(t->scroll[k], t->scroll[k - 1], 3 * sizeof t->scroll[0][0]);
+        for (int bg = 2; bg < 4; bg++) {
+            const int layer = L->low_layer[bg - 2];
+            if (layer >= 0)
+                for (int k = 0; k < lines; k++) t->scroll[k][bg] = t->scroll[k][layer];
+        }
     }
-    for (int bg = 2; bg < 4; bg++) {
-        const int layer = L->low_layer[bg - 2];
-        if (layer >= 0)
-            for (int k = 0; k < lines; k++) t->scroll[k][bg] = t->scroll[k][layer];
-    }
+    // The first affine frame after tiled BG1 must flush both full planes,
+    // even if the SNES did not touch VRAM while the DS page was borrowed.
     if (m7) PrepareMode7(m7, !s_m7_valid);
     SnesDs_Blend(mode1, L, m7 != NULL);
 #if SNESDS_VIDEO_M7_WINDOW
@@ -3341,6 +3500,10 @@ void SnesDs_VideoHwPrepare(void)
                     (split >= 0) << 4 | !uniform << 5);
 #endif
     if (any_dirty) {
+#if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
+        // Consume both pre- and post-OBJ writes before clearing this frame.
+        InvalidateIdleTiles(&s_idle_text, g_sr_ppu_vram_dirty);
+#endif
         for (int l = 0; l < 3; l++) {
             if (src[l]) continue;
 #if SNESDS_VIDEO_MODE0
@@ -3376,7 +3539,7 @@ void SnesDs_VideoHwPrepare(void)
     for (int k = 0; k < lines; k++) {
 #endif
         if (t->src[k] != k) {  // same registers as the line before
-            if (sparse) continue;
+            if (sparse || text_runs) continue;
             t->dispcnt[k] = t->dispcnt[k - 1];
             if (gpu) t->scroll[k][0] = 0;
             t->window_dma[k] = t->window_dma[k - 1];
@@ -3403,10 +3566,10 @@ void SnesDs_VideoHwPrepare(void)
                 cnt[slot] |= BG_PRIORITY(m0_bg[slot] < 2 ? 1 : 2);
             }
 #endif
-        } else if (mode == 1) {
+        } else if (mode == 1 || (SNESDS_VIDEO_MODE2 && mode == 2)) {
             // Priorities from AssignLayering. A layer drawn only by its low half uses the
             // low half's level.
-            for (int l = 0; l < 3; l++) {
+            for (int l = 0; l < (mode == 1 ? 3 : 2); l++) {
                 if ((on & (1 << l)) && src[l]) dispcnt |= DISPLAY_BG0_ACTIVE << l;
                 const bool high = present[l][1] || !present[l][0];
                 cnt[l] |= BG_PRIORITY(L->bg[l][high]);
@@ -3475,6 +3638,12 @@ void SnesDs_VideoHwPrepare(void)
                 else {
                     dispcnt |= DISPLAY_WIN0_ON;
                     t->window_dma[k] = WindowRange(window.left, window.right);
+#if SNESDS_VIDEO_MODE2
+                    if (window.second) {
+                        dispcnt |= DISPLAY_WIN1_ON;
+                        t->window_dma[k] |= (uint32_t)window.second << 16;
+                    }
+#endif
                 }
             }
         }
@@ -3487,26 +3656,34 @@ void SnesDs_VideoHwPrepare(void)
         t->bgcnt[k][0] = cnt[0] | (uint32_t)cnt[1] << 16;
         t->bgcnt[k][1] = cnt[2] | (uint32_t)cnt[3] << 16;
     }
-    t->window_dma[kLines] = t->window_dma[kLines - 1];
-
 
     // Brightness from the first line (no per-line fades yet). Forced blank on that line
     // blacks the whole screen: a DS line with no layers would show the backdrop colour.
-    s_forced_blank = PPU_forcedBlank(&t->regs[0]);
-    s_brightness = s_forced_blank ? -16 : PPU_brightness(&t->regs[0]) * 16 / 15 - 16;
+    // Mode 2 can use forced blank around a short visible band for
+    // VRAM transfers. Use the brightness of its first visible layer.
+    const FrameRegs *brightness = mode2_order ? mode1 : &t->regs[0];
+    s_forced_blank = PPU_forcedBlank(brightness);
+    s_brightness = s_forced_blank ? -16 : PPU_brightness(brightness) * 16 / 15 - 16;
     // A HUD scroll split can leave all the control registers constant.
     // Use HBlank DMA for a register group only if one of its values changes.
+    if (text_runs) {
+        const TextRaster change = StageTextControls(t->src, lines, t->scroll, t->bgcnt,
+            t->dispcnt, t->use_fixed_window || t->use_layer_window ? t->window_dma : NULL,
+            DISPLAY_BG3_ACTIVE, L->low_layer);
+        t->raster_scroll = change.scroll;
+        t->raster_bgcnt = change.bgcnt;
+        t->raster_dispcnt = change.dispcnt;
+    } else
 #if SNESDS_SPARSE_AFFINE
     if (sparse) {
         PrepareAffineControls(t);
 #if SNESDS_VIDEO_M7_SPLIT_ADD
         t->split_add = PrepareSplitAdd(t);
 #endif
-    } else {
-        t->raster_scroll = !uniform;
-#else
-    {
+    } else
 #endif
+    {
+        t->raster_scroll = !uniform;
         uint32_t bgcnt_change = 0, dispcnt_change = 0;
         for (int k = 1; k < lines; ++k) {
             bgcnt_change |= (t->bgcnt[k][0] ^ t->bgcnt[0][0]) |
@@ -3516,6 +3693,7 @@ void SnesDs_VideoHwPrepare(void)
         t->raster_bgcnt = bgcnt_change != 0;
         t->raster_dispcnt = dispcnt_change != 0;
     }
+    t->window_dma[kLines] = t->window_dma[kLines - 1];
 #if SNESDS_SPARSE_AFFINE
 #if SNESDS_VIDEO_M7_SPLIT_ADD
     if (t->use_affine && !t->split_add) {
@@ -3568,10 +3746,8 @@ void SnesDs_VideoHwPrepare(void)
             if (t->raster_scroll) DC_FlushRange(t->scroll, sizeof t->scroll);
         } else
 #endif
-        if (t->raster_scroll) FlushRasterTable(t->scroll, sizeof t->scroll[0], t->use_affine);
-#else
-        if (!uniform) FlushRasterTable(t->scroll, sizeof t->scroll[0], t->use_affine);
 #endif
+        if (t->raster_scroll) FlushRasterTable(t->scroll, sizeof t->scroll[0], t->use_affine);
         if (t->raster_affine) {
 #if SNESDS_VIDEO_M7_VRAM_G
             PlanAffineUpload(t);
@@ -3693,7 +3869,8 @@ static void UploadVideo(int channel)
 #endif
     CopyUpdates(channel, &s_bg3_upload, s_bg3_tile_stage, (uint8_t *)BG_GFX + kTileBase[2]);
 #if SNESDS_VIDEO_SPARSE_UPDATES
-    for (unsigned plane = 0; plane < 2; ++plane) {
+    const unsigned planes = Mode7NeedsTextPage(&s_tables[s_back]) ? 1 : 2;
+    for (unsigned plane = 0; plane < planes; ++plane) {
         const PlaneUpdates *p = &s_m7_upload[plane];
         const uint8_t *stage = (const uint8_t *)s_subtract_stage + plane * kMode7PlaneBytes;
         uint8_t *dest = (uint8_t *)BG_GFX + (plane ? kTilesM7 : kMapM7);
@@ -3770,6 +3947,13 @@ static bool Commit(bool keep_raster)
     // A VBlank that began on time can still run long. Keep the pending
     // frame and the active DMA stream until we can publish from row zero.
     if (keep_raster && !RasterPublishWindow(REG_VCOUNT)) return false;
+    // Allow at least 32 lines before the register deadline for the final
+    // 16 KiB DMA (about seven lines on hardware). Retry with the same
+    // staged bytes on a late VBlank, without exposing them to tiled BG1.
+    if (Mode7NeedsTextPage(next) && REG_VCOUNT > kLastRasterPublishLine - 32) {
+        HblankRestart(s_front, keep_raster);
+        return false;
+    }
 #ifdef SNESDS_GPU_COMPOSITE
     if (s_gpu_back) g_snesds_gpu_frames++;
     s_gpu_front = s_gpu_back;
@@ -3790,7 +3974,12 @@ static bool Commit(bool keep_raster)
         if (next->window_moves) BG_PALETTE[241] = next->window_color;
     } else if (next->use_layer_window) {
         REG_WIN0V = kLines;
+#if SNESDS_VIDEO_MODE2
+        REG_WIN1V = kLines;
+        REG_WININ = next->layer_window_inside * 0x101u;
+#else
         REG_WININ = next->layer_window_inside;
+#endif
         REG_WINOUT = next->layer_window_outside;
     }
 #if SNESDS_VIDEO_M7_WINDOW
@@ -3920,8 +4109,9 @@ static void VblankHandler(void)
     if (s_pending && (!keep_raster || s_uploaded || enter <= kLastMode7UploadLine)) {
 #if SNESDS_HW_TRACE
 #if SNESDS_VIDEO_SPARSE_UPDATES
+        const bool held_tiles = Mode7NeedsTextPage(&s_tables[s_back]);
         if (!s_uploaded)
-            for (unsigned plane = 0; plane < 2; ++plane)
+            for (unsigned plane = 0; plane < (held_tiles ? 1u : 2u); ++plane)
                 for (unsigned i = 0; i < s_m7_upload[plane].count; ++i) {
                     const UploadSpan span = s_m7_upload[plane].ranges[i];
                     mode7_bytes += span.end - span.first;
@@ -3938,6 +4128,9 @@ static void VblankHandler(void)
             s_pending = false;
             g_snesds_video_hw_stats.commits++;
 #if SNESDS_HW_TRACE
+#if SNESDS_VIDEO_SPARSE_UPDATES
+            if (held_tiles) mode7_bytes += kMode7PlaneBytes;
+#endif
             flags |= SNESDS_TRACE_VIDEO_COMMIT;
 #endif
         }

@@ -39,6 +39,7 @@ go test ./...
 cc -std=c11 -O2 tools/video_updates_test.c -o /tmp/snesds-video-test
 /tmp/snesds-video-test
 sh tools/spc7_lockstep.sh
+sh tools/spc7_packets_test.sh
 sh diagnostics/build.sh
 ```
 
@@ -90,6 +91,14 @@ List placement alone does not create overlays. For a paged game, use the
 move ordinary fallback bodies to overlays and limit the number of fast
 bodies if the resident image still exceeds the available heap budget.
 
+For compact builds, [automatic executor splitting](TOOLS.md#automatic-packed-executor-placement)
+can retry once with fewer handlers if the first split is too large.
+Source `tools/fit_arm9.sh` and pass
+`snesds_fit_arm9` the port's CPU generation and core build function.
+The compiler supplies handler counts. `fit` chooses a prefix, verifies the
+linked size and writes `build/game/fit-final.json` after a successful planned
+link. Ports can keep the single-pass driver while adopting this support.
+
 Guest `-O2` and `-O3` enable promotion. Optional `-fdrop-unreached` is a
 separate size trade-off. Check computed transfers and host entry points
 before using it. Keep the placement policy constant when measuring a
@@ -108,11 +117,13 @@ export SNESDS_SPC_BATCHING=off
 . "$SNESDS_ROOT/tools/env.sh"
 ```
 
-1. Generate the game with `v2regen regen --compact-code` using the game's own ROM analysis and bank configuration. Compile the core against [runtime-sources.txt](runtime-sources.txt). Include [runtime-dsp1-sources.txt](runtime-dsp1-sources.txt) only for cartridges that need DSP-1. Use `SNESDS_RUNTIME_DEFS` and matching paging settings, including `SNESRECOMP_ROM_PAGING=1` for streamed ROM reads.
+1. Generate the game with `v2regen regen --compact-code` using the game's own ROM analysis and bank configuration. Compile the core against [runtime-sources.txt](runtime-sources.txt). Add [DSP-1](runtime-dsp1-sources.txt) or [experimental Super FX](PORTING.md#experimental-super-fx) support only when the cartridge requires it. Super FX ports can include [the optional ITCM helper list](itcm_superfx.txt) when space permits. Use `SNESDS_RUNTIME_DEFS` and matching paging settings, including `SNESRECOMP_ROM_PAGING=1` for streamed ROM reads.
 2. Implement [`SnesDsGame`](include/snesds.h) and call `SnesDs_Run`. Start with `spc_live_ports` enabled. Keep the original sound handshake until a driver-specific shortcut matches the reference.
 3. Set `SNESDS_CORE_LIB` and `SNESDS_PORT_DIR` for the game. Build [ARM7](tools/build_arm7.sh) and [ARM9](tools/build_arm9.sh) under the same configuration. [Package the cartridge](tools/pack_cartridge.sh) with the port's NitroFS tree. Keep the [memory layout](PORTING.md#memory-layout) consistent across the core, both processors and packaging.
 4. For an external ROM, supply `external_rom` and `external_rom_sha256` for the expected headerless image. Pass the launch path when available so the runtime can look beside the cartridge. Keep game data and firmware out of the shared source tree.
 5. Test reset, gameplay and transitions on the same inputs. Compare WRAM, pixels and audio separately. Check the link map and peak allocations, then time a sustained scene on hardware.
+
+The [audio checklist](PORTING.md#2-start-with-spc-on-arm7) explains how to test the optional IPL handshake and grouped packet polls. Leave transfer batching off until you have checked your driver's timing.
 
 The [full checklist](PORTING.md) covers renderer switches, sound uploads, overlays, ROM paging and validation. The [performance guide](PERFORMANCE.md) explains why a smaller executable, fewer instructions and faster frames can lead to different choices.
 

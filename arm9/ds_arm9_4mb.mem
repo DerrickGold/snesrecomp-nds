@@ -6,7 +6,8 @@
  *   (The ARM7's 256 KiB sample cache is VRAM banks C and D, not main RAM.)
  * 0x02380000 - 0x0238ffff: ARM7 image.
  * 0x02390000 - 0x0239ffff: ARM9 tilemap staging.
- * 0x023a0000 - 0x023dffff: ROM page cache.
+ * 0x023a0000 - 0x023dffff: ROM page cache. SNESDS_STOCK_RASTER_RESERVE
+ *   gives 0x023c6000 - 0x023dffff to the two ARM9 raster buffers.
  * 0x023e0000 - 0x023fffff: retail boot/transfer area and game stack.
  * The packed-IR profile starts the second ROM cache run at 0x0230e000 and audio
  * at 0x0234e000. It divides the area

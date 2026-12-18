@@ -1,0 +1,60 @@
+# Optional hot runtime and math helpers for static Super FX programs.
+# Use after the runtime and compact lists. Build core objects with
+# -ffunction-sections. No translated page addresses are selected here.
+?cpu_trace_block
+?cpu_trace_block_clocked
+?sr_gsu_step@gsu.o
+?sr_gsu_latch_rom@gsu.o
+?sr_gsu_linear_rom@gsu.o
+?sr_gsu_linear_rom_pair@gsu.o
+?sr_gsu_plot@gsu.o
+?sr_gsu_plot_span@gsu.o
+?sr_gsu_plot_rows@gsu.o
+?gsu_pixel_row@gsu.o
+?gsu_pixel_row.isra.0@gsu.o
+?gsu_pixel_commit@gsu.o
+?gsu_span_edge@gsu.o
+?fx_clear@program.o
+?fx_sz@program.o
+?fx_sz8@program.o
+?fx_linear@program.o
+?fx_cv@program.o
+?fx_sum16@program.o
+?fx_sum_cv@program.o
+?fx_sum_c@program.o
+?fx_ram_bank@program.o
+?fx_ram_word@program.o
+?fx_ram_store_word@program.o
+?fx_ram_read_pair@program.o
+?fx_ram_copy_pair@program.o
+?sr_product16@program.o
+?fx_load@program.o
+?fx_store@program.o
+?fx_q15_registers@program.o
+?fx_q15_value@program.o
+?fx_fill_loop@program.o
+?sr_gsu_run_indexed@program.o
+# ARM GCC specializes these helpers when it propagates a constant
+# carry or transfer width. Keep those variants with their base functions.
+?fx_sum16.constprop.0@program.o
+?fx_sum16.constprop.1@program.o
+?fx_sum_cv.constprop.0@program.o
+?fx_sum_cv.constprop.1@program.o
+?fx_sum_c.constprop.0@program.o
+?fx_sum_c.constprop.1@program.o
+?fx_load.constprop.0@program.o
+?fx_load.constprop.1@program.o
+?fx_store.constprop.0@program.o
+?fx_store.constprop.1@program.o
+?fx_flag.constprop.0@program.o
+?fx_flag.constprop.1@program.o
+?fx_product.constprop.0@program.o
+?fx_product.constprop.1@program.o
+?fx_arithmetic.constprop.0@program.o
+?fx_arithmetic.constprop.1@program.o
+?fx_transfer.constprop.0@program.o
+?fx_transfer.constprop.1@program.o
+?fx_inc.constprop.0@program.o
+?fx_inc.constprop.1@program.o
+?fx_mult.constprop.0@program.o
+?fx_mult.constprop.1@program.o

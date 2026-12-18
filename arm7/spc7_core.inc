@@ -251,7 +251,11 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
                 // MOV abs / taken BEQ is eight cycles. Keep the poll phase and
                 // stop skipping before the timer becomes readable or the slice ends.
                 const uint32_t ready = SPC7_IDLE_SKIP(ad, base + cyc);
-                const uint32_t budget = limit - cyc;
+                uint32_t budget = limit - cyc;
+#ifdef SPC7_POLL_STOP
+                // The scalar poll slice is shorter than one eight-cycle iteration.
+                if (s_poll_stop == POLL_ARMED) budget = 0;
+#endif
                 const uint32_t until = ready < budget ? ready : budget;
                 if (until != 0) cyc += (until - 1u) & ~7u;
             }
@@ -282,6 +286,15 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
         case 0xdf: if (c || a > 0x99u) { a = (a + 0x60u) & 0xffu; c = 1; } if (h || (a & 15u) > 9u) a = (a + 6u) & 0xffu; NZ(a); break;
         case 0xcf: { const uint32_t w = a * y; a = w & 0xffu; y = (w >> 8) & 0xffu; NZ(y); } break;
         case 0xef: case 0xff:
+#ifdef SPC7_POLL_STOP
+            // STOP/SLEEP charge the rest of the current slice. Re-enter on
+            // the exact scalar beat containing this instruction instead.
+            if (s_poll_stop == POLL_ARMED) {
+                s_poll_stop = POLL_SLEEP;
+                --pc;
+                goto save_state;
+            }
+#endif
             st->stopped = 1;
             if (stop_elapsed) *stop_elapsed = cyc + 1u;
             cyc = limit;
@@ -295,7 +308,13 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
             break;
         }
         cyc += op_cycles;
+#ifdef SPC7_POLL_STOP
+        if (__builtin_expect(s_poll_stop == POLL_WRITE, 0)) break;
+#endif
     }
+#ifdef SPC7_POLL_STOP
+save_state:
+#endif
     st->pc = pc & 0xffffu; st->a = a; st->x = x; st->y = y; st->sp = sp;
     st->c = c; st->zv = zv; st->nv = nv; st->v = v; st->h = h; st->p = dp != 0;
     return cyc;

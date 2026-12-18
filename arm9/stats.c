@@ -270,6 +270,9 @@ static void SamplePanel(u32 now)
     u32 known = rom + ppu + apu;
 #if SNESDS_STOCK_RAM
     used += SNESDS_STOCK_GAME_STACK_SIZE;
+#if SNESDS_STOCK_RASTER_RESERVE
+    used += SNESDS_STOCK_RASTER_SIZE;
+#endif
 #endif
 #if SNESDS_ROM_SHADOW || SNESDS_ROM_PAGING
     const SnesDsRomShadowStats *rom_stats = &g_snesds_rom_shadow_stats;

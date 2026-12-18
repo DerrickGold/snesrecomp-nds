@@ -6,6 +6,7 @@
 
 #define SNESDS_VIDEO_SPARSE_UPDATES 1
 #include "../arm9/video_updates.h"
+#include "../arm9/video_mode2.h"
 #include "../arm9/video_m7_fill.h"
 
 static uint32_t seed = 0x42;
@@ -13,6 +14,250 @@ static uint32_t sample(void)
 {
     seed = seed * 1664525u + 1013904223u;
     return seed;
+}
+
+static void CheckTextPages(void)
+{
+    uint32_t needed[32] = {1}, synced[32] = {1}, second[32] = {0};
+    uint32_t dirty[128] = {0};
+    for (unsigned f = 0; f < 2; ++f) {
+        assert(!UseSpareTextPage(f, false, true, 0x3000, 0, dirty, synced, needed, NULL));
+        assert(!UseSpareTextPage(f, true, false, 0x3000, 0, dirty, synced, needed, NULL));
+        // Switch only into an inactive page. No updates keep the active page.
+        assert(UseSpareTextPage(f, true, true, 0x3000, 0, dirty, synced, needed, NULL) == !f);
+        assert(UseSpareTextPage(f, true, true, 0, 0, dirty, synced, needed, NULL) == !!f);
+    }
+    dirty[0] = 4; // tile 1 is outside the first layer's references
+    assert(UseSpareTextPage(true, true, true, 0, 0, dirty, synced, needed, NULL));
+    second[0] = 2;
+    assert(!UseSpareTextPage(true, true, true, 0, 0, dirty, synced, needed, second));
+    synced[0] |= 2;
+    assert(!UseSpareTextPage(true, true, true, 0, 0, dirty, synced, needed, second));
+    dirty[0] = 0;
+    assert(UseSpareTextPage(true, true, true, 0, 0, dirty, synced, needed, second));
+    assert(!UseSpareTextPage(true, true, true, 0, 0, dirty, synced, NULL, NULL));
+    needed[8] = synced[8] = 1;
+    dirty[0] = 2; // 0x7000 + tile 256 wraps to VRAM zero
+    assert(!UseSpareTextPage(true, true, true, 0x7000, 0x7000, dirty, synced, needed, NULL));
+
+    // Check every 4bpp tile against a pixel-by-pixel read, including mirrors.
+    static uint16_t vram[32768];
+    uint32_t lut[256] = {0};
+    for (unsigned i = 0; i < 256; ++i)
+        for (unsigned x = 0; x < 8; ++x)
+            lut[i] |= ((i >> (7 - x)) & 1u) << (4 * x);
+    for (unsigned w = 0; w < 32768; ++w) vram[w] = sample();
+    for (unsigned w = 0; w < 65536; w += 16) {
+        uint32_t packed[8];
+        PackTile4(packed, vram, w, lut);
+        for (unsigned y = 0; y < 8; ++y) {
+            for (unsigned x = 0; x < 8; ++x) {
+                unsigned pixel = 0;
+                for (unsigned p = 0; p < 4; ++p) {
+                    unsigned bits = vram[(w + y + 8 * (p / 2)) & 32767u];
+                    pixel |= ((bits >> (7 - x + 8 * (p & 1))) & 1u) << p;
+                }
+                assert(pixel == ((packed[y] >> (4 * x)) & 15u));
+            }
+        }
+    }
+}
+
+static void CheckInactivePage(void)
+{
+    enum { fixed_tile = 512 };
+    static uint16_t vram[32768], page[2][1024][16];
+    InactiveTextPage idle = {0};
+    TileWindow current = {0};
+    uint32_t synced[32] = {0}, dirty[128] = {0};
+    bool front = false;
+    uint64_t generation = 1;
+    unsigned base = 0x7000;
+    for (unsigned w = 0; w < 32768; ++w) vram[w] = sample();
+    // Retain the source words in lieu of encoded pixels. PackTile4 is
+    // checked separately. Model both banks and the fixed-tile restore.
+    for (unsigned frame = 0; frame < 4096; ++frame) {
+        uint32_t needed[32], shared[32];
+        memset(dirty, 0, sizeof dirty);
+        if (frame == 1 || frame == 3 || frame == 4) base ^= 0x4000;
+        if (frame == 1 || frame == 2) {
+            // Both planes of the idle page, including the wrapped tile.
+            const unsigned w = frame == 1 ? 0x7ff0 : 8;
+            vram[w] ^= 1;
+            dirty[w >> 8] |= 1u << ((w >> 3) & 31);
+        }
+        if (frame > 5) {
+            if (frame % 4 == 0) base = (sample() >> 29) << 12;
+            for (unsigned j = 0; j < frame % 71; ++j) {
+                const unsigned w = sample() >> 17;
+                vram[w] ^= 0x55aa;
+                dirty[w >> 8] |= 1u << ((w >> 3) & 31);
+            }
+            if (!(frame % 97)) memset(dirty, 0xff, sizeof dirty);
+            if (!(frame % 101)) {
+                ++generation;
+                memset(vram, 0x4a, sizeof vram);
+            }
+        }
+        for (unsigned g = 0; g < 32; ++g) {
+            needed[g] = frame < 6 || !(frame % 11) ? UINT32_MAX : sample();
+            shared[g] = frame % 3 ? 0 : sample();
+        }
+        // A mode change may overwrite any tile in the borrowed page.
+        const bool available = frame < 6 || frame % 41;
+        BindTextPages(&idle, &current, vram, generation);
+        const bool spare = UseSpareTextPage(front, available, current.bpp == 4, current.base_word,
+                                            base, dirty, synced, needed, shared);
+        SwitchTextPage(&idle, &current, synced, available, front, spare, fixed_tile);
+        if (!available) memset(page[1], 0xa7, sizeof page[1]);
+        if (front && !spare) memset(page[1][fixed_tile], 0x11, sizeof page[1][fixed_tile]);
+        const bool full = current.bpp != 4 || current.base_word != base;
+        current = (TileWindow){base, 4, false};
+        unsigned converted = 0;
+        for (unsigned g = 0; g < 32; ++g) {
+            const uint32_t mask = needed[g] | shared[g];
+            uint32_t pending = PendingTiles(dirty, base + 512u * g, 4, mask, full ? 0 : synced[g]);
+            synced[g] = mask;
+            for (unsigned bit = 0; bit < 32; ++bit) {
+                if (!(mask & (1u << bit))) continue;
+                const unsigned n = g * 32 + bit;
+                const uint16_t *src = vram + ((base + n * 16) & 32767u);
+                if (pending & (1u << bit)) {
+                    memcpy(page[spare][n], src, 32);
+                    ++converted;
+                }
+                assert(!memcmp(page[spare][n], src, 32));
+            }
+        }
+        if (frame < 6) {
+            const unsigned expected[] = {1024, 1024, 0, 2, 1, 0};
+            assert(converted == expected[frame]);
+        }
+        InvalidateIdleTiles(&idle, dirty);
+        front = spare;
+    }
+    current.bpp = idle.window.bpp = 4;
+    InvalidateIdleTiles(&idle, NULL);
+    assert(!idle.window.bpp);
+    idle.window.bpp = 4;
+    BindTextPages(&idle, &current, page, generation);
+    assert(!current.bpp && !idle.window.bpp);
+    current.bpp = idle.window.bpp = 4;
+    BindTextPages(&idle, &current, page, 0);
+    assert(!current.bpp && !idle.window.bpp);
+}
+
+static void CheckMode2(void)
+{
+    static uint16_t vram[32768];
+    Mode2Offsets o = {0};
+    assert(Mode2Word(0x2f, 0, 28) == 0x2f80);
+    assert(Mode2Word(0x2f, 32, 32) == 0x3800);
+    assert(Mode2Word(0x2e, 32, 32) == 0x3000);
+    assert(Mode2Word(0x2d, 32, 32) == 0x3000);
+    assert(Mode2Word(0x7f, 63, 63) == 0xbff);
+    for (unsigned i = 0; i < 32; ++i) {
+        vram[0x2f80 + i] = 0x2a1;
+        vram[0x2fa0 + i] = 0x4028;
+    }
+    Mode2ReadOffsets(&o, vram, 0x2f, 0xe000, 224);
+    assert(Mode2Scroll(&o, 0, 0, 0, 16) == 17u << 16);
+    assert(Mode2Scroll(&o, 1, 128, 24, 16) == (128u | 57u << 16));
+    // A nonzero fine scroll exposes a 32nd lookup. Only that last
+    // column has a different Y. X ignores the low three table bits.
+    for (unsigned i = 0; i < 32; ++i) vram[0x2f80 + i] = 0x6040 | (i & 7);
+    vram[0x2fbf] = 0x4029;
+    o.key = 0;
+    Mode2ReadOffsets(&o, vram, 0x2f, 0, 224);
+    assert(Mode2Scroll(&o, 1, 128, 24, 16) == (64u | 57u << 16));
+    assert(Mode2Scroll(&o, 1, 133, 24, 16) == (69u | 41u << 16));
+    assert(Mode2Scroll(&o, 0, 134, 1023, 16) == (70u | 16u << 16));
+    // BG3 table coordinates wrap independently of the scrolled layer.
+    Mode2ReadOffsets(&o, vram, 0x2f, 8, 224);
+    assert(Mode2Scroll(&o, 1, 128, 24, 16) == (64u | 41u << 16));
+    Mode2ReadOffsets(&o, vram, 0x2f, 256, 224);
+    assert(Mode2Scroll(&o, 1, 128, 24, 16) == (128u | 41u << 16));
+
+    // An inverted inner window AND a fixed outer window leaves a
+    // moving hole. Check inclusive edges, empty ranges and all four
+    // logic operations against a direct pixel-by-pixel calculation.
+    Mode2Ranges ranges;
+    assert(Mode2Window(11, 1, 0xf010af50, &ranges));
+    assert(ranges.left == 16 && ranges.right == 79);
+    assert(ranges.left2 == 176 && ranges.right2 == 240);
+    assert(!Mode2Window(10, 3, 0x95593301, &ranges));
+    for (unsigned n = 0; n < 8192; ++n) {
+        const unsigned flags = 10 | (n & 5), op = (n >> 3) & 3;
+        const uint32_t b = sample();
+        if (!Mode2Window(flags, op, b, &ranges)) continue;
+        for (unsigned i = 0; i < 256; ++i) {
+            const bool w1 = (i >= (b & 255) && i <= (b >> 8 & 255)) != !!(flags & 1);
+            const bool w2 = (i >= (b >> 16 & 255) && i <= (b >> 24)) != !!(flags & 4);
+            const unsigned truth[4] = {14, 8, 6, 9};
+            const bool expected = (truth[op] >> (2 * w1 + w2)) & 1;
+            const bool hidden = (ranges.left <= i && i <= ranges.right) ||
+                                (ranges.left2 <= i && i <= ranges.right2);
+            assert(hidden == expected);
+        }
+    }
+}
+
+static void CheckTextControls(void)
+{
+    enum { lines = 192, fourth = 1 << 11 };
+    // Alternate frames reuse old back buffers. Compare every effective row
+    // to expanding from src[], including single-line runs and late splits.
+    static uint32_t scroll[lines + 1][4], bg[lines + 1][2], disp[lines + 1], win[lines + 1];
+    static const int8_t aliases[][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {-1, 2}, {0, 1}, {0, 2}};
+    uint8_t src[lines];
+    for (unsigned frame = 0; frame < 6 * 1024; ++frame) {
+        const int8_t *low = aliases[frame / 1024];
+        const bool move = frame & 1, reconfigure = frame & 2, show = frame & 4;
+        const bool window = frame & 8, bg3 = frame & 16;
+        const unsigned split = frame & 32 ? 1 : lines - 1;
+        for (unsigned k = 0; k < lines; ++k) {
+            if (k && k != split && ((frame & 64) || ((sample() >> 28) && !(frame & 128)))) {
+                src[k] = src[k - 1];
+            } else {
+                src[k] = (uint8_t)k;
+                for (unsigned l = 0; l < 3; ++l)
+                    scroll[k][l] = (move && l == frame % 3 ? k : 0) + l * 256;
+                bg[k][0] = reconfigure && (frame & 256) ? k : 1234;
+                bg[k][1] = reconfigure && !(frame & 256) ? k : 5678;
+                disp[k] = (show ? k : 0) | (bg3 ? fourth : 0);
+                win[k] = frame * lines + k;
+            }
+            scroll[k][3] = k;
+        }
+        scroll[lines][0] = bg[lines][0] = disp[lines] = win[lines] = UINT32_MAX;
+        // Reference order copies each captured row, then duplicates a split
+        // layer's offsets on all lines, including any BG2 alias read by BG3.
+        uint32_t expected[lines][4];
+        for (unsigned k = 0; k < lines; ++k) {
+            for (unsigned l = 0; l < 3; ++l) expected[k][l] = scroll[src[k]][l];
+            expected[k][3] = scroll[k][3];
+        }
+        for (unsigned n = 0; n < 2; ++n)
+            if (low[n] >= 0)
+                for (unsigned k = 0; k < lines; ++k) expected[k][2 + n] = expected[k][low[n]];
+        TextRaster flags = StageTextControls(src, lines, scroll, bg, disp, window ? win : NULL,
+                                             fourth, low);
+        const bool moving = move && (frame % 3 != 2 || low[0] < 0);
+        assert(flags.scroll == (moving || (bg3 && low[1] < 0)));
+        assert(flags.bgcnt == reconfigure && flags.dispcnt == show);
+        for (unsigned k = 0; k < lines; ++k) {
+            const unsigned s = src[k];
+            const size_t count = low[1] >= 0 || bg3 ? 4 : 3;
+            assert(!memcmp(scroll[flags.scroll ? k : 0], expected[k], count * sizeof(uint32_t)));
+            if (low[1] < 0) assert(scroll[k][3] == k);
+            assert(bg[flags.bgcnt ? k : 0][0] == (reconfigure && (frame & 256) ? s : 1234));
+            assert(bg[flags.bgcnt ? k : 0][1] == (reconfigure && !(frame & 256) ? s : 5678));
+            assert(disp[flags.dispcnt ? k : 0] == ((show ? s : 0) | (bg3 ? fourth : 0)));
+            if (window) assert(win[k] == frame * lines + s);
+        }
+        assert(scroll[lines][0] == UINT32_MAX && bg[lines][0] == UINT32_MAX);
+        assert(disp[lines] == UINT32_MAX && win[lines] == UINT32_MAX);
+    }
 }
 
 static void CheckScroll(void)
@@ -161,7 +406,7 @@ static void CheckPlanes(void)
         } else if (frame == 2) {
             vram[kMode7PlaneBytes - 1] ^= 0xff00;
             dirty[63] |= 1u << 31;
-        } else if (frame > 3) {
+        } else if (frame > 3 && !full) {
             for (unsigned j = 0; j < 80; ++j) {
                 unsigned i = (sample() >> 8) % kMode7PlaneBytes;
                 vram[i] = sample();
@@ -173,6 +418,14 @@ static void CheckPlanes(void)
         if (frame == 2) assert(plans[1].count == 1 && !plans[0].count);
         if (frame == 3) assert(!plans[0].count && !plans[1].count);
         for (unsigned p = 0; p < 2; ++p) {
+            // A borrowed text page has overwritten displayed data. Even
+            // with clean SNES VRAM and identical staging RAM, the first
+            // affine frame must flush the entire plane for DMA on commit.
+            if (full) {
+                assert(plans[p].count == 1);
+                assert(plans[p].ranges[0].first == 0);
+                assert(plans[p].ranges[0].end == kMode7PlaneBytes);
+            }
             assert(plans[p].count <= kPlaneSpans);
             unsigned last = 0;
             for (unsigned i = 0; i < plans[p].count; ++i) {
@@ -355,7 +608,11 @@ int main(void)
     CheckSteps();
     CheckPriority();
     CheckScroll();
+    CheckTextControls();
     CheckMode7Fill();
-    puts("PASS  Palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions and 1024 scroll tables");
+    CheckTextPages();
+    CheckInactivePage();
+    CheckMode2();
+    puts("PASS  text page ownership, 4096 planar tiles, Mode 2 offsets and windows, palette and sprite updates, map spans, 8192 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions, 4096 text page transitions, 6144 tiled and 1024 affine scroll tables");
     return 0;
 }

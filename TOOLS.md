@@ -104,6 +104,81 @@ the list, `build/game/fit.json` for the estimates and `build/game/game.map`
 for the final layout. This driver applies only the ITCM plan. Unset
 `SNESDS_FIT_REPORT` to keep the seed lists or before disabling ITCM.
 
+### Automatic packed executor placement
+
+A compact build can ask `fit` to divide the CPU executor between a primary
+switch in ITCM and separate handlers in main memory. Use a recompiler
+that emits `packed_executor` in the program report. No profile, game
+addresses or manual cutoff are inputs. Older reports keep their ordinary
+layout. This works independently of state promotion.
+
+Source the wrapper after configuring the environment and building ARM7.
+Supply a command or shell function that **regenerates the CPU code and
+report together** and recompiles the dependent core objects. For example,
+a port with an existing generation script and core Makefile can use
+
+```sh
+export SNESDS_FIT_REPORT=build/fit/program.json
+mkdir -p build/fit
+build_core() {
+    sh tools/regen.sh build/gen --program-report "$SNESDS_FIT_REPORT" "$@" || return $?
+    make -f tools/core.mk
+}
+. "$SNESDS_ROOT/tools/fit_arm9.sh"
+snesds_fit_arm9 build_core
+```
+
+Use the port's normal flags including `--compact-code -fpacked-runs`,
+the existing ITCM lists and function sections. The example assumes that
+the generation script forwards all arguments after the output directory.
+Keep any fixed compiler layout flags when they are intentional. They
+disable automatic splitting. The wrapper calls the ARM9 driver itself.
+With no `SNESDS_FIT_REPORT` it builds and links the core once.
+
+1. The first trial link measures the resident `sr_compact_run` and checks
+   for calls from active generated code. Estimate a split using the larger
+   of unused space after the ITCM reserve and the qualified
+   `run_ppu_scanout@runner_ppu_services.o` slot. Never add the two.
+   If the initial list overflows, the slot must cover the excess too.
+   The reported budget subtracts this excess. A successful swap keeps
+   every other helper, including line callbacks, in its original place.
+2. Divide the estimated space by the mean bytes per handler rounded up. At most
+   253 handlers can use direct IDs. Try a split only when this prefix
+   covers more than half of static uses and the unsplit executor exceeds
+   the budget. Static frequency estimates do not predict frame time.
+3. The wrapper forwards `--experimental-packed-fast-count=N` and
+   `--experimental-packed-secondary-calls` to the build function. A new
+   trial link checks the actual layout, uses and primary size before
+   changing the ITCM list.
+4. When only the measured size exceeds the budget, scale the count
+   by the budget divided by the aligned primary size. Round down and
+   subtract one handler for fixed dispatch costs. Try that smaller
+   prefix once if it still covers more than half the static uses.
+   The regenerated split must pass the same checks with fresh inputs.
+   If no split qualifies, the wrapper rebuilds the ordinary layout once.
+   Compiler and linker errors propagate. The final link enforces the
+   usual memory limits.
+
+The initial decision survives a retry in `$SNESDS_FIT_REPORT.fit.json`.
+A rejected first split leaves `$SNESDS_FIT_REPORT.check.json`. If the
+smaller split also fails, see `$SNESDS_FIT_REPORT.retry.json`.
+`build/game/fit.json` describes the winning plan. Its `free_heap` comes
+from the trial map and can change during placement. For actual usage,
+read `build/game/fit-final.json` on a planned link or run
+`sh "$SNESDS_ROOT/tools/snesds" fit --final-map build/game/game.map`.
+Compare progress and timing on the same workload before adopting a layout.
+
+Custom list drivers can use `fit --packed-plan FILE` with the ordinary
+trial inputs below. A positive decimal count requests regeneration.
+Pass the new report, ELF and map with `--packed-plan FILE --packed-check N`
+to verify that split. An empty file rejects that split. Optionally supply
+`--packed-retry OTHER_FILE` with the check to receive a smaller trial
+count or an empty file. A retry always needs a fresh generation and
+verification. Drivers can ignore it and use the unsplit core. These
+options require list placement and cannot move source attributes.
+
+### Custom links and overlays
+
 **Ports managing their own links or overlays** can call the planner directly.
 Use `-Wl,--emit-relocs,--noinhibit-exec` for the trial link so that the
 planner can read relocations even when ITCM overflows. Apply the same exception

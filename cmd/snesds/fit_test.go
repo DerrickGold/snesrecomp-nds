@@ -92,7 +92,7 @@ func TestHelpers(t *testing.T) {
 	image.Relocations = []armelf.Relocation{call(main+2, open), call(main+8, open), call(main+70, executor), call(main+130, executor), call(main+134, irq)}
 	a := routed{Function: "a", Fast: "fast_a", Fallback: "a_ordinary", Inside: 10}
 	a.Runs.MainLoop, a.Runs.Interrupt = 9, 1
-	list, used := helpers([]routed{
+	list, used, _ := helpers([]routed{
 		a,
 		{Function: "b", Inside: 50}, // nothing runs it again and again
 	}, image)
@@ -101,7 +101,7 @@ func TestHelpers(t *testing.T) {
 	}
 	// 500 bytes of tables are there as well.
 	image.Sections = []armelf.Section{{Name: ".itcm", Address: fast, Size: 1800}, {Name: ".text", Address: main, Size: 9999}}
-	if _, used := helpers(nil, image); used != 1800 {
+	if _, used, _ := helpers(nil, image); used != 1800 {
 		t.Errorf("used %d with the tables", used)
 	}
 	// Two calls from fast code, and one from a way back. Nothing gets to b.

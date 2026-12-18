@@ -33,6 +33,9 @@ uint8_t g_snesds_spc_ram[0x10000];
 uint64_t g_spc_pc_histogram[0x10000];
 #endif
 #include "snesds.h"
+#if SNESRECOMP_SUPERFX
+#include "gsu_adapter.h"
+#endif
 #include "snesrecomp/platform_hooks.h"
 #include "video.h"
 #include "profile.h"
@@ -112,7 +115,7 @@ __attribute__((noreturn)) static void SnesDs_Halt(u32 code, void *caller)
 void __wrap_exit(int code) { SnesDs_Halt((u32)code, __builtin_return_address(0)); }
 void __wrap_abort(void) { SnesDs_Halt(0xABAB, __builtin_return_address(0)); }
 
-static bool VerifyExternalRom(FILE *file, const char *expected)
+static bool VerifyRom(FILE *file, const char *expected)
 {
     if (!expected || strlen(expected) != 64) return false;
     static const char hex[] = "0123456789abcdef";
@@ -157,9 +160,30 @@ bool SnesDs_ResolveLaunchPath(const char *argument, char *path, size_t capacity)
 static FILE *OpenRom(const SnesDsGame *game, const char **path,
                      char adjacent[kSnesDsLaunchPathCapacity])
 {
+    const char *expected = game->external_rom_sha256;
+#if SNESRECOMP_SUPERFX
+    if (game->gsu) {
+        const SrGsuProgram *program = game->gsu->program;
+        if (!program || !program->image_sha256 ||
+            (expected && strcmp(expected, program->image_sha256))) {
+            printf("Super FX program mismatch\n");
+            return NULL;
+        }
+        expected = program->image_sha256;
+    }
+#endif
     *path = "nitro:/rom.sfc";
     FILE *file = fopen(*path, "rb");
-    if (file) return file;
+    if (file) {
+#if SNESRECOMP_SUPERFX
+        if (game->gsu && !VerifyRom(file, expected)) {
+            printf("Super FX ROM mismatch\n");
+            fclose(file);
+            return NULL;
+        }
+#endif
+        return file;
+    }
     if (!game->external_rom) {
         printf("Missing %s\n", *path);
         return NULL;
@@ -186,7 +210,7 @@ static FILE *OpenRom(const SnesDsGame *game, const char **path,
         printf("Cannot open %s\n", *path);
         return NULL;
     }
-    if (!VerifyExternalRom(file, game->external_rom_sha256)) {
+    if (!VerifyRom(file, expected)) {
         printf("ROM mismatch. Use the matching headerless ROM at %s\n", *path);
         fclose(file);
         return NULL;
@@ -310,6 +334,11 @@ int SnesDs_Run(const SnesDsGame *game)
         printf("Paged SNES initialization failed\n");
         goto halt;
     }
+#if SNESRECOMP_SUPERFX
+    // SnesInitPaged gets only mapping and sizes. Resident loads set this
+    // from the header in snes_loadRom.
+    if (rom_info.superfx) cart_set_chip(g_snes->cart, SR_CART_CHIP_SUPERFX);
+#endif
 #else
     size_t rom_size = 0;
     uint8_t *rom = LoadRom(rom_file, &rom_size);
@@ -341,6 +370,12 @@ int SnesDs_Run(const SnesDsGame *game)
 #endif
 #if SNESDS_HW_TRACE
     SnesDs_HwTraceBoot(3);
+#endif
+#if SNESRECOMP_SUPERFX
+    if (!SnesDs_GsuAttach(g_snes->cart, game->gsu)) {
+        printf("Super FX setup failed\n");
+        goto halt;
+    }
 #endif
     if (!game->boot()) goto halt;
 #if SNESDS_HW_TRACE

@@ -11,11 +11,41 @@
 #   SNESDS_ITCM_LIST  optional: functions to copy into ITCM (snesds itcm-objects format)
 #   SNESDS_FIT_REPORT optional: --program-report from this build, outside build/game.
 #                     Plan ITCM from a trial link using SNESDS_ITCM_LIST as the seed.
+# fit_arm9.sh uses --fit-packed-plan and --fit-packed-check=N to stop
+# before publication only when it needs to regenerate the core.
 # Test options: SNESDS_CFLAGS (both halves), SNESDS_LDFLAGS, SNESDS_NO_ITCM=1,
 # SNESDS_ROM_SHADOW=1 or SNESDS_ROM_PAGING=1 (build the core with the same option).
 # snes-ds is compiled with only the runtime, snesds/ and libnds on its include path, so a game
 # header there fails the build.
 set -e
+usage() {
+  echo "Usage: build_arm9.sh [--allow-unresolved | --fit-packed-plan | --fit-packed-check=N (1..253)]" >&2
+  exit 2
+}
+# A plan is either a zero-byte decline or one canonical decimal number.
+packed_count() {
+  awk 'NR != 1 || !/^[1-9][0-9]?[0-9]?$/ || $0+0 > 253 { exit 1 }
+       { print }
+       END { if (!NR) exit 1 }'
+}
+UNRES=""
+packed_plan=""
+packed_check=""
+if [ "$#" -ne 0 ]; then
+  [ "$#" -eq 1 ] || usage
+  case "$1" in
+    --allow-unresolved) UNRES="-Wl,--warn-unresolved-symbols" ;;
+    --fit-packed-plan) packed_plan=build/game/packed-count ;;
+    --fit-packed-check=*)
+      packed_plan=build/game/packed-count
+      packed_check=$(printf '%s\n' "${1#*=}" | packed_count) || usage ;;
+    *) usage ;;
+  esac
+fi
+if [ -n "$packed_plan" ] && [ -z "${SNESDS_FIT_REPORT:-}" ]; then
+  echo "Packed placement requires SNESDS_FIT_REPORT" >&2
+  exit 2
+fi
 : "${SNESDS_RUNTIME:?}" "${SNESDS_PORT_DIR:?}" "${SNESDS_CORE_LIB:?}"
 S=${SNESDS_ROOT:?} RT=$SNESDS_RUNTIME
 # The port may have extended SNESDS_RUNTIME_DEFS since sourcing env.sh.
@@ -47,6 +77,9 @@ if [ -n "${SNESDS_FIT_REPORT:-}" ]; then
     echo "SNESDS_FIT_REPORT requires SNESDS_ITCM_LIST and enabled ITCM placement" >&2
     exit 2
   fi
+  case "/$SNESDS_FIT_REPORT" in
+    */build/game/*) echo "SNESDS_FIT_REPORT must be outside build/game" >&2; exit 2 ;;
+  esac
   if [ ! -f "$SNESDS_FIT_REPORT" ]; then
     echo "Missing --program-report file: $SNESDS_FIT_REPORT" >&2
     exit 2
@@ -72,8 +105,6 @@ for c in $SNESDS_PORT_DIR/*.c; do
   arm-none-eabi-gcc $ARCH $SP $OPT $C $SNESDS_PORT_INC $INC_RT $INC_DS $SNESDS_RUNTIME_DEFS $SNESDS_PORT_DEFS \
     $SNESDS_CFLAGS -c "$c" -o "build/game/port/$(basename "$c" .c).o"
 done
-UNRES=""
-[ "$1" = "--allow-unresolved" ] && UNRES="-Wl,--warn-unresolved-symbols"
 # Copy the selected core objects ahead of the archive. Both links use the
 # same compiled sources, archive and flags, apart from the trial-only options.
 link_arm9() {
@@ -96,9 +127,33 @@ if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
       tail -n 16 build/game/fit-link.log >&2
       exit 1
     }
+    set --
+    if [ -n "$packed_plan" ]; then
+      set -- --packed-plan "$packed_plan"
+      if [ -n "$packed_check" ]; then set -- "$@" --packed-check "$packed_check" --packed-retry "$packed_plan.retry"; fi
+    fi
     sh "$S/tools/snesds" fit --report "$SNESDS_FIT_REPORT" --lib "$trial/game.elf" \
       --map "$trial/game.map" --elf "$trial/game.elf" --output "$trial/pages.json" \
-      --itcm-lists "$lists" --itcm-output build/game/itcm.txt >build/game/fit.json
+      --itcm-lists "$lists" --itcm-output build/game/itcm.txt "$@" >build/game/fit.json
+    if [ -n "$packed_plan" ]; then
+      if [ ! -f "$packed_plan" ]; then
+        echo "fit did not write $packed_plan" >&2
+        exit 2
+      fi
+      if [ -s "$packed_plan" ]; then
+        chosen=$(packed_count < "$packed_plan") || {
+          echo "Invalid packed handler count in $packed_plan" >&2
+          exit 2
+        }
+        if [ -z "$packed_check" ]; then exit 0; fi
+        if [ "$chosen" != "$packed_check" ]; then
+          echo "fit checked $packed_check packed handlers but returned $chosen" >&2
+          exit 2
+        fi
+      elif [ -n "$packed_check" ]; then
+        exit 0
+      fi
+    fi
     lists=build/game/itcm.txt
   fi
   ITCM_OBJS=$(sh "$S/tools/snesds" itcm-objects "$lists" "$SNESDS_CORE_LIB" build/game/itcm)
@@ -108,4 +163,8 @@ link_arm9 build/game/game >build/game/link.log 2>&1 || rc=$?
 grep -oE "undefined reference to \`[^']+'" build/game/link.log | sed "s/undefined reference to \`//;s/'$//" | sort -u > build/game/unresolved.txt
 echo "link rc=$rc, unresolved symbols: $(wc -l < build/game/unresolved.txt)"
 [ -f build/game/game.elf ] && arm-none-eabi-size build/game/game.elf
+if [ "$rc" -eq 0 ] && [ -n "$packed_plan" ]; then
+  sh "$S/tools/snesds" fit --final-map build/game/game.map >build/game/fit-final.json
+  cat build/game/fit-final.json
+fi
 exit $rc

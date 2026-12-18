@@ -18,11 +18,12 @@ The [hardware renderer](arm9/video_hw.c) captures SNES scanline state and transl
 | Feature | Status | Behavior and limits |
 | --- | --- | --- |
 | 256 × 192 display | Supported | `crop_top` selects 192 lines of the 224-line scene. The adapter can give the world, HUD and sprites different crop origins through [`SnesDsGame`](include/snesds.h). |
-| Mode 0 | Partial | Enable `-DSNESDS_VIDEO_MODE0=1`. Up to three 2 bpp layers can appear when the frame has no visible Mode 1 layers. Each gets one priority. A fourth layer is dropped. |
+| Mode 0 | Partial | Enable `-DSNESDS_VIDEO_MODE0=1`. Up to three 2 bpp layers can appear when the frame has no visible Mode 1 or Mode 2 layers. Each gets one priority. A fourth layer is dropped. |
 | Mode 1 tilemaps and scrolling | Supported | BG1 and BG2 use 4 bpp, BG3 uses 2 bpp. The renderer converts dirty tiles and handles 32- and 64-tile map dimensions, flips and per-line scroll. |
 | Mode 1 priority and layer changes | Partial | Spare backgrounds can split high and low priority tiles. Both 4 bpp layers can split if BG3 and competing effects leave enough space. Other combinations can merge priorities. A separate BG2-only band can change tile and map sources. |
-| Modes 2 and 4 | Unsupported | No hardware translation for these offset-per-tile modes. |
+| Mode 2 | Partial | Enable `-DSNESDS_VIDEO_MODE2=1` for two 4 bpp layers, OBJ priorities and uniform scroll overrides from the BG3 offset table. See [renderer limits](PORTING.md#opt-in-tiled-renderer-features). |
 | Mode 3 | Unsupported | No hardware mapping for its 8 bpp and 4 bpp text layers. |
+| Mode 4 | Unsupported | No hardware translation for this offset-per-tile mode. |
 | Modes 5 and 6 | Unsupported | No high-resolution background path. |
 | Mode 7 affine BG1 | Supported | The renderer de-interleaves the tilemap and pixels, tracks per-line origins and transforms, and handles flips, wrap and transparent edges. |
 | Mode 7 tile-zero fill | Experimental | `-DSNESDS_VIDEO_M7_TILE0=1` uses another affine background and window. Some overlaps with a color window cannot be represented. Check the [measured cost](PERFORMANCE.md#tile-zero-fill-and-native-thumb-overlays). |
@@ -37,7 +38,7 @@ The [hardware renderer](arm9/video_hw.c) captures SNES scanline state and transl
 | Mid-frame OAM replacement | Partial | `-DSNESDS_OBJ_TABLES=2` captures a second table. A sprite crossing the boundary appears whole. `split_top` and `split_lower` can select two 96-line bands on one screen. |
 | DMA, HDMA and line IRQs | Supported | The runtime runs scanout and the game's handlers. Eligible DMA transfers have bulk paths. Remaining transfers use normal bus accesses. |
 | Raster effects and mixed modes | Partial | HBlank tables drive selected scroll, affine, layer and window changes. A Mode 7 area can share a frame with Mode 1. Arbitrary mid-line writes and palette changes are outside the general mapping. |
-| Layer and color windows | Partial | Mode 1 handles selected single-interval masks and color windows. `-DSNESDS_VIDEO_M7_WINDOW=1` approximates certain fixed-color additions with brightness inside the window. `SNESDS_VIDEO_M7_SPLIT_ADD` can use per-line backdrop addition on eligible mixed Mode 1 and 7 frames. [Renderer options](PORTING.md) |
+| Layer and color windows | Partial | Mode 1 handles selected single-interval masks and color windows. Mode 2 can also combine two layer windows into a shared mask. `-DSNESDS_VIDEO_M7_WINDOW=1` approximates certain fixed-color additions with brightness inside the window. `SNESDS_VIDEO_M7_SPLIT_ADD` can use per-line backdrop addition on eligible mixed Mode 1 and 7 frames. [Renderer options](PORTING.md) |
 | Color math | Partial | Add, half-add, fixed-color palette adjustments and selected subtraction effects depend on the available layers and palettes. Multiple overlapping blend operations, sprite math and rounding can differ. |
 | Brightness and forced blank | Partial | Master brightness comes from the first displayed line. Forced blank there blacks the frame. Per-line fade levels are unavailable. |
 
@@ -55,7 +56,8 @@ To diagnose a mismatch, compare the same frame in a desktop build. Inspect `g_sn
 | SRAM and saving | Partial | The portable runtime provides cartridge RAM. The adapter owns persistence, filenames, flush timing and loading on boot. Check a power cycle on a writable card. |
 | Packed records and native overlays | Supported | [Go tools](TOOLS.md) prepare the assets. The port selects the memory layout and cache configuration. Validate slot sizes, nested calls and loads at transitions. |
 | DSP-1 | Partial | Add [the optional sources](runtime-dsp1-sources.txt) and provide the appropriate program or firmware through the adapter. Test the commands the game uses. |
-| Other enhancement chips | Unsupported | The shared DS build supplies no general integration for Super FX, SA-1 or other cartridge processors. |
+| Super FX | Experimental | [Attach a statically translated GSU program](PORTING.md#experimental-super-fx) for LoROM type `$13`. ARM9 shares the cartridge reader and the port supplies work RAM, timing and IRQ integration. No interpreter fallback or cycle-accuracy guarantee. |
+| Other enhancement chips | Unsupported | The shared DS build supplies no general integration for SA-1 or other cartridge processors. |
 | Standard controller and replay | Supported | DS buttons map to a single 12-button pad. The adapter can supply recorded inputs through `pad`. See [replay helpers](include/snesds_replay.h). |
 | Additional controllers and peripherals | Unsupported | The shared DS input path has no built-in second player, multitap, mouse or light gun mapping. |
 

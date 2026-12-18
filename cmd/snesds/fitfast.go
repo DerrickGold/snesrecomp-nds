@@ -50,8 +50,8 @@ func plainName(name string) string { return suffixRE.ReplaceAllString(name, "") 
 
 // helpers finds the functions in fast memory that generated code calls, and
 // estimates how often, from the weights in the recompiler's report. It also
-// returns all bytes that are in fast memory now.
-func helpers(routines []routed, image armelf.Image) ([]helper, int) {
+// returns the occupied bytes and the demand for the resident executor.
+func helpers(routines []routed, image armelf.Image) ([]helper, int, helper) {
 	weight := map[string]float64{}
 	for _, r := range routines {
 		if r.Fast == "" {
@@ -95,7 +95,7 @@ func helpers(routines []routed, image armelf.Image) ([]helper, int) {
 			continue
 		}
 		from, to := at(r.Offset), at(r.Address)
-		if from == nil || to == nil || !fast(to.Address) {
+		if from == nil || to == nil || (!fast(to.Address) && to.Name != packedRun) {
 			continue
 		}
 		if w := weight[plainName(from.Name)]; w > 0 {
@@ -103,12 +103,23 @@ func helpers(routines []routed, image armelf.Image) ([]helper, int) {
 		}
 	}
 	var out []helper
+	var executor helper
+	count := 0
 	for _, s := range code {
+		if s.Name == packedRun {
+			count++
+			if s.Address >= mainStart {
+				executor = helper{s.Name, int(s.Size), calls[s.Name]}
+			}
+		}
 		if use := calls[s.Name]; use > 0 && fast(s.Address) {
 			out = append(out, helper{s.Name, int(s.Size), use})
 		}
 	}
-	return out, used
+	if count != 1 {
+		executor = helper{}
+	}
+	return out, used, executor
 }
 
 // placeFast lets the helpers leave that are worth least, until the rest fits.
@@ -207,7 +218,11 @@ func (p fastPlan) thinLists(paths []string) (string, error) {
 		}
 	}
 	for _, h := range p.Enter {
-		b.WriteString("?" + h.Name + "\n")
+		if h.Name == packedRun {
+			b.WriteString(h.Name + "\n")
+		} else {
+			b.WriteString("?" + h.Name + "\n")
+		}
 	}
 	return b.String(), nil
 }

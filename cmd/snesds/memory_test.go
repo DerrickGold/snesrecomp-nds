@@ -53,7 +53,8 @@ func TestBuildMemorySelection(t *testing.T) {
 
 // Exercise trial placement and the strict final link without a cross toolchain.
 // The fake compiler records the selected object and rejects a permissive final link.
-func TestBuildArm9Fit(t *testing.T) {
+func arm9TestCommand(t *testing.T, report string, args ...string) *exec.Cmd {
+	t.Helper()
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("platform build scripts require a POSIX shell")
@@ -70,11 +71,13 @@ func TestBuildArm9Fit(t *testing.T) {
 		}
 	}
 	write("program.json", "{}")
+	write("trace", "")
 	write("arm-none-eabi-gcc", `#!/bin/sh
 case " $* " in
   *" -c "*) exit 0 ;;
-  *" -Wl,--emit-relocs,--noinhibit-exec "*) echo trial >> trace ;;
+  *" -Wl,--emit-relocs,--noinhibit-exec "*) echo trial >> trace; exit "${FAIL_TRIAL:-0}" ;;
   *--noinhibit-exec*|*--emit-relocs*) exit 3 ;;
+  *" -Wl,--warn-unresolved-symbols "*) echo unresolved >> trace ;;
   *" placed.o "*) echo final >> trace; exit "${FAIL_LINK:-0}" ;;
   *" seed.o "*) echo legacy >> trace ;;
   *) exit 4 ;;
@@ -84,36 +87,202 @@ esac
 case "$1:$2" in
   itcm-objects:seed.txt) echo seed.o ;;
   itcm-objects:build/game/itcm.txt) echo placed.o ;;
-  fit:--report) echo fit >> trace; exit "${FAIL_FIT:-0}" ;;
+  fit:--final-map)
+    [ "$#" -eq 3 ] && [ "$3" = build/game/game.map ] || exit 5
+    echo final-map >> trace
+    echo '{"measured":true}'
+    exit "${FAIL_MAP:-0}" ;;
+  fit:--report)
+    [ "$3" = "$SNESDS_FIT_REPORT" ] || exit 5
+    shift
+    while [ "$#" -gt 0 ]; do
+      [ "$#" -ge 2 ] || exit 5
+      case "$1" in
+        --packed-plan) plan=$2 ;;
+        --packed-check) check=$2 ;;
+        --packed-retry) retry=$2 ;;
+      esac
+      shift 2
+    done
+    if [ -z "$plan" ]; then
+      echo fit >> trace
+      echo ordinary
+      exit "${FAIL_FIT:-0}"
+    fi
+    [ "$plan" = build/game/packed-count ] || exit 5
+    if [ -z "$check" ]; then
+      echo plan >> trace
+      echo initial
+      result=$PLAN
+      rc=${FAIL_PLAN:-0}
+    else
+      [ "$retry" = "$plan.retry" ] || exit 5
+      echo "check $check" >> trace
+      if [ "$check" = 64 ]; then
+        echo checked
+        result=${CHECK-$check}
+        printf '%s' "$RETRY" > "$retry"
+      else
+        echo rechecked
+        result=${RECHECK-$check}
+        # Even a second recommendation must end in the unsplit fallback.
+        if [ -z "$result" ]; then echo 16 > "$retry"; fi
+      fi
+      rc=${FAIL_CHECK:-0}
+    fi
+    if [ "$result" != missing ]; then printf '%s' "$result" > "$plan"; fi
+    exit "$rc" ;;
   *) exit 5 ;;
 esac
 `)
+	cmd := exec.Command(sh, args...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "SNESDS_ROOT=" + root,
+		"SNESDS_TOOL=" + filepath.Join(dir, "tool"), "SNESDS_RUNTIME=runtime", "SNESDS_PORT_DIR=port",
+		"SNESDS_CORE_LIB=core.a", "SNESDS_ITCM_LIST=seed.txt", "SNESDS_FIT_REPORT=" + report}
+	return cmd
+}
+
+func checkArm9Trace(t *testing.T, cmd *exec.Cmd, want string, ok bool) {
+	t.Helper()
+	out, err := cmd.CombinedOutput()
+	trace, readErr := os.ReadFile(filepath.Join(cmd.Dir, "trace"))
+	if (err == nil) != ok || readErr != nil || string(trace) != want {
+		t.Fatalf("steps %q, want %q, read %v, build %v: %s", trace, want, readErr, err, out)
+	}
+	if _, err := os.Stat(filepath.Join(cmd.Dir, "build/game/.fit")); !os.IsNotExist(err) {
+		t.Errorf("trial outputs remain: %v", err)
+	}
+}
+
+func TestBuildArm9Fit(t *testing.T) {
 	for _, tc := range []struct {
 		name, report, extra, want string
 		ok                        bool
+		args                      []string
 	}{
-		{"lists only", "", "", "legacy\n", true},
-		{"planned", "program.json", "", "trial\nfit\nfinal\n", true},
-		{"planner failure", "program.json", "FAIL_FIT=1", "trial\nfit\n", false},
-		{"link failure", "program.json", "FAIL_LINK=1", "trial\nfit\nfinal\n", false},
-		{"ITCM disabled", "program.json", "SNESDS_NO_ITCM=1", "", false},
-		{"missing report", "missing.json", "", "", false},
+		{"lists only", "", "", "legacy\n", true, nil},
+		{"planned", "program.json", "", "trial\nfit\nfinal\n", true, nil},
+		{"allow unresolved", "program.json", "", "trial\nfit\nunresolved\n", true, []string{"--allow-unresolved"}},
+		{"planner failure", "program.json", "FAIL_FIT=1", "trial\nfit\n", false, nil},
+		{"link failure", "program.json", "FAIL_LINK=1", "trial\nfit\nfinal\n", false, nil},
+		{"ITCM disabled", "program.json", "SNESDS_NO_ITCM=1", "", false, nil},
+		{"missing report", "missing.json", "", "", false, nil},
+		{"plan without report", "", "", "", false, []string{"--fit-packed-plan"}},
+		{"negative", "program.json", "", "", false, []string{"--fit-packed-check=-1"}},
+		{"zero", "program.json", "", "", false, []string{"--fit-packed-check=0"}},
+		{"overflow", "program.json", "", "", false, []string{"--fit-packed-check=254"}},
+		{"mixed", "program.json", "", "", false, []string{"--fit-packed-check=1", "--allow-unresolved"}},
+		{"shell", "program.json", "", "", false, []string{"--fit-packed-check=1; true"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			write("trace", "")
-			cmd := exec.Command(sh, filepath.Join(root, "tools/build_arm9.sh"))
-			cmd.Dir = dir
-			cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "SNESDS_ROOT=" + root,
-				"SNESDS_TOOL=" + filepath.Join(dir, "tool"), "SNESDS_RUNTIME=runtime",
-				"SNESDS_PORT_DIR=port", "SNESDS_CORE_LIB=core.a", "SNESDS_ITCM_LIST=seed.txt",
-				"SNESDS_FIT_REPORT=" + tc.report}
+			cmd := arm9TestCommand(t, tc.report, append([]string{"-c", `exec sh "$SNESDS_ROOT/tools/build_arm9.sh" "$@"`, "test"}, tc.args...)...)
 			if tc.extra != "" {
 				cmd.Env = append(cmd.Env, tc.extra)
 			}
-			out, err := cmd.CombinedOutput()
-			trace, readErr := os.ReadFile(filepath.Join(dir, "trace"))
-			if (err == nil) != tc.ok || readErr != nil || string(trace) != tc.want {
-				t.Fatalf("steps %q, want %q, read %v, build %v: %s", trace, tc.want, readErr, err, out)
+			checkArm9Trace(t, cmd, tc.want, tc.ok)
+		})
+	}
+}
+
+func TestBuildArm9FitPacked(t *testing.T) {
+	const script = `
+. "$SNESDS_ROOT/tools/fit_arm9.sh"
+attempt=0
+build_core() {
+  attempt=$((attempt + 1))
+  case "$#:$1:$2" in
+    0::) echo core >> trace ;;
+    2:--experimental-packed-fast-count=64:--experimental-packed-secondary-calls) echo split >> trace ;;
+    2:--experimental-packed-fast-count=32:--experimental-packed-secondary-calls) echo retry >> trace ;;
+    *) exit 9 ;;
+  esac
+  if [ "$FAIL_CORE" = "$attempt" ]; then return 10; fi
+  if [ -n "$SNESDS_FIT_REPORT" ]; then echo '{}' > "$SNESDS_FIT_REPORT"; fi
+  count=999 # A callback must not corrupt the requested count.
+}
+mv() {
+    if [ "$FAIL_MOVE" = "$attempt" ]; then return 11; fi
+    command mv "$@"
+}
+if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
+`
+	const plan = "core\ntrial\nplan\n"
+	const check = plan + "split\ntrial\ncheck 64\n"
+	const retry = check + "retry\ntrial\ncheck 32\n"
+	const unsplit = "core\ntrial\nfit\nfinal\n"
+	const fallback = check + unsplit
+	const measured = "final\nfinal-map\n"
+	for _, tc := range []struct {
+		name, extra, want string
+		ok                bool
+	}{
+		{"no report", "SNESDS_FIT_REPORT=", "core\nlegacy\n", true},
+		{"no action", "PLAN=", plan + measured, true},
+		{"accepted", "", check + measured, true},
+		{"rejected", "CHECK=", fallback, true},
+		{"retry fits", "CHECK= RETRY=32", retry + measured, true},
+		{"retry too big", "CHECK= RETRY=32 RECHECK=", retry + unsplit, true},
+		{"retry count unchanged", "CHECK= RETRY=64", check, false},
+		{"retry count increased", "CHECK= RETRY=65", check, false},
+		{"retry malformed", "CHECK= RETRY=3x", check, false},
+		{"retry noncanonical", "CHECK= RETRY=032", check, false},
+		{"retry multiline", "CHECK= RETRY=32\n3", check, false},
+		{"failed retry build", "CHECK= RETRY=32 FAIL_CORE=3", check + "retry\n", false},
+		{"retry recommendation changed", "CHECK= RETRY=32 RECHECK=31", retry, false},
+		{"failed retry move", "CHECK= RETRY=32 RECHECK= FAIL_MOVE=3", retry, false},
+		{"invalid plan", "PLAN=255", plan, false},
+		{"multiple lines", "PLAN=2\n3", plan, false},
+		{"missing decision", "PLAN=missing", plan, false},
+		{"changed recommendation", "CHECK=63", check, false},
+		{"missing check", "CHECK=missing", check, false},
+		{"failed core", "FAIL_CORE=1", "core\n", false},
+		{"failed regeneration", "FAIL_CORE=2", plan + "split\n", false},
+		{"failed fallback", "CHECK= FAIL_CORE=3", check + "core\n", false},
+		{"failed plan move", "FAIL_MOVE=1", plan, false},
+		{"failed check move", "CHECK= FAIL_MOVE=2", check, false},
+		{"failed final map", "FAIL_MAP=1", check + measured, false},
+		{"failed trial", "FAIL_TRIAL=1", "core\ntrial\n", false},
+		{"failed plan", "FAIL_PLAN=1", plan, false},
+		{"failed check", "FAIL_CHECK=1", check, false},
+		{"failed strict link", "FAIL_LINK=1", check + "final\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := arm9TestCommand(t, "report file.json", "-c", script)
+			cmd.Env = append(cmd.Env, "PLAN=64\n")
+			if tc.extra != "" {
+				cmd.Env = append(cmd.Env, strings.Split(tc.extra, " ")...)
+			}
+			for _, suffix := range []string{".fit.json", ".check.json", ".retry.json"} {
+				if err := os.WriteFile(filepath.Join(cmd.Dir, "report file.json"+suffix), []byte("stale"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkArm9Trace(t, cmd, tc.want, tc.ok)
+			if tc.ok && strings.HasSuffix(tc.want, measured) {
+				got, err := os.ReadFile(filepath.Join(cmd.Dir, "build/game/fit-final.json"))
+				if err != nil || strings.TrimSpace(string(got)) != `{"measured":true}` {
+					t.Fatalf("final map output %q, %v", got, err)
+				}
+			}
+			if tc.name == "no report" {
+				return
+			}
+			for suffix, want := range map[string]string{".fit.json": "initial\n", ".check.json": "checked\n", ".retry.json": "rechecked\n"} {
+				path := filepath.Join(cmd.Dir, "report file.json"+suffix)
+				b, err := os.ReadFile(path)
+				var expected bool
+				switch suffix {
+				case ".fit.json":
+					expected = strings.Contains(tc.want, "split\n")
+				case ".check.json":
+					expected = strings.HasPrefix(tc.want, check+"core\n") || strings.Contains(tc.extra, "RETRY=")
+				case ".retry.json":
+					expected = strings.HasPrefix(tc.want, retry+"core\n")
+				}
+				if expected && (err != nil || string(b) != want) || !expected && !os.IsNotExist(err) {
+					t.Errorf("%s: %q, err %v, expected %t", path, b, err, expected)
+				}
 			}
 		})
 	}

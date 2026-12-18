@@ -4,7 +4,26 @@
 #include <stdint.h>
 #include <string.h>
 
+typedef struct {
+    uint32_t base_word;  // SNES word address of tile 0
+    uint8_t bpp;         // 2 or 4, 0 = not converted yet
+    bool opaque_zero;    // BG3 addend uses a palette entry for empty texels
+} TileWindow;
+
 typedef struct { uint16_t first, end; } UploadSpan;
+
+// Four-plane windows begin on a tile boundary. A 16-word tile cannot
+// straddle the 32768-word wrap, including the very last VRAM tile.
+static inline void PackTile4(volatile uint32_t *dst, const uint16_t *vram,
+                             unsigned word, const uint32_t *lut)
+{
+    const uint16_t *tile = vram + (word & 0x7fffu);
+    for (unsigned r = 0; r < 8; ++r) {
+        const uint16_t a = tile[r], b = tile[8 + r];
+        dst[r] = lut[a & 255u] | (lut[a >> 8] << 1) |
+                 (lut[b & 255u] << 2) | (lut[b >> 8] << 3);
+    }
+}
 
 static inline void ExpandTextScroll(uint32_t (*rows)[4], unsigned first, unsigned end)
 {
@@ -14,6 +33,64 @@ static inline void ExpandTextScroll(uint32_t (*rows)[4], unsigned first, unsigne
         rows[j][1] = b;
         rows[j][2] = c;
     }
+}
+
+// Without affine rows or priority bands, only the starts of captured
+// runs can change the text offsets and layer controls. Resolve split
+// layers at each start, in the same BG2 then BG3 order as a full frame.
+// BG3 aliases one of the first three offsets when split. Otherwise its
+// independent values must stay intact whenever it is displayed.
+typedef struct { bool scroll, bgcnt, dispcnt; } TextRaster;
+
+static inline TextRaster StageTextControls(const uint8_t *src, unsigned lines,
+                                            uint32_t (*scroll)[4], uint32_t (*bg)[2],
+                                            uint32_t *display, uint32_t *window,
+                                            uint32_t fourth_enable, const int8_t low_layer[2])
+{
+    const int bg2 = low_layer[0], bg3 = low_layer[1];
+    TextRaster change = {0};
+    for (unsigned k = 0; k < lines; ++k) {
+        if (src[k] != k) continue;
+        if (bg2 >= 0) scroll[k][2] = scroll[k][bg2];
+        if (bg3 >= 0) scroll[k][3] = scroll[k][bg3];
+        change.scroll |= (bg3 < 0 && (display[k] & fourth_enable)) ||
+                         scroll[k][0] != scroll[0][0] || scroll[k][1] != scroll[0][1] ||
+                         scroll[k][2] != scroll[0][2];
+        change.bgcnt |= bg[k][0] != bg[0][0] || bg[k][1] != bg[0][1];
+        change.dispcnt |= display[k] != display[0];
+    }
+    if (!change.scroll && !change.bgcnt && !change.dispcnt && !window) return change;
+    for (unsigned k = 0, end; k < lines; k = end) {
+        for (end = k + 1; end < lines && src[end] != end; ++end) {}
+        if (change.scroll) {
+            if (bg3 < 0) ExpandTextScroll(scroll, k, end);
+            else {
+                const uint32_t a = scroll[k][0], b = scroll[k][1], c = scroll[k][2], d = scroll[k][3];
+                for (unsigned j = k + 1; j < end; ++j) {
+                    scroll[j][0] = a;
+                    scroll[j][1] = b;
+                    scroll[j][2] = c;
+                    scroll[j][3] = d;
+                }
+            }
+        }
+        if (change.bgcnt) {
+            const uint32_t a = bg[k][0], b = bg[k][1];
+            for (unsigned j = k + 1; j < end; ++j) {
+                bg[j][0] = a;
+                bg[j][1] = b;
+            }
+        }
+        if (change.dispcnt) {
+            const uint32_t d = display[k];
+            for (unsigned j = k + 1; j < end; ++j) display[j] = d;
+        }
+        if (window) {
+            const uint32_t w = window[k];
+            for (unsigned j = k + 1; j < end; ++j) window[j] = w;
+        }
+    }
+    return change;
 }
 
 // Submit source runs in order, starting with pending = 0. HBlank still reads
@@ -269,5 +346,82 @@ static inline uint32_t PendingTiles(const uint32_t *dirty, unsigned start, unsig
         pending |= (bits << (16 * half)) & needed;
     }
     return pending;
+}
+
+// When a text background alternates between two tile sets, each DS
+// character page retains its own source and set of synchronized tiles.
+// The current page still uses the ordinary layer's window and tile mask.
+typedef struct {
+    TileWindow window;
+    uint32_t synced[32];
+    const void *owner;
+    uint64_t generation;
+} InactiveTextPage;
+
+static inline void BindTextPages(InactiveTextPage *idle, TileWindow *current,
+                                 const void *owner, uint64_t generation)
+{
+    // A reset or rebound PPU may have replaced VRAM without dirty writes.
+    if (!owner || !generation || idle->owner != owner || idle->generation != generation) {
+        current->bpp = idle->window.bpp = 0;
+        idle->owner = owner;
+        idle->generation = generation;
+    }
+}
+
+static inline void SwitchTextPage(InactiveTextPage *idle, TileWindow *current,
+                                  uint32_t *synced, bool available, bool was_spare,
+                                  bool spare, unsigned fixed_tile)
+{
+    if (!available || current->bpp != 4) {
+        // Mode 7, a hidden layer, a fixed window or an unknown mapping
+        // can repurpose either area. Keep the ordinary full-refresh path.
+        idle->window.bpp = 0;
+        if (was_spare != spare) current->bpp = 0;
+        return;
+    }
+    if (was_spare == spare) return;
+    const TileWindow old = *current;
+    *current = idle->window;
+    idle->window = old;
+    for (unsigned g = 0; g < 32; ++g) {
+        const uint32_t bits = synced[g];
+        synced[g] = idle->synced[g];
+        idle->synced[g] = bits;
+    }
+    // Publication restores one fixed-colour tile on leaving the spare.
+    if (was_spare) idle->synced[fixed_tile >> 5] &= ~(1u << (fixed_tile & 31));
+}
+
+static inline void InvalidateIdleTiles(InactiveTextPage *idle, const uint32_t *dirty)
+{
+    if (!dirty) idle->window.bpp = 0;
+    if (idle->window.bpp != 4) return;
+    for (unsigned g = 0; g < 32; ++g) {
+        const uint32_t bits = idle->synced[g];
+        if (!bits) continue;
+        const unsigned start = idle->window.base_word + g * 512u;
+        const uint32_t stale = PendingTiles(dirty, start, 4, bits, bits);
+        if (stale) idle->synced[g] = bits & ~stale;
+    }
+}
+
+// Only the 4bpp primary changes character pages. Reuse an active spare
+// when it needs no stores. When it must be updated or returned to its
+// owner, synchronize the primary before changing the display control.
+static inline bool UseSpareTextPage(bool front_spare, bool available, bool valid,
+                                    unsigned previous, unsigned base, const uint32_t *dirty,
+                                    const uint32_t *synced, const uint32_t *referenced,
+                                    const uint32_t *shared)
+{
+    if (!available || !valid) return false;
+    if (base != previous) return !front_spare;
+    if (!front_spare) return false;
+    for (unsigned g = 0; g < 32; ++g) {
+        uint32_t needed = referenced ? referenced[g] : UINT32_MAX;
+        if (shared) needed |= shared[g];
+        if (PendingTiles(dirty, base + g * 512u, 4, needed, synced[g])) return false;
+    }
+    return true;
 }
 #endif

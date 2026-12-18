@@ -22,7 +22,7 @@ type command struct {
 
 var commands = []command{
 	{"code-pages", "plan|split|link|index [flags]", codePages},
-	{"fit", "--report FILE --lib ARCHIVE --map FILE --output PLAN [--partition PLAN] [--heap BYTES]", fit},
+	{"fit", "--report FILE --lib ARCHIVE --map FILE --output PLAN [--partition PLAN] [--heap BYTES] [--packed-plan FILE [--packed-check N]] | --final-map FILE", fit},
 	{"code-layout", "install|measure [flags]", codeLayout},
 	{"arm-elf", "ELF [--no-relocs]", elfReport},
 	{"pack-ir", "SOURCE ASSETS [--hot-records FILE] [--manifest FILE] [--resident-image | --direct-hot]", packIR},

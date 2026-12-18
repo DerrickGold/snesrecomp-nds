@@ -25,7 +25,7 @@ var recordDecl = regexp.MustCompile(`(?m)^extern const uint8 ` + recordName + `\
 var poolDef = regexp.MustCompile(`(?m)^const uint8 sr_compact_run_data\[(\d+)\] = \{([^}]+)\};\n`)
 var poolDecl = regexp.MustCompile(`(?m)^extern const uint8 sr_compact_run_data\[\d+\];\n`)
 var aliasDef = regexp.MustCompile(`(?m)^#define (` + recordName + `) \(sr_compact_run_data \+ (\d+)u\) /\* (\d+) bytes, pc \$([0-9A-F]{6}) \*/\n`)
-var compactCall = regexp.MustCompile(`sr_compact_run(_block)?\(cpu, (` + recordName + `)(?:, (0x[0-9A-Fa-f]+u|[A-Za-z_]\w*))?\)`)
+var compactCall = regexp.MustCompile(`sr_compact_run(_block(?:_clocked)?)?\(cpu, (` + recordName + `)(?:, (0x[0-9A-Fa-f]+u|[A-Za-z_]\w*))?\)`)
 var recordRef = regexp.MustCompile(recordName)
 var byteValue = regexp.MustCompile(`0x([a-f0-9]{2})`)
 
@@ -191,7 +191,9 @@ func (l irLayout) rewrite(text string) (string, error) {
 	result := compactCall.ReplaceAllStringFunc(text, func(s string) string {
 		m := compactCall.FindStringSubmatch(s)
 		word, ok := l.words[m[2]]
-		if !ok {
+		// A block head must keep its checkpoint operand. Leave malformed
+		// references for the validation below instead of dropping the hook.
+		if !ok || (m[1] == "") != (m[3] == "") {
 			return s
 		}
 		offset := word & offsetMask
@@ -200,8 +202,8 @@ func (l irLayout) rewrite(text string) (string, error) {
 			fn = "sr_compact_run"
 			arg = fmt.Sprintf("SNESDS_PACKED_IR_DATA + 0x%05xu", offset)
 		}
-		if m[1] != "" && m[3] != "" {
-			fn += "_block"
+		if m[1] != "" {
+			fn += m[1]
 			arg += ", " + m[3]
 		}
 		return fn + "(cpu, " + arg + ")"
@@ -260,9 +262,20 @@ void sr_compact_run_cached(CpuState *cpu, uint32 descriptor);
     %s((cpu), (pc)); \
     sr_compact_run_cached((cpu), (descriptor)); \
 } while (0)
-#define SNESDS_PACKED_IR_FILE "nitro:/%s"
+`, runDecl, enter)
+	// Match the generated direct head. The runtime handles disabled hints
+	// by forwarding the low 24 bits to the ordinary checkpoint.
+	if strings.Contains(text, "#define sr_compact_run_block_clocked(") {
+		w.WriteString(`#define sr_compact_run_cached_block_clocked(cpu, descriptor, token) do { \
+    cpu_trace_block_clocked((cpu), (token)); \
+    WatchdogCheck(); \
+    sr_compact_run_cached((cpu), (descriptor)); \
+} while (0)
+`)
+	}
+	fmt.Fprintf(&w, `#define SNESDS_PACKED_IR_FILE "nitro:/%s"
 #define SNESDS_PACKED_IR_BYTES %du
-#define SNESDS_PACKED_IR_HOT_BYTES %du`, runDecl, enter, asset, len(l.data), l.hotBytes)
+#define SNESDS_PACKED_IR_HOT_BYTES %du`, asset, len(l.data), l.hotBytes)
 	return strings.Replace(contents, runDecl, w.String(), 1), nil
 }
 

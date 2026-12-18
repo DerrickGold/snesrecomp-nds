@@ -16,6 +16,17 @@
 #error SNESDS_STOCK_RAM must be 1 (retail) or 0 (expanded emulator)
 #endif
 
+/* Reuse the end of the primary ROM cache for the two HBlank DMA tables.
+ * Packed instruction images and native overlays already own that region. */
+#ifndef SNESDS_STOCK_RASTER_RESERVE
+#define SNESDS_STOCK_RASTER_RESERVE 0
+#endif
+#if SNESDS_STOCK_RASTER_RESERVE && (!SNESDS_STOCK_RAM || SNESDS_STOCK_PACKED_IR || \
+    SNESDS_STOCK_RESIDENT_IR || SNESDS_STOCK_HYBRID_IR || SNESDS_STOCK_HYBRID_IR_VIDEO_STAGE || \
+    SNESDS_STOCK_NATIVE_CODE_CACHE || SNESDS_VIDEO_DUAL_SCREEN)
+#error The raster reservation requires the regular stock single-screen layout without code caches
+#endif
+
 /* snesds/tools/env.sh applies the same opt-in to ARM9 and ARM7. */
 #ifndef SNESDS_BATCH_APU_POLLS
 #define SNESDS_BATCH_APU_POLLS 0
@@ -121,6 +132,10 @@
 #endif
 #define SNESDS_STOCK_CODE_CACHE_ADDR (SNESDS_STOCK_ROM_CACHE_ADDR + SNESDS_STOCK_ROM_CACHE_SIZE)
 #define SNESDS_STOCK_CODE_CACHE_SIZE (256u * 1024u - SNESDS_STOCK_ROM_CACHE_SIZE)
+#elif SNESDS_STOCK_RASTER_RESERVE
+#define SNESDS_STOCK_RASTER_SIZE (104u * 1024u)
+#define SNESDS_STOCK_ROM_CACHE_SIZE (256u * 1024u - SNESDS_STOCK_RASTER_SIZE)
+#define SNESDS_STOCK_RASTER_ADDR (SNESDS_STOCK_ROM_CACHE_ADDR + SNESDS_STOCK_ROM_CACHE_SIZE)
 #else
 #define SNESDS_STOCK_ROM_CACHE_SIZE (256u * 1024u)
 #endif

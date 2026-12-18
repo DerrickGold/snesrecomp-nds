@@ -99,6 +99,29 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   The upload mode includes a guarded native slice for the shared SPC700
   boot ROM. Use `SNESDS_ARM7_CFLAGS=-DSNESDS_ARM7_NATIVE_IPL=0` to compare against the
   interpreter with the same packet transport. Rebuild ARM7 after changing it.
+- In upload mode, append `-DSNESDS_ARM7_IPL_HANDSHAKE=1` to
+  `SNESDS_ARM7_CFLAGS` to try the experimental byte handshake. It requires
+  native IPL support and the matching boot loop. ARM7 calculates the first
+  poll after the actual echo when data and index arrive on the same sample.
+  Page rollover, unusual queue timing and special addresses use the existing
+  path. Run `sh tools/spc7_packets_test.sh` in this checkout to compare
+  the handshake and full packets with individual interpreter polls. A
+  packet can change CONTROL and unmap the boot ROM mid-transfer. Always
+  recheck IPL visibility before computing an acknowledgment. The
+  `unmap_during_packet` case in that test covers this transition.
+  Rebuild ARM7 and check both upload timing and playback on your port.
+- For byte or word packets received by a driver in sound RAM, append
+  `-DSNESDS_ARM7_PACKET_BURST=1` to `SNESDS_ARM7_CFLAGS`. This opt-in
+  requires packet transport. While port 0 has no matching value or pending
+  echo and the boot ROM is hidden, ARM7 can execute multiple polls together.
+  It still runs the SPC instructions and applies queued writes at the original
+  deadlines. A port 0 write ends the run at its first observable beat.
+  STOP and SLEEP get the original short slice. Held PC swaps, unsupported
+  clocks and pending acknowledgments use individual polls. This option can
+  coexist with the IPL handshake. It does not enable general poll batching.
+  Rebuild ARM7 and run `sh tools/spc7_packets_test.sh` to compare against
+  individual polls, including timeouts and nonmatching replies. Check
+  playback and ARM7 stack space before enabling this in another port.
 - With a matching snesrecomp-go that lists `ipl-streams` in regeneration
   help, `SNESDS_SPC_BATCHING=upload` can use a proven startup byte loop.
   Generate compact shipping code with `-fipl-streams` and rebuild with
@@ -160,6 +183,110 @@ with ordinary cartridges build the base manifest.
   per-byte path. For a DMA comparison build, pass `-DSNESDS_DMA_FAST=0` in
   `SNESDS_CFLAGS`.
 
+### Experimental Super FX
+
+For LoROM type `$13`, use matching compiler and runtime sources that
+provide `v2regen gsu` and `snesrecomp/gsu.h`. The older revision in the
+README's basic smoke test predates this feature. Leave ordinary and DSP-1
+ports on their existing build settings. Pass `--superfx` to `v2regen regen`
+for the 65C816 program. For code copied at boot, declare the original
+bytes and the address where the CPU runs them with repeatable
+`--relocate BB:AAAA,BB:AAAA,0xSIZE` arguments. The port still supplies the
+guest entry points, interrupt and GSU scheduling, and display policy.
+
+1. Generate a separate C file for the GSU from the same headerless image
+   as the CPU code. Review launch candidates with `--report`. An explicit
+   `--entry` list replaces automatic discovery. For example, from
+   a game directory with `v2regen` on the path, set `ROM` and `GSU_ENTRY`
+   to the image path and a `bank:address` entry and run
+
+   ```sh
+   mkdir -p build
+   v2regen gsu --rom "$ROM" --entry "$GSU_ENTRY" --out build/gsu_program.c
+   . "$SNESDS_ROOT/tools/env.sh"
+   export SNESDS_RUNTIME_DEFS="$SNESDS_RUNTIME_DEFS -DSNESRECOMP_SUPERFX=1"
+   ```
+
+2. Append [runtime-superfx-sources.txt](runtime-superfx-sources.txt) to
+   [runtime-sources.txt](runtime-sources.txt) in the ARM9 core. Compile
+   `build/gsu_program.c` into that core as well. Use the same definitions for
+   the runtime, generated C, ARM9 and adapter. Keep the usual ROM paging
+   settings. No DSP-1 library or external firmware is needed.
+
+   For a stock DS, try ARM code with `-Os -ffunction-sections` for
+   `program.o` and `-O2 -ffunction-sections` for `gsu.o`. Append
+   [itcm_superfx.txt](itcm_superfx.txt) to the comma-separated
+   `SNESDS_ITCM_LIST` when there is space. The optional entries cover
+   dispatch, RAM, arithmetic and pixel helpers. If using the compiler's
+   optional `--clock-hints`, check the location of `cpu_trace_block_clocked`
+   as well as `cpu_trace_block`. The latter can be a small wrapper. Both
+   are optional entries in the list. Include any port-owned hot scheduler
+   callbacks in the trial link so fit can count their space. Check the final map
+   for 32 KiB ITCM capacity and leave room in the 4 MiB main memory
+   budget for stacks, ROM pages and working buffers. Align work RAM
+   for the fast DMA paths. Other object names need matching list entries.
+   For a compact core, try [automatic packed executor placement](TOOLS.md#automatic-packed-executor-placement)
+   before choosing handler counts or moving the scanout driver by hand.
+   Keep the same Super FX objects across CPU generation passes.
+3. Give `SnesDsGame.gsu` a pointer to a [SnesDsGsu](include/snesds.h)
+   descriptor. The port owns the descriptor, state and work RAM for the
+   whole run. Size the work RAM from the board layout, independently of
+   the save RAM size. For a board with 32 KiB of work RAM, declare
+
+   ```c
+   static SrGsu gsu;
+   _Alignas(32) static uint8_t work_ram[32768];
+   static const SnesDsGsu board = {
+       .state = &gsu, .program = &g_sr_gsu_program,
+       .ram = work_ram, .ram_size = sizeof work_ram,
+   };
+   // In the SnesDsGame initializer, set .gsu = &board.
+   ```
+
+   With a matching compiler and runtime, add
+   `-DSNESRECOMP_GSU_ALIGNED_RAM=1` when compiling the generated GSU
+   program to exploit the alignment shown above. The board checks it at
+   startup. This allows single ARM halfword transfers for proven even
+   addresses. Leave it unset for ports that borrow arbitrary byte buffers.
+   The compiler decides which instruction sequences qualify. There is
+   no per-game list of guest addresses for fit.
+
+   [The loader](arm9/main.c) checks the generated SHA-256 for both NitroFS
+   and external images. If supplied, `external_rom_sha256` must agree.
+   [Attachment](arm9/gsu_adapter.h) runs before `boot`. GSU data fetches
+   use the CPU's physical ROM reader, including pager patches and shadow
+   checks. With paging and no shadow or resident image, attachment also
+   binds the compiler runtime's 388-byte Super FX bank map automatically.
+   The descriptors hold immutable offsets and masks. Both processors use
+   one physical pager. No pointer to an evictable slot survives a read.
+   CPU access grants still apply to CPU and DMA reads.
+4. Connect `gsu.irq` and `gsu.irq_context` in `boot` as needed. Schedule
+   `sr_gsu_step(&gsu, budget)` on the ARM9 main thread between observable
+   guest events. The budget counts GSU instructions. A launch can overlap
+   CPU work. Preserve CPU polling, transfer boundaries and interrupt order.
+   Check `gsu.fault` and `gsu.fault_pc` after a step and stop on a fault.
+   Missing code has no interpreter fallback. The adapter supplies no
+   cycle-accurate scheduler. Compare completed pictures and guest ticks
+   separately before drawing conclusions about frame rate.
+
+5. For an optional renderer, mark each verified GSU routine entry with
+   `v2regen gsu --hook BB:AAAA` in addition to the ordinary generation
+   flags. Register `sr_gsu_set_region_hook(&gsu, callback, context)` in
+   `boot`. The callback receives the context, live `SrGsu *` and remaining
+   instruction budget. Return zero before changing anything to use the
+   compiled routine. A replacement must account for executed instructions,
+   registers, pending pixels, memory and IRQ effects within that budget.
+   A GSU program can draw spans, read pixels and reuse its framebuffer as
+   data. A DS 3D command alone cannot satisfy those reads. Keep the compiled
+   path until the renderer can prove the region safe and make the results
+   visible before any guest reads, DMA or interrupt. Unmarked entries
+   have no hook checks.
+
+Run `sh tools/gsu_test.sh` from this repository to generate a synthetic
+board, test the shared Q15 math and ROM paths on the host and link a 4 MiB ARM9 test
+ELF with BlocksDS. The test uses no game assets. It checks the build and
+memory contracts, leaving execution on a DS and game timing to the port.
+
 ### Opt-in tiled-renderer features
 
 These are off unless a game's build passes them in `SNESDS_CFLAGS`, so a port that
@@ -169,10 +296,19 @@ does not need them compiles the renderer it had.
   layers on DS BG0-2, as 256-colour text layers with extended palettes. A
   racing game's horizon above a Mode 7 floor is the case it was written for.
   The layers reuse the Mode 1 tile areas, so a frame shows Mode 0 layers only
-  when no line shows a Mode 1 layer, and switching between the two reconverts
+  when no line shows a Mode 1 or Mode 2 layer, and switching modes reconverts
   the tiles. Each layer has one DS priority (BG1/BG2 in front of BG3/BG4);
   per-tile priority is ignored. A fourth enabled layer is dropped and counted
   in `g_snesds_video_hw_stats.layer_conflicts`.
+- `-DSNESDS_VIDEO_MODE2=1` maps the two 4 bpp layers to DS text backgrounds.
+  It uses spare layers for tile priorities and treats BG3 as a scroll table.
+  For 8 × 8 tiles, each axis with a uniform override across the eligible
+  columns uses that override for the whole line. The SNES leaves its
+  first tile fetch unchanged, so check the left edge. An axis with
+  varying offsets keeps its ordinary scroll. Two SNES windows can mask
+  layers together when they share a rule, the masked region fits in
+  two intervals per line, and the layer masks stay fixed across partial
+  lines. The first visible Mode 2 layer sets brightness for the frame.
 - `-DSNESDS_OBJ_TABLES=2` handles a game that rewrites OAM part-way down the
   screen, as a split-screen game does for its lower view. Sprites of the first
   table show above the line where the rewrite took effect and sprites of the
@@ -250,6 +386,16 @@ does not need them compiles the renderer it had.
   conversion for matching 4bpp sources. New references always initialize,
   even when earlier dirty bits were cleared. A mode or tile source change
   can still require a full upload. `SNESDS_FULL_SYNC` disables this optimization.
+  When spare VRAM is available, Mode 1 and 2 can stage changed 4bpp BG1
+  tiles on an inactive page and publish its character base in VBlank.
+  When the source alternates, each page retains a tile mask. Writes to
+  the inactive source invalidate the matching tiles before the frame's
+  dirty bits clear. A reset, rebound PPU or unknown page owner forces
+  a refresh. A custom state loader that replaces VRAM directly must
+  mark the affected tiles dirty or reinitialize video.
+  Mode 7, fixed-color and raster composite users can occupy that space.
+  Test transitions into and out of those modes as well as repeat frames.
+  Count RGB changes across actual scanouts to catch partially updated tiles.
 
 Check each against a reference frame from the desktop build, and run another
 port's replay after changing the shared renderer.
@@ -298,6 +444,16 @@ GPU frames in the experimental build.
   need bank D, so they are limited to expanded-memory builds. Confirm audio
   on real hardware. The [bank sweep](PERFORMANCE.md#executing-and-reading-from-vram)
   kept C and D assigned to audio throughout. It measured ARM9 access to G and I.
+- On a single-screen stock build without packed IR or native code overlays,
+  add `-DSNESDS_STOCK_RASTER_RESERVE=1` to `SNESDS_CFLAGS` to move both
+  HBlank raster buffers out of ARM9 BSS. Apply it to all ARM9 files and
+  rebuild the pager, renderer and memory panel together. The two buffers
+  currently free 96.5 KiB of BSS. Their 104 KiB reservation occupies
+  `0x023c6000` through `0x023dffff`, leaving 152 KiB of primary ROM cache
+  (19 instead of 32 pages at 8 KiB). Use a page size that divides 152 KiB.
+  The secondary cache, game stack, audio and rendering features are unchanged.
+  Compare ROM page loads and frame times on the same route before keeping
+  this trade. The default keeps the buffers in BSS.
 - A game whose SPC upload callbacks write ARAM directly should record those
   writes through the upload helpers and declare
   `RTL_GAME_AUDIO_CAP_SPC_UPLOAD_TRACKED_WRITES`. Otherwise each upload needs
@@ -365,10 +521,14 @@ GPU frames in the experimental build.
   2 for its runtime objects and shared compact code. Note that `SNESDS_CFLAGS`
   reaches the DS layer's files only: a define for the runtime or the generated
   code goes through the port's `core.mk`.
-- The line capture trusts `g_sr_ppu_reg_gen` and `g_sr_ppu_window_gen`: with
-  neither moved, a line repeats the one before without being looked at. Port
-  code that writes PPU register fields directly, mid-frame, must bump the one
-  that covers the field (`platform_hooks.h`).
+- Line capture tracks `g_sr_ppu_reg_gen` and `g_sr_ppu_window_gen`. Mid-frame
+  port writes to PPU fields must bump the appropriate counter in
+  `platform_hooks.h`. With `SNESRECOMP_HDMA_REPEAT_FAST`, runtimes providing
+  `sr_ppu_line_generation()` can reuse a line after identical HDMA window
+  bounds or unobserved BG2 horizontal scroll pairs. A window-only change
+  still checks the derived visibility and bounds, even alongside repeated
+  scroll writes. Both raw counters still count writes and the scroll
+  latches advance. Mode 7 matrices and OAM keep their independent checks.
 - `snesds_runtime_config.h` keeps a 64-entry ring of the guest blocks last
   run, which every block writes and which is only ever read out of a RAM dump.
   A port that does not use it can define

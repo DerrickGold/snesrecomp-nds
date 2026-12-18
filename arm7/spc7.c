@@ -12,7 +12,9 @@
 //   - uploads write their bytes, clear the ports and the port queue, and on the first
 //     upload jump to the entry point, then run until a stop PC (common_rtl.c).
 // Live-port mode publishes the real output latches and tracks acknowledged writes.
+#ifndef SNESDS_TEST_IPL_PACKETS
 #include <nds.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -163,6 +165,13 @@ static uint8_t IoRead(uint16_t a)
     }
 }
 
+#if SNESDS_CHUNK_APU_TRANSFERS && SNESDS_ARM7_PACKET_BURST
+// Only the synchronous packet request can arm this stop. Port zero is
+// the only output observed by the host between successive packet beats.
+#define SPC7_POLL_STOP 1
+static enum { POLL_OFF, POLL_ARMED, POLL_WRITE, POLL_SLEEP } s_poll_stop;
+#endif
+
 static void IoWrite(uint16_t a, uint8_t v)
 {
     switch (a) {
@@ -188,6 +197,9 @@ static void IoWrite(uint16_t a, uint8_t v)
     case 0xf3: if (s_dsp_adr < 0x80u) { s_dsp[s_dsp_adr] = v; Dsp7_Write(s_dsp_adr, v, s_t); } break;
     case 0xf4: case 0xf5: case 0xf6: case 0xf7: {
         const unsigned port = a - 0xf4u;
+#ifdef SPC7_POLL_STOP
+        if (!port && s_poll_stop == POLL_ARMED) s_poll_stop = POLL_WRITE;
+#endif
         s_out[port] = v;
         if (s_live_ports) {
             const uint8_t bit = (uint8_t)(s_port_reads & (1u << port));
@@ -242,7 +254,10 @@ static uint32_t IdleSkip(uint32_t ad, uint64_t t)
 static struct { bool on; uint16_t low, high, repl, addr; uint8_t n, bytes[16]; } s_swap;
 
 // Keep the infrequent PC comparison in Thumb to leave room for the live wait loop.
-static __attribute__((target("thumb"), optimize("Os"), noinline)) void TrySwap(void)
+#ifndef SNESDS_TEST_IPL_PACKETS
+__attribute__((target("thumb"), optimize("Os"), noinline))
+#endif
+static void TrySwap(void)
 {
     if (s_cpu.pc < s_swap.low || s_cpu.pc > s_swap.high) return;
     for (unsigned i = 0; i < s_swap.n; ++i)
@@ -263,6 +278,9 @@ static void RunTo(uint64_t end)
         if (s_swap.on && stop - s_next_op > 256u) stop = s_next_op + 256u;
         s_next_op += Spc7f_Run(&s_cpu, s_ram, s_next_op, (uint32_t)(stop - s_next_op),
                               UINT32_MAX, NULL);
+#ifdef SPC7_POLL_STOP
+        if (s_poll_stop >= POLL_WRITE) return;  // BurstPolls finishes the interrupted beat.
+#endif
     }
     s_now = end;
 }
@@ -416,7 +434,7 @@ static inline __attribute__((always_inline)) void PacketBeat(PacketClock *clock)
     clock->elapsed += cycles;
 }
 
-#if SNESDS_ARM7_NATIVE_IPL
+#if SNESDS_ARM7_NATIVE_IPL || defined(SPC7_POLL_STOP)
 // Compose exactly the same fixed-point beats as PacketBeat.
 static inline uint32_t PacketSpan(const PacketClock *clock, unsigned count, uint64_t *phase)
 {
@@ -435,6 +453,50 @@ static inline uint32_t PacketSpan(const PacketClock *clock, unsigned count, uint
     *phase = ticks & (SR_APU_PACKET_PHASE_UNIT - 1u);
     return prefix + (uint32_t)(ticks >> SR_APU_PACKET_PHASE_BITS);
 }
+
+#endif
+
+#ifdef SPC7_POLL_STOP
+// Until the interpreter writes $F4, an unmatched token remains unmatched
+// and the port-zero echo remains empty. Run the same opcodes, including
+// queued input deadlines, but only observe the first beat that can differ.
+// Return zero without side effects if even the first beat needs scalar handling.
+ARM7_COLD static unsigned BurstPolls(PacketClock *clock, uint8_t token, unsigned limit)
+{
+    if (!limit || limit > 256 || s_swap.on || s_cpu.stopped || s_out[0] == token ||
+        s_port_echoes[0] || clock->phase_step != 16u * SR_APU_PACKET_PHASE_UNIT / 7u ||
+        (!clock->elapsed && (!clock->first_cycles || clock->first_cycles > 3u)))
+        return 0;
+
+    uint64_t phase;
+    uint32_t cycles = PacketSpan(clock, limit, &phase);
+    unsigned polls = limit;
+    s_poll_stop = POLL_ARMED;
+    RunTo(s_now + cycles);
+    const unsigned reason = s_poll_stop;
+    s_poll_stop = POLL_OFF;
+    if (reason != POLL_ARMED) {
+        // RunTo left s_now at the start of the grant. The event belongs
+        // to the first beat ending strictly after its opcode starts.
+        const uint32_t t = (uint32_t)((reason == POLL_WRITE ? s_t : s_next_op) - s_now);
+        polls = 1u + (t * 7u >> 4);
+        if (polls > limit) polls = limit;
+        while (polls > 1 && PacketSpan(clock, polls - 1u, &phase) > t) --polls;
+        while (polls < limit && PacketSpan(clock, polls, &phase) <= t) ++polls;
+        cycles = PacketSpan(clock, polls, &phase);
+        RunTo(s_now + cycles);
+    }
+    clock->phase = phase;
+    clock->elapsed += cycles;
+    ObservePorts(1u);
+    return polls;
+}
+#endif
+
+#if SNESDS_ARM7_NATIVE_IPL
+#if SNESDS_ARM7_IPL_HANDSHAKE
+#include "spc7_ipl_packet.inc"
+#endif
 
 ARM7_COLD static unsigned SkipIplPolls(PacketClock *clock, unsigned count)
 {
@@ -511,8 +573,26 @@ ARM7_COLD static void TransferPackets(void)
     };
     uint32_t count = 0, tail_polls = 0, last_reply = reply->last_reply;
     for (unsigned i = 0; i < state.count; ++i) {
+#if SNESDS_ARM7_NATIVE_IPL && SNESDS_ARM7_IPL_HANDSHAKE
+        if (native_ipl && state.format == SR_APU_PACKET_IPL_BYTE &&
+            TryIplByte(&clock, &state, token, (uint8_t)state.words[i], &reply->packets[i])) {
+            last_reply = token++;
+            ++count;
+            continue;
+        }
+#endif
         unsigned polls = 0;
         do {
+#ifdef SPC7_POLL_STOP
+            if (!s_rom_readable) {
+                const unsigned span = BurstPolls(&clock, token, 256u - polls);
+                if (span) {
+                    polls += span;
+                    last_reply = s_out[0];
+                    continue;
+                }
+            }
+#endif
 #if SNESDS_ARM7_NATIVE_IPL
             if (native_ipl && s_cpu.pc != 0xffec && s_out[0] != token && !s_port_echoes[0]) {
                 polls += SkipIplPolls(&clock, 256u - polls);
