@@ -58,6 +58,7 @@ type fitPlan struct {
 	FastCode      int         `json:"fast_instructions"`
 	PromoteBudget *int        `json:"promote_budget"`
 	Fast          *fastPlan   `json:"fast_memory,omitempty"`
+	BootHeap      *bootHeap   `json:"boot_heap,omitempty"`
 }
 
 // fit arranges a program with fast bodies for a small main memory. The ways
@@ -81,7 +82,7 @@ func fit(args []string) error {
 	seed := f.String("partition", "", "the port's own page plan (JSON), if it has one")
 	out := f.String("output", "", "page plan to write (JSON), for code-pages split")
 	capacity := f.Int("capacity", 26624, "bytes of one page slot")
-	heap := f.Int("heap", 0, "bytes the program needs free after the link")
+	heap := f.Int("heap", 0, "bytes the program needs free after the link (default: the boot heap the --elf publishes)")
 	program := f.String("elf", "", "program of the trial link, with --emit-relocs, to plan the fast memory")
 	itcm := f.Int("itcm", 32768, "bytes of fast memory for code")
 	header := f.String("cold-header", "", "header to write for SNESDS_FIT_HEADER, with the functions that leave fast memory")
@@ -94,8 +95,8 @@ func fit(args []string) error {
 		return err
 	}
 	if *final != "" {
-		if f.NFlag() != 1 {
-			return fmt.Errorf("--final-map is a standalone check")
+		if f.NFlag() != 1 && (f.NFlag() != 2 || *program == "") {
+			return fmt.Errorf("--final-map is a standalone check, optionally with --elf")
 		}
 		text, err := read(*final)
 		if err != nil {
@@ -105,7 +106,15 @@ func fit(args []string) error {
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(m)
+		if *program != "" {
+			if m.BootHeap, err = readBootHeap(*program); err != nil {
+				return err
+			}
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(m); err != nil || m.BootHeap == nil {
+			return err
+		}
+		return m.BootHeap.check()
 	}
 	if err := required(f, "report", "map", "output"); err != nil {
 		return err
@@ -149,7 +158,19 @@ func fit(args []string) error {
 	if err != nil {
 		return err
 	}
+	var boot *bootHeap
+	if *program != "" {
+		if boot, err = readBootHeap(*program); err != nil {
+			return err
+		}
+	}
+	if boot != nil && *heap == 0 {
+		// The same need in the terms of free: the heap continues past the
+		// linker's region up to the limit.
+		*heap = boot.Need - boot.Free + free
+	}
 	plan, pages := arrange(routines, pages, sizes, paged, free, *heap, *capacity)
+	plan.BootHeap = boot
 	if *program != "" {
 		image, err := armelf.Read(*program, true)
 		if err != nil {
@@ -341,8 +362,9 @@ func freeMemory(text string) (int, error) {
 // Trial sections can move between ITCM and main memory and change link
 // padding. Read actual usage back from the final link without replanning.
 type linkedMemory struct {
-	FreeHeap int `json:"final_free_heap"`
-	ITCM     int `json:"final_itcm_bytes"`
+	FreeHeap int       `json:"final_free_heap"`
+	ITCM     int       `json:"final_itcm_bytes"`
+	BootHeap *bootHeap `json:"boot_heap,omitempty"`
 }
 
 func finalMemory(text string) (linkedMemory, error) {

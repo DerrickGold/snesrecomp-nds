@@ -164,7 +164,8 @@ grep -oE "undefined reference to \`[^']+'" build/game/link.log | sed "s/undefine
 echo "link rc=$rc, unresolved symbols: $(wc -l < build/game/unresolved.txt)"
 [ -f build/game/game.elf ] && arm-none-eabi-size build/game/game.elf
 if [ "$rc" -eq 0 ] && [ -n "$packed_plan" ]; then
-  sh "$S/tools/snesds" fit --final-map build/game/game.map >build/game/fit-final.json
+  # Also fails for a stock-RAM image without the heap the runtime needs to start.
+  sh "$S/tools/snesds" fit --final-map build/game/game.map --elf build/game/game.elf >build/game/fit-final.json
   cat build/game/fit-final.json
 fi
 exit $rc

@@ -88,7 +88,7 @@ case "$1:$2" in
   itcm-objects:seed.txt) echo seed.o ;;
   itcm-objects:build/game/itcm.txt) echo placed.o ;;
   fit:--final-map)
-    [ "$#" -eq 3 ] && [ "$3" = build/game/game.map ] || exit 5
+    [ "$#" -eq 5 ] && [ "$3" = build/game/game.map ] && [ "$4:$5" = --elf:build/game/game.elf ] || exit 5
     echo final-map >> trace
     echo '{"measured":true}'
     exit "${FAIL_MAP:-0}" ;;

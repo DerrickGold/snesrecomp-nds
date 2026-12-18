@@ -84,6 +84,15 @@ bool SnesDs_ResolveLaunchPath(const char *argument, char *path, size_t capacity)
 // Runs the game; never returns on hardware.
 int SnesDs_Run(const SnesDsGame *game);
 
+// Heap that the program needs before the game starts, for `snesds fit
+// --final-map`. Use once per tag at file scope, for example for storage a
+// port's boot() allocates. Each use adds bytes to the need as an absolute
+// symbol, __snesds_boot_heap_<tag>, and takes no memory. Count malloc's
+// overhead: SNESDS_HEAP_CHUNK(n) is the heap one request of n bytes takes.
+#define SNESDS_HEAP_CHUNK(n) ((n) + 11u < 16u ? 16u : ((n) + 11u) & ~(size_t)7u)
+#define SNESDS_BOOT_HEAP(tag, bytes) \
+    __asm__(".global __snesds_boot_heap_" #tag "\n.set __snesds_boot_heap_" #tag ", %c0" :: "i"(bytes))
+
 // Game coroutine, for a recompiled main loop that never returns: run it on its own stack and
 // switch back to the host at each vblank wait. Prepare returns the stack pointer to load on
 // the first switch, which calls entry (entry must never return).

@@ -169,8 +169,50 @@ rejected smaller split is in `$SNESDS_FIT_REPORT.retry.json`.
 `build/game/fit.json` describes the winning plan. Its `free_heap` comes
 from the trial map and can change during placement. For actual usage,
 read `build/game/fit-final.json` on a planned link or run
-`sh "$SNESDS_ROOT/tools/snesds" fit --final-map build/game/game.map`.
+`sh "$SNESDS_ROOT/tools/snesds" fit --final-map build/game/game.map --elf build/game/game.elf`.
+With the ELF, the check also fails a stock-RAM image that cannot start
+(see [Boot heap](#boot-heap)).
 Compare progress and timing on the same workload before adopting a layout.
+
+### Boot heap
+
+In the 4 MiB layout the heap runs from `__end__` past the linker's
+`ewram` region to `SNESDS_STOCK_HEAP_END`. A smaller ROM cache moves that
+end up, so `final_free_heap` understates the heap. With
+`SNESDS_STOCK_ROM_CACHE2_SIZE` at 16 KiB the heap is 245,760 bytes larger.
+An image can link and still stop at boot when `snes_init` cannot allocate
+the emulated machine. Nothing appears on the top screen.
+
+`arm9/boot_heap.c` publishes the heap end and the need as absolute
+symbols. They take no memory:
+
+- `runtime`: what `snes_init` allocates (`Snes`, `Cpu`, `Apu`, `Spc`,
+  `Dsp`, `DspShadow`, `Dma`, `Ppu` and `Cart`). `sizeof` with the build's
+  own runtime settings gives the sizes.
+- `dsp_accuracy`: the S-DSP accuracy core, private to its C++ file.
+- `platform`: the C library and NitroFS for the open ROM file.
+- `malloc`: alignment and the space malloc keeps above its top chunk.
+
+Each request counts as one malloc chunk: four bytes more, rounded up to
+eight. `fit --final-map MAP --elf ELF` adds the parts and fails when
+`__end__` leaves less, naming every part and the shortfall.
+`fit-final.json` reports `boot_heap` with `free`, `need` and `parts`. In
+the planning step, `--elf` also supplies the need as the default for
+`--heap`. The 32 MB layout publishes nothing, because its heap does not
+follow the link.
+
+A port that allocates in `boot()` declares that storage at file scope with
+`SNESDS_BOOT_HEAP(tag, SNESDS_HEAP_CHUNK(bytes));` from `snesds.h`.
+The need is a floor. Allocations after boot need their own margin.
+
+The two measured parts come from a heap walk. Dump malloc's state `_gm_`
+(476 bytes) and the range from `__end__` to the heap end with the runner's
+`--dump` after boot. Walk the chunks from `least_addr` (offset 16) to `top`
+(offset 24). Each chunk's size is the word at offset 4 with the low three
+bits cleared, and bit 1 marks it in use. The chunks after `Dsp` are the
+accuracy core and then `DspShadow`. The chunks before `Snes` are the
+platform's. On a Super FX port in December 2026 every chunk matched one
+part, and their 256,688 bytes were exactly the walk's total in use.
 
 Custom list drivers can use `fit --packed-plan FILE` with the ordinary
 trial inputs below. A positive decimal count requests regeneration.
@@ -208,7 +250,9 @@ sh "$SNESDS_ROOT/tools/snesds" fit \
   resulting page plan to `code-pages split`. The planner moves ordinary
   fallbacks to pages and estimates their sizes. Check the final linked pages
   against slot capacity.
-- Set `--heap BYTES` to reserve room for the heap. If `promote_budget` in
+- Set `--heap BYTES` to reserve room for the heap, in the same terms as
+  `free_heap`. Without it, an `--elf` that publishes a
+  [boot heap](#boot-heap) supplies the need. If `promote_budget` in
   the plan is non-null, regenerate with `--promote-budget` set to that
   value, refresh the report and check the new layout.
 
