@@ -105,6 +105,13 @@ void SnesDs_VideoHwSetSplitCrop(int top, int lower)
     s_allow_split = top || lower;
 }
 
+#if SNESDS_3D_LAYER
+void SnesDs_VideoHwSet3dLayer(int bg1_half)
+{
+    (void)bg1_half;  // the dual-screen renderer has no 3D layer
+}
+#endif
+
 void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int bg3_hud_top,
                                bool bg2_fixed, int (*sprite_crop)(uint16_t, uint16_t))
 {

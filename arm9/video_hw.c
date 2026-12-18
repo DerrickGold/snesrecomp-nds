@@ -2246,6 +2246,15 @@ void SnesDs_VideoHwInit(int crop_top)
     irqEnable(IRQ_VBLANK);
 }
 
+#if SNESDS_3D_LAYER
+static int8_t s_3d_layer = -1;  // BG1 half whose DS priority the 3D layer takes, -1 = off
+
+void SnesDs_VideoHwSet3dLayer(int bg1_half)
+{
+    s_3d_layer = (int8_t)(bg1_half < 0 ? -1 : bg1_half > 0);
+}
+#endif
+
 void SnesDs_VideoHwSetSplitCrop(int top, int lower)
 {
 #if SNESDS_OBJ_TABLES > 1
@@ -3387,6 +3396,15 @@ void SnesDs_VideoHwPrepare(void)
     // could have affected a texture we skipped this frame.
     if (!gpu) s_gpu_texture_valid = false;
 #endif
+#if SNESDS_3D_LAYER
+    // The game's 3D output replaces SNES BG1 on DS BG0. Use the requested half's DS
+    // level, or the other half's when the requested one has no tiles this frame.
+    const int half3d = s_3d_layer >= 0 && !gpu && !m7 ? s_3d_layer : -1;
+    const unsigned priority3d = half3d < 0 ? 0u
+        : L->bg[0][present[0][half3d] || !present[0][!half3d] ? half3d : !half3d];
+    if (half3d >= 0)
+        for (int k = 0; k < kRasterRows; k++) t->scroll[k][0] = 0;
+#endif
     const SubscreenPlan addend = !m7 && !src[2] && subscreen_bg3
         ? PlanSubscreenBg3(t, present, obj_present, src[1], &geom[1]) : (SubscreenPlan){0};
     const FrameRegs *sub = addend.source;
@@ -3754,6 +3772,12 @@ void SnesDs_VideoHwPrepare(void)
             cnt[0] = BG_PRIORITY(3);
             t->scroll[k][0] = 0;
         }
+#if SNESDS_3D_LAYER
+        if (half3d >= 0 && (mode == 1 || mode == 2) && (on & 1)) {
+            dispcnt |= DISPLAY_BG0_ACTIVE | ENABLE_3D;
+            cnt[0] = (uint16_t)((cnt[0] & ~3u) | BG_PRIORITY(priority3d));
+        }
+#endif
         if (subtract && FixedSubtractLine(r)) {
             for (int bg = 0; bg < 4; bg++)
                 if (bg < 2 || L->low_layer[bg - 2] >= 0)

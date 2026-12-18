@@ -34,6 +34,10 @@ void SnesDs_VideoHwInit(int crop_top);
 // With -DSNESDS_OBJ_TABLES=2: the first SNES line of each 96-line band shown while the game
 // rewrites OAM mid-screen. Both zero (the default) keeps the single crop.
 void SnesDs_VideoHwSetSplitCrop(int top, int lower);
+// With -DSNESDS_3D_LAYER=1: show the DS 3D engine output on DS BG0 in place of SNES BG1
+// in modes 1 and 2, at the DS priority of BG1's low (0) or high (1) half; -1 turns it
+// off. The game owns the 3D engine (power, geometry, swaps). Defined only with the option.
+void SnesDs_VideoHwSet3dLayer(int bg1_half);
 void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int bg3_hud_top,
                                bool bg2_fixed, int (*sprite_crop)(uint16_t, uint16_t));
 void SnesDs_VideoHwBeginScanout(void);  // before RtlGameDrawPpuFrame: skip pixel work
