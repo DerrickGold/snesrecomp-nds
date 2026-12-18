@@ -98,3 +98,9 @@ int SnesDs_Run(const SnesDsGame *game);
 // the first switch, which calls entry (entry must never return).
 void *SnesDs_CoroutinePrepare(void *stack, size_t size, void (*entry)(void));
 void SnesDs_CoroutineSwitch(void **save_sp, void *load_sp);
+
+// Write bytes into the ARM7 SPC700's ARAM between the instructions it has already run, for a
+// port that performs a game's own ARAM upload natively. Unlike an SrSpcUploadContext upload,
+// the ports, the port queue and the SPC700 registers are left alone; the decoded sample cache
+// is invalidated. Writes wrap at 64 KiB and reach the hidden RAM under a readable boot ROM.
+void SnesDs_Apu7WriteAram(uint16_t address, const uint8_t *bytes, uint32_t length);

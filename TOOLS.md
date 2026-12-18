@@ -32,7 +32,7 @@ Ports moving from a bundled copy need to update the adapter and build scripts to
 
 | Interface | Names to use |
 | --- | --- |
-| C and assembly | Include [`snesds.h`](include/snesds.h) for `SnesDs_CoroutinePrepare` and `SnesDs_CoroutineSwitch`. The ARM7 and ARM9 memory layout is in [`snesds_shared.h`](include/snesds_shared.h) with type `SnesDsShared`. |
+| C and assembly | Include [`snesds.h`](include/snesds.h) for `SnesDs_CoroutinePrepare`, `SnesDs_CoroutineSwitch` and `SnesDs_Apu7WriteAram`. The ARM7 and ARM9 memory layout is in [`snesds_shared.h`](include/snesds_shared.h) with type `SnesDsShared`. |
 | Build settings | Use `SNESDS_STOCK_RAM`, `SNESDS_ROM_PAGING`, `SNESDS_CFLAGS`, `SNESDS_ARM7_CFLAGS` and `SNESDS_LDFLAGS`. Platform defines use `SNESDS_`, including `SNESDS_ARM7_` for ARM7 options. The portable runtime keeps its `SNESRECOMP_` defines. |
 | Native overlays | Implement `SnesDs_CodeInvoke` and, for native-first pages, `SnesDs_CodeInvokeFallback`. Scene headers expect `SnesDsScene`. Exclude `snesds_code_page_*.c` from resident compilation and use the manifest for `SnesDs_CodeBody_*` entries. |
 | Packed records | A retail packed build uses `-DSNESDS_STOCK_PACKED_IR=1` on both CPUs and `-Wl,--defsym=snesds_stock_packed_ir=1` for the ARM9 link. |

@@ -176,7 +176,8 @@ enum {
     SNESDS_MSG_RUN = 1,     // low 28 bits: APU cycles to run
     SNESDS_MSG_PORT = 2,    // bits 8-9 port, 0-7 value; then target sample (lo, hi)
     SNESDS_MSG_RESET = 3,   // apu_reset
-    SNESDS_MSG_DATA = 4,    // low 16 bits: ARAM address; then length; then the bytes, padded
+    SNESDS_MSG_DATA = 4,    // low 16 bits: ARAM address, bit 16: samples changed now (no
+                          // upload follows); then length; then the bytes, padded
     SNESDS_MSG_UPLOAD = 5,  // bits 0-1 control flags (SET_PC, RUN_UNTIL_PC), bits 8-15 stop
                           // PC count; then entry PC | requested PC << 16, max cycles, stop PCs
     SNESDS_MSG_PCSWAP = 6,  // runner compare_exchange_spc_pc, held until it matches: bits 0-7

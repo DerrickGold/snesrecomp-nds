@@ -710,6 +710,10 @@ ARM7_COLD void Spc7_Pump(void)
                 DataWrite((uint16_t)(addr + i), (uint8_t)(RingWord(ring, r + 2 + (i >> 2)) >> ((i & 3u) * 8u)));
             r += 2 + ((len + 3u) >> 2);
             s_sample_data_pending |= len != 0;
+            if ((m & (1u << 16)) && s_sample_data_pending) {  // SnesDs_Apu7WriteAram
+                Dsp7_SamplesChanged();
+                s_sample_data_pending = false;
+            }
             break;
         }
         case SNESDS_MSG_UPLOAD: {

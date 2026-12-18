@@ -149,6 +149,24 @@ static void SnesDs_Apu7Upload(Apu *apu, const SrSpcUploadContext *up)
     for (unsigned i = 0; i < n; ++i) p[3 + i] = up->stop_pc[i];
 }
 
+// A port's native ARAM upload: the same data message as SnesDs_Apu7Upload, with no control
+// after it. Bit 16 asks the ARM7 to drop its decoded samples once the bytes are written.
+void SnesDs_Apu7WriteAram(uint16_t address, const uint8_t *bytes, uint32_t length)
+{
+    if (!s_on) return;
+    while (length) {
+        const uint32_t len = length < 16384u ? length : 16384u;
+        uint32_t *p = Reserve(2 + ((len + 3u) >> 2));
+        p[0] = (uint32_t)SNESDS_MSG_DATA << 28 | 1u << 16 | address;
+        p[1] = len;
+        memset(p + 2, 0, ((len + 3u) >> 2) * 4u);
+        memcpy(p + 2, bytes, len);
+        address = (uint16_t)(address + len);
+        bytes += len;
+        length -= len;
+    }
+}
+
 // The runner's compare_exchange_spc_pc (a game resuming a resident uploader in ARAM):
 // the ARM7 holds the request until its SPC700 matches, so report it as written here.
 static void SnesDs_Apu7PcSwap(uint16_t low, uint16_t high, uint16_t replacement, uint16_t aram_address,

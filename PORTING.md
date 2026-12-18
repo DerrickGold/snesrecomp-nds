@@ -134,6 +134,17 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   separately. For manual batching, register a callback after checking
   the source pointer, token convention and CPU continuation against the
   original loop. A registered callback disables automatic word batching.
+- When a driver in sound RAM receives its data through its own copy of the
+  IPL loop, no ARM7 path computes the transfer and each byte costs a live
+  round trip. A port can instead copy the data natively: keep the game's
+  request and ready handshakes, write the bytes with `SnesDs_Apu7WriteAram`
+  (in [`snesds.h`](include/snesds.h)), then move the waiting uploader to its
+  exit with the runner's `compare_exchange_spc_pc`. Unlike an
+  `SrSpcUploadContext` upload, the write keeps the ports, the port queue and
+  the SPC700 registers, so the driver's own exit code still runs. Check that
+  the SPC700 does not spend upload time it no longer needs to (for example
+  as a pause in S-DSP writes after the transfer), and compare ARAM and the
+  S-DSP write sequence against the original transfer.
 - For a known driver, validate `SnesDsGame.spc_port_write` against the real
   driver before using it as a fast ARM9 reply policy. The actual SPC700 and
   audio output still run on ARM7. A null policy with live ports disabled
