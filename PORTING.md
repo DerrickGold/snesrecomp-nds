@@ -551,7 +551,8 @@ frame is published when any of these changed:
 - the per-line capture of the shown lines: registers, scroll, Mode 7 rows,
   which lines repeat, and the viewport (crop, HUD rows, split point);
 - CGRAM content (rewrites of the same colours do not count);
-- the OAM snapshot, or OBJ tiles the snapshot converted;
+- the OAM snapshot, or OBJ tiles the snapshot converted (a snapshot taken
+  with no OAM write since a matching one is not compared again);
 - VRAM that a shown line can reach: a dirty map block of a shown layer, or
   a dirty tile the last conversion found referenced from that map (without
   `SNESDS_VIDEO_SPARSE_UPDATES`, any dirty block in the layer's tile range);
@@ -586,8 +587,10 @@ schedule restarts. Both are readable with the headless runner's `--dump`.
 Measured on a Super FX port with the 3D layer (225 updates of 4 SNES
 frames, timed 4 MiB interpreter): 229 of 898 frames published, the
 225 pictures unchanged, the window 2.86 s shorter (19.67 to 16.81 s).
-The check costs about 0.23 s of that window; the option uses 2,880
-bytes of heap. Every frame still runs its scanout capture, which the
+The check cost 0.23 s of that window, 0.13 s after comparing halfwords
+and skipping unchanged OAM; the option uses about 2.9 KB of heap (4.3 KB
+with the cheaper check, because GCC then inlines more into
+`SnesDs_VideoHwPrepare`). Every frame still runs its scanout capture, which the
 game's raster interrupts and HDMA need.
 
 ## 4. Fit and validate retail memory

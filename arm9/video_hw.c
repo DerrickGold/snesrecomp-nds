@@ -560,6 +560,9 @@ static WordUpdates s_obj_upload[SNESDS_OBJ_TABLES];
 static uint32_t s_obj_prior[kObjWindows][16];  // dirty bits a snapshot consumed, per OBJ window block
 static uint8_t s_obj_live;  // OBJ windows converted for this frame, one bit each
 static void SnapObj(const Ppu *ppu, const FrameRegs *r);
+#if SNESDS_PRESENT_ON_CHANGE
+static uint32_t s_snap_oam_gen;  // OAM writes when the snapshot was taken
+#endif
 #if SNESDS_OBJ_TABLES > 1
 // The table a mid-screen OAM rewrite left, and the DS line it shows from (0 = none).
 static uint16_t s_oam_snap2[256];
@@ -2112,6 +2115,9 @@ static void SnapObj(const Ppu *ppu, const FrameRegs *r)
     memcpy(s_high_snap, ppu->highOam, sizeof s_high_snap);
     s_obj_regs = *r;
     s_obj_snapped = true;
+#if SNESDS_PRESENT_ON_CHANGE
+    s_snap_oam_gen = g_sr_ppu_oam_gen;
+#endif
 #if SNESDS_OBJ_TABLES > 1
     s_obj_split = 0;
     s_obj_oam_gen = g_sr_ppu_oam_gen;
@@ -2457,6 +2463,7 @@ SnesDsPresentStats g_snesds_present_stats;
 static bool s_present_request;     // the game asked for the next frame to be published
 static uint64_t s_capture_fp, s_shown_fp;  // per-line capture of this / the shown frame
 static uint32_t s_seen_cgram_gen;  // CGRAM write count when CGRAM last equalled the shown copy
+static uint32_t s_seen_oam_gen;    // the same for the OAM snapshot
 static uint16_t s_shown_cgram[256], s_shown_oam[256];
 static uint8_t s_shown_high[32];
 #if SNESDS_3D_LAYER
@@ -2564,10 +2571,19 @@ static bool VisibleVramDirty(const LineTables *t)
     return false;
 }
 
+// Halfword compare (the arrays are only 2-byte aligned): the library memcmp goes a
+// byte at a time.
+static bool SameHalfwords(const uint16_t *a, const uint16_t *b, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
 static bool CgramChanged(const Ppu *ppu)
 {
     if (g_sr_ppu_cgram_gen == s_seen_cgram_gen) return false;
-    if (memcmp(ppu->cgram, s_shown_cgram, sizeof s_shown_cgram)) return true;
+    if (!SameHalfwords(ppu->cgram, s_shown_cgram, 256)) return true;
     s_seen_cgram_gen = g_sr_ppu_cgram_gen;  // rewritten with the same colours
     return false;
 }
@@ -2590,8 +2606,12 @@ static bool SpritesChanged(const LineTables *t)
     for (int w = 0; w < kObjWindows; w++)
         for (int b = 0; b < 16; b++)
             if (s_obj_prior[w][b]) return true;  // VRAM writes it moved out of the dirty bits
-    return memcmp(s_oam_snap, s_shown_oam, sizeof s_oam_snap) != 0 ||
-           memcmp(s_high_snap, s_shown_high, sizeof s_high_snap) != 0;
+    if (s_snap_oam_gen == s_seen_oam_gen) return false;  // no OAM write since a matching snapshot
+    if (!SameHalfwords(s_oam_snap, s_shown_oam, 256) ||
+        memcmp(s_high_snap, s_shown_high, sizeof s_high_snap) != 0)
+        return true;
+    s_seen_oam_gen = s_snap_oam_gen;  // rewritten with the same table
+    return false;
 }
 
 static bool PresentNeeded(const Ppu *ppu, const LineTables *t)
@@ -2624,6 +2644,7 @@ static void RecordPresent(const Ppu *ppu)
     s_seen_cgram_gen = g_sr_ppu_cgram_gen;
     memcpy(s_shown_oam, s_oam_snap, sizeof s_shown_oam);
     memcpy(s_shown_high, s_high_snap, sizeof s_shown_high);
+    s_seen_oam_gen = s_snap_oam_gen;
 #if SNESDS_3D_LAYER
     s_shown_3d_layer = s_3d_layer;
 #endif
