@@ -150,18 +150,22 @@ With no `SNESDS_FIT_REPORT` it builds and links the core once.
    `--experimental-packed-secondary-calls` to the build function. A new
    trial link checks the actual layout, uses and primary size before
    changing the ITCM list.
-4. When only the measured size exceeds the budget, scale the count
-   by the budget divided by the aligned primary size. Round down and
-   subtract one handler for fixed dispatch costs. Try that smaller
-   prefix once if it still covers more than half the static uses.
-   The regenerated split must pass the same checks with fresh inputs.
+4. When only the measured size exceeds the budget, suggest a smaller
+   prefix. A miss of no more than the mean aligned bytes per handler
+   drops one handler. A larger miss scales the count by the budget
+   divided by the aligned primary size, rounds down and subtracts one
+   handler for fixed dispatch costs. The suggestion must still cover
+   more than half the static uses. The wrapper regenerates and checks
+   each suggestion with fresh inputs, and every check can suggest a
+   smaller count again, so it stops at the first measured fit or when
+   no count qualifies. Each check is a full generation and link.
    If no split qualifies, the wrapper rebuilds the ordinary layout once.
    Compiler and linker errors propagate. The final link enforces the
    usual memory limits.
 
 The initial decision survives a retry in `$SNESDS_FIT_REPORT.fit.json`.
-A rejected first split leaves `$SNESDS_FIT_REPORT.check.json`. If the
-smaller split also fails, see `$SNESDS_FIT_REPORT.retry.json`.
+A rejected first split leaves `$SNESDS_FIT_REPORT.check.json`. The last
+rejected smaller split is in `$SNESDS_FIT_REPORT.retry.json`.
 `build/game/fit.json` describes the winning plan. Its `free_heap` comes
 from the trial map and can change during placement. For actual usage,
 read `build/game/fit-final.json` on a planned link or run
@@ -174,7 +178,8 @@ Pass the new report, ELF and map with `--packed-plan FILE --packed-check N`
 to verify that split. An empty file rejects that split. Optionally supply
 `--packed-retry OTHER_FILE` with the check to receive a smaller trial
 count or an empty file. A retry always needs a fresh generation and
-verification. Drivers can ignore it and use the unsplit core. These
+verification, and its check can suggest another smaller count. Drivers
+can stop at any point and use the unsplit core. These
 options require list placement and cannot move source attributes.
 
 ### Custom links and overlays

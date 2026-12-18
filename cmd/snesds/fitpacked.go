@@ -129,18 +129,7 @@ func (p *fastPlan) packed(r *packedExecutor, run helper, slot, check int) packed
 	}
 	run.Size = (run.Size + 3) &^ 3
 	if run.Size > d.Budget {
-		// Estimate a smaller prefix from the measured primary, leaving one
-		// handler of slack for fixed dispatch costs. Never place an estimate.
-		retry := int(int64(check)*int64(d.Budget)/int64(run.Size)) - 1
-		if retry > 0 && retry < check {
-			var uses int64
-			for _, v := range r.Uses[:retry] {
-				uses += int64(v)
-			}
-			if uses > d.TotalUses/2 {
-				d.Retry = retry
-			}
-		}
+		d.Retry = smallerPrimary(r.Uses, d.TotalUses, check, run.Size, d.Budget)
 		return reject("compiled primary exceeds budget")
 	}
 	if len(p.Leave) != 0 {
@@ -158,4 +147,29 @@ func (p *fastPlan) packed(r *packedExecutor, run helper, slot, check int) packed
 	d.Placed = true
 	d.Reason = "measured primary fits"
 	return d
+}
+
+// smallerPrimary suggests the next count to try after a measured primary of
+// size bytes with check handlers missed the budget, or 0 for none. A miss of
+// at most one average handler steps down one handler. A larger miss scales
+// the count by budget/size and leaves one handler of slack for fixed
+// dispatch costs. The suggestion is always smaller than check, so a driver
+// that repeats the check on each suggestion ends. It is never placed without
+// its own check, and it must still cover more than half of the static uses.
+func smallerPrimary(uses []int, total int64, check, size, budget int) int {
+	retry := check - 1
+	if unit := (size + check - 1) / check; size-budget > unit {
+		retry = int(int64(check)*int64(budget)/int64(size)) - 1
+	}
+	if retry < 1 || retry >= check || retry > len(uses) {
+		return 0
+	}
+	var covered int64
+	for _, v := range uses[:retry] {
+		covered += int64(v)
+	}
+	if covered <= total/2 {
+		return 0
+	}
+	return retry
 }

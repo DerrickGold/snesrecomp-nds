@@ -96,6 +96,76 @@ func TestPackedRetryUsesMeasuredBudget(t *testing.T) {
 	}
 }
 
+func TestPackedRetryStepsDownOneHandler(t *testing.T) {
+	// The same budget as above. A miss within one average handler (172
+	// bytes for 6) asks for one handler fewer, not a scaled count.
+	before := placeFast([]helper{{"first", 128, 1}, {"second", 160, 2}}, 4096-itcmMargin+224, 4096)
+	p := before
+	r := packedExecutor{Uses: []int{10, 8, 5, 4, 3, 2, 1, 1}, Primary: 6, Calls: true}
+	d := p.packed(&r, helper{packedRun, 1029, 1}, 1252, 6)
+	if d.Budget != 1028 || d.Retry != 5 || d.Placed || !reflect.DeepEqual(p, before) {
+		t.Fatalf("near miss %+v, plan %+v", d, p)
+	}
+	r.Primary = 5
+	if d = p.packed(&r, helper{packedRun, 1000, 1}, 1252, 5); !d.Placed || d.Primary != 5 || d.Retry != 0 {
+		t.Fatalf("smaller split %+v, plan %+v", d, p)
+	}
+}
+
+func TestSmallerPrimaryRepeatsUntilFit(t *testing.T) {
+	// A measured port: 431 handlers, budget 8,876 bytes. 79 handlers measured
+	// 9,104 bytes and the scaled retry of 76 measured 8,880, 4 bytes over.
+	// A single retry fell back to the unsplit executor. 75 fit (8,744).
+	uses := make([]int, 431)
+	var total int64
+	for i := range uses {
+		uses[i] = 1
+		if i < 80 {
+			uses[i] = 1000
+		}
+		total += int64(uses[i])
+	}
+	if got := smallerPrimary(uses, total, 79, 9104, 8876); got != 76 {
+		t.Fatalf("scaled retry %d", got)
+	}
+	if got := smallerPrimary(uses, total, 76, 8880, 8876); got != 75 {
+		t.Fatalf("near miss retry %d", got)
+	}
+	// A driver that repeats the check on each suggestion: the counts fall
+	// until the measured primary fits, and every count is smaller.
+	measured := map[int]int{79: 9104, 76: 8880, 75: 8744}
+	n, steps := 79, 0
+	for measured[n] > 8876 {
+		next := smallerPrimary(uses, total, n, measured[n], 8876)
+		if next <= 0 || next >= n || measured[next] == 0 {
+			t.Fatalf("no measured progress from %d: %d", n, next)
+		}
+		n, steps = next, steps+1
+	}
+	if n != 75 || steps != 2 {
+		t.Fatalf("settled at %d after %d steps", n, steps)
+	}
+	for _, tc := range []struct {
+		name                       string
+		uses                       []int
+		check, size, budget, retry int
+	}{
+		{"one handler left", []int{9, 1}, 1, 120, 100, 0},
+		{"majority lost", []int{2, 2, 2, 2, 2}, 3, 330, 300, 0},
+		{"exact half kept out", []int{4, 3, 3, 3, 2, 2, 2, 1}, 4, 410, 400, 0},
+		{"miss of one handler", []int{5, 4, 1, 1}, 3, 300, 200, 2},
+		{"larger miss scales", []int{9, 8, 7, 1, 1, 1}, 5, 500, 300, 2},
+	} {
+		var sum int64
+		for _, v := range tc.uses {
+			sum += int64(v)
+		}
+		if got := smallerPrimary(tc.uses, sum, tc.check, tc.size, tc.budget); got != tc.retry {
+			t.Errorf("%s: %d, want %d", tc.name, got, tc.retry)
+		}
+	}
+}
+
 func TestPackedRetryRequiresSeparateCheckOutput(t *testing.T) {
 	base := []string{"--report", "report", "--map", "trial", "--output", "pages", "--elf", "image",
 		"--itcm-lists", "seed", "--itcm-output", "out", "--packed-plan", "count"}

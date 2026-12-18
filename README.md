@@ -94,7 +94,8 @@ move ordinary fallback bodies to overlays and limit the number of fast
 bodies if the resident image still exceeds the available heap budget.
 
 For compact builds, [automatic executor splitting](TOOLS.md#automatic-packed-executor-placement)
-can retry once with fewer handlers if the first split is too large.
+can retry with fewer handlers, one at a time for a near miss, while the
+measured split is too large.
 Source `tools/fit_arm9.sh` and pass
 `snesds_fit_arm9` the port's CPU generation and core build function.
 The compiler supplies handler counts. `fit` chooses a prefix, verifies the

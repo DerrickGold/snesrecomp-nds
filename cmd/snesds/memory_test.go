@@ -124,9 +124,9 @@ case "$1:$2" in
         printf '%s' "$RETRY" > "$retry"
       else
         echo rechecked
-        result=${RECHECK-$check}
-        # Even a second recommendation must end in the unsplit fallback.
-        if [ -z "$result" ]; then echo 16 > "$retry"; fi
+        eval "result=\${RECHECK_$check-\${RECHECK-\$check}}"
+        # A rejected retry may suggest a smaller count again.
+        if [ -z "$result" ]; then eval "printf '%s' \"\${NEXT_$check-}\"" > "$retry"; fi
       fi
       rc=${FAIL_CHECK:-0}
     fi
@@ -194,7 +194,7 @@ build_core() {
   case "$#:$1:$2" in
     0::) echo core >> trace ;;
     2:--experimental-packed-fast-count=64:--experimental-packed-secondary-calls) echo split >> trace ;;
-    2:--experimental-packed-fast-count=32:--experimental-packed-secondary-calls) echo retry >> trace ;;
+    2:--experimental-packed-fast-count=[1-9]*:--experimental-packed-secondary-calls) echo retry >> trace ;;
     *) exit 9 ;;
   esac
   if [ "$FAIL_CORE" = "$attempt" ]; then return 10; fi
@@ -210,6 +210,7 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 	const plan = "core\ntrial\nplan\n"
 	const check = plan + "split\ntrial\ncheck 64\n"
 	const retry = check + "retry\ntrial\ncheck 32\n"
+	const step = retry + "retry\ntrial\ncheck 31\n"
 	const unsplit = "core\ntrial\nfit\nfinal\n"
 	const fallback = check + unsplit
 	const measured = "final\nfinal-map\n"
@@ -223,6 +224,12 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 		{"rejected", "CHECK=", fallback, true},
 		{"retry fits", "CHECK= RETRY=32", retry + measured, true},
 		{"retry too big", "CHECK= RETRY=32 RECHECK=", retry + unsplit, true},
+		{"step down fits", "CHECK= RETRY=32 RECHECK= NEXT_32=31 RECHECK_31=31", step + measured, true},
+		{"step down twice", "CHECK= RETRY=32 RECHECK= NEXT_32=31 NEXT_31=30 RECHECK_30=30", step + "retry\ntrial\ncheck 30\n" + measured, true},
+		{"steps exhausted", "CHECK= RETRY=32 RECHECK= NEXT_32=31", step + unsplit, true},
+		{"step count unchanged", "CHECK= RETRY=32 RECHECK= NEXT_32=32", retry, false},
+		{"step count increased", "CHECK= RETRY=32 RECHECK= NEXT_32=33", retry, false},
+		{"failed step build", "CHECK= RETRY=32 RECHECK= NEXT_32=31 FAIL_CORE=4", retry + "retry\n", false},
 		{"retry count unchanged", "CHECK= RETRY=64", check, false},
 		{"retry count increased", "CHECK= RETRY=65", check, false},
 		{"retry malformed", "CHECK= RETRY=3x", check, false},
@@ -278,7 +285,9 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 				case ".check.json":
 					expected = strings.HasPrefix(tc.want, check+"core\n") || strings.Contains(tc.extra, "RETRY=")
 				case ".retry.json":
-					expected = strings.HasPrefix(tc.want, retry+"core\n")
+					// The last rejected retry, whether or not a later step fit.
+					expected = strings.HasPrefix(tc.want, retry+"core\n") || strings.HasPrefix(tc.want, step) ||
+						strings.HasPrefix(tc.want, retry) && strings.Contains(tc.extra, "NEXT_32=")
 				}
 				if expected && (err != nil || string(b) != want) || !expected && !os.IsNotExist(err) {
 					t.Errorf("%s: %q, err %v, expected %t", path, b, err, expected)

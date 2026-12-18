@@ -48,9 +48,12 @@ snesds_fit_arm9() (
     if [ -s build/game/packed-count ]; then exit 0; fi
 
     mv build/game/fit.json "$SNESDS_FIT_REPORT.check.json" || exit $?
-    # Only a size miss can suggest one smaller prefix. The new primary
-    # must pass all the same checks on its own report, ELF and map.
-    if [ -s build/game/packed-count.retry ]; then
+    # Only a size miss suggests a smaller prefix: one handler fewer when the
+    # miss is within one handler, otherwise a scaled count. Each new primary
+    # must pass all the same checks on its own report, ELF and map. Every
+    # suggestion is smaller than the last, so the loop ends.
+    # $SNESDS_FIT_REPORT.retry.json keeps the last rejected retry.
+    while [ -s build/game/packed-count.retry ]; do
         retry=$(awk -v limit="$2" 'NR != 1 || !/^[1-9][0-9]?[0-9]?$/ || $0+0 >= limit+0 { exit 1 }
             { print }
             END { if (!NR) exit 1 }' build/game/packed-count.retry) || {
@@ -64,7 +67,7 @@ snesds_fit_arm9() (
         sh "$SNESDS_ROOT/tools/build_arm9.sh" "--fit-packed-check=$2" || exit $?
         if [ -s build/game/packed-count ]; then exit 0; fi
         mv build/game/fit.json "$SNESDS_FIT_REPORT.retry.json" || exit $?
-    fi
+    done
     # No safe split. Return to the unsplit generator once.
     "$1"
     rc=$?
