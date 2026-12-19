@@ -380,6 +380,16 @@ does not need them compiles the renderer it had.
   layers together when they share a rule, the masked region fits in
   two intervals per line, and the layer masks stay fixed across partial
   lines. The first visible Mode 2 layer sets brightness for the frame.
+  A fixed colour added to every visible background and the backdrop, over the
+  whole screen or inside the colour window, is drawn as a constant plane on a
+  text background that the frame leaves free. It also covers an addend from
+  an empty subscreen, which is the fixed colour on the SNES. The plane needs a
+  DS priority of its own, so the backgrounds are packed into priorities 2 and
+  3 while it shows. A sprite between two backgrounds that then share a
+  priority moves in front of both, and sprites behind the plane take the
+  colour too. If the window moves and the colour changes within one frame,
+  the first colour is used for all of it. A frame without a free background,
+  or whose backgrounds cannot be packed, does not show the colour.
 - `-DSNESDS_VIDEO_MODE3=1` maps Mode 3. BG1's 8 bpp tiles convert into the
   existing 64 KiB BG3 staging buffer and show as a 256-colour text background
   at DS char base 7. BG2 keeps the 4 bpp path. A frame with an 8 bpp BG1
