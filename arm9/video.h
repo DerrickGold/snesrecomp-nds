@@ -27,6 +27,11 @@ typedef struct {
 #if SNESDS_VIDEO_M7_STEP_DMA
     uint32_t step_frames, zero_matrix_frames, raster_ram, raster_late;
 #endif
+#if SNESDS_VIDEO_MODE2_TILT
+    // Frames with BG2 on the affine layer, times its graphics were staged, and
+    // tilts shown level because a tile is drawn in two palettes.
+    uint32_t tilt_frames, tilt_stages, tilt_rejects;
+#endif
 } SnesDsVideoHwStats;
 extern SnesDsVideoHwStats g_snesds_video_hw_stats;
 

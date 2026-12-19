@@ -313,7 +313,8 @@ does not need them compiles the renderer it had.
   first tile fetch unchanged, so check the left edge. A vertical tilt
   (every column enabled, neighbours at most 8 lines apart) is shown level
   at the middle column's offset, because a DS text background has one
-  vertical scroll per line. The sides can be off by half the tilt. Any
+  vertical scroll per line. The sides can be off by half the tilt, unless
+  [`SNESDS_VIDEO_MODE2_TILT`](#mode-2-tilt) is on too. Any
   other axis with varying offsets keeps its ordinary scroll. Two SNES windows can mask
   layers together when they share a rule, the masked region fits in
   two intervals per line, and the layer masks stay fixed across partial
@@ -453,6 +454,45 @@ RGB555 pixels from the same captured scanout and measure emulated frame
 time in interpreter mode. Keep SPC on ARM7 in both builds so the
 fixture measures rendering work. `g_snesds_gpu_frames` counts presented
 GPU frames in the experimental build.
+
+### Mode 2 tilt
+
+`-DSNESDS_VIDEO_MODE2_TILT=1` turns a Mode 2 background by a few degrees,
+for example a horizon that follows a banking ship. It is off by default and
+needs `SNESDS_VIDEO_MODE2`. Builds without it compile to the same code.
+
+SNES games turn a background with two shears. The BG3 table steps the
+vertical offset of every 8 pixel column, and HDMA steps the horizontal
+scroll down the screen. The library fits a straight line to each and shows
+BG2 on DS BG3 as an extended affine background in DS mode 3. The affine
+matrix holds both slopes, so the layer needs no HBlank DMA.
+
+| Part | Where | Size |
+| --- | --- | --- |
+| Map | DS BG3's text map area (VRAM 40 KiB) and its staging buffer | 8 KiB |
+| Tiles, 8 bpp with the palette in each pixel | BG3's tile area (VRAM 112 KiB) and its staging buffer | 64 bytes per used tile |
+
+Both areas are idle in a Mode 2 frame, so the option takes no extra VRAM
+and no new buffers. Modes 2 and 3 then keep BG1's low half on DS BG2
+instead of DS BG3. The map and tiles are converted on the first tilted
+frame and again only if the game changes them. After the first tilt the
+affine layer also shows the background level, with the same pixels as the
+text layer, so the change of layer cannot be seen.
+
+A frame falls back to the level text background unless all of these hold:
+
+- Every line is in Mode 2, and BG2 is on from the first DS line down to a
+  last line without a gap.
+- The column offsets are all enabled, at most 8 lines apart, and within 2
+  lines of a straight line. The horizontal scroll stays within 2 pixels of
+  a straight line and moves at most 60 pixels.
+- BG2 has 8 × 8 tiles, no visible high-priority tiles, and draws each tile
+  in one palette (`tilt_rejects` in `g_snesds_video_hw_stats` counts this).
+- BG1 and BG2 need no second priority split.
+
+The slopes have steps of 1/256 pixel, up to half a line at the screen
+edges. The SNES moves whole 8 pixel columns and leaves the leftmost one at
+its ordinary scroll. The DS layer slopes smoothly and has no such column.
 
 ### Game-owned 3D layer
 

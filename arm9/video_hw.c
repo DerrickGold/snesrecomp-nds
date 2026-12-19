@@ -51,6 +51,9 @@
 //  -DSNESDS_VIDEO_MODE2=1: the two 4bpp backgrounds share Mode 1 tile storage.
 //    Uniform offsets across eligible BG3 table columns become per-line scroll. A
 //    smooth vertical tilt follows the middle column and is shown level.
+//  -DSNESDS_VIDEO_MODE2_TILT=1: a Mode 2 BG2 whose columns step their vertical offset
+//    along a straight line shows on DS BG3 as a sheared affine layer. Its 8bpp tiles and
+//    its map use the BG3 staging areas, which Mode 2 leaves free. See "Mode 2 tilt".
 //  -DSNESDS_VIDEO_MODE3=1: Mode 3 BG1 becomes a 256-colour text layer whose 8bpp tiles
 //    use BG3's 112 KB staging area. BG2 keeps the 4bpp path. Frames with an 8bpp BG1
 //    switch off extended palettes, so its pixels index CGRAM directly, and show no BG3.
@@ -133,6 +136,12 @@
 #endif
 #if SNESDS_VIDEO_MODE2
 #include "video_mode2.h"
+#endif
+#ifndef SNESDS_VIDEO_MODE2_TILT
+#define SNESDS_VIDEO_MODE2_TILT 0
+#endif
+#if SNESDS_VIDEO_MODE2_TILT && (!SNESDS_VIDEO_MODE2 || defined(SNESDS_GPU_COMPOSITE) || defined(SNESDS_RASTER_COMPOSITE))
+#error The Mode 2 tilt needs SNESDS_VIDEO_MODE2 and the tiled hardware renderer
 #endif
 #ifndef SNESDS_VIDEO_MODE0
 #define SNESDS_VIDEO_MODE0 0
@@ -343,6 +352,14 @@ typedef struct {
 #endif
     uint16_t window_color;
     uint32_t window_h;
+#if SNESDS_VIDEO_MODE2_TILT
+    // BG2's column offsets as a slope: its height on DS line 0 at the left
+    // edge, and the DS PC value. seen: 0 = no line shows BG2, 1 = every line
+    // that shows it agrees, 2 = they differ, so only a text layer can show it.
+    struct { Mode2Axis columns; int32_t seen; } tilt;
+    Mode2Axis tilt_lines;  // its column on DS line 0, and the DS PB value
+    bool use_tilt;
+#endif
 } LineTables;
 
 static LineTables s_tables[2] __attribute__((aligned(32)));
@@ -451,6 +468,16 @@ static WordUpdates s_map_upload[4];
 static uint16_t s_map_shadow[3][64 * 64];  // SNES map entries ScanLayer last counted
 static uint32_t s_map_key[4];     // map address/size/split last converted, 0 = none
 static const uint32_t kMapOffset[4] = {0, 8 * 1024, 16 * 1024, 40 * 1024};
+#if SNESDS_VIDEO_MODE2_TILT
+// s_map_key[3] while DS BG3's map stage and BG3's tile stage hold a tilted BG2.
+enum { kTiltMapKey = 0x5fffffff };
+static inline void ReleaseTilt(void)
+{
+    if (s_map_key[3] == kTiltMapKey) s_map_key[3] = 0;
+}
+#else
+static inline void ReleaseTilt(void) {}
+#endif
 
 // Per-tile priority: per SNES layer, how many visible tiles are high / low priority.
 typedef struct {
@@ -641,6 +668,45 @@ static void ComposeBitmapLine(Ppu *ppu, int line, int row)
 
 #endif
 
+#if SNESDS_VIDEO_MODE2_TILT
+typedef struct {
+    uint32_t key;  // offset table the slope was fitted to, 0 = none
+    bool sloped;
+    Mode2Axis columns;
+} TiltFit;
+
+// Note the slope of BG2 on DS line k, whose scroll was just captured.
+static __attribute__((noinline)) void CaptureTilt(const Ppu *ppu, LineTables *t, int k,
+                                                  const Mode2Offsets *offsets, TiltFit *fit)
+{
+    const uint32_t scroll = t->scroll[k][1];
+    Mode2Axis columns = {(int32_t)(scroll >> 16) * 256 + 128, 0};
+    if (PPU_mode(ppu) != 2 || PPU_bigTiles(ppu, 1)) {
+        t->tilt.seen = 2;
+        return;
+    }
+    if (offsets->key && (offsets->v[(scroll & 7u) != 0] & 0x4000u)) {
+        if (fit->key != offsets->key) {
+            fit->key = offsets->key;
+            const unsigned sc = ppu->bgXsc[2], h = ppu->hScroll[2], v = ppu->vScroll[2];
+            const unsigned col = h >> 3, row = (v >> 3) + 1u;
+            const unsigned ends = ppu->vram[Mode2Word(sc, col, row)] ^ ppu->vram[Mode2Word(sc, col + 30u, row)];
+            fit->sloped = (ends & 0x3ffu) && Mode2FitColumns(ppu->vram, sc, h, v, &fit->columns);
+        }
+        if (fit->sloped) {
+            columns = fit->columns;
+            columns.origin += (RowOffset(k) + 1) * 256;
+        }
+    }
+    if (!t->tilt.seen) {
+        t->tilt.columns = columns;
+        t->tilt.seen = 1;
+    } else if (t->tilt.columns.origin != columns.origin || t->tilt.columns.step != columns.step) {
+        t->tilt.seen = 2;
+    }
+}
+#endif
+
 // Line k differs, or may differ, from the line before: work out what it is drawn from and
 // record it, or find that it repeats after all. Kept out of ScanoutLine so that the line
 // nothing was written for, which is most of them, pays for none of this.
@@ -653,6 +719,9 @@ static __attribute__((noinline)) void CaptureLine(const Ppu *ppu, LineTables *t,
     if (k == 0) {
         s_regs_valid = true;
         t->changes = 0;
+#if SNESDS_VIDEO_MODE2_TILT
+        memset(&t->tilt, 0, sizeof t->tilt);
+#endif
 #ifdef SNESDS_GPU_COMPOSITE
         s_gpu_cgram_start = g_sr_ppu_cgram_gen;
 #endif
@@ -718,6 +787,11 @@ static __attribute__((noinline)) void CaptureLine(const Ppu *ppu, LineTables *t,
                     t->scroll[k][l] = Mode2Scroll(&offsets, l, ppu->hScroll[l],
                                                   ppu->vScroll[l], RowOffset(k));
         }
+#if SNESDS_VIDEO_MODE2_TILT
+        static TiltFit fit;
+        if (!offsets.key || !k) fit.key = 0;
+        if ((ppu->screenEnabled[0] & 2u) && !PPU_forcedBlank(ppu)) CaptureTilt(ppu, t, k, &offsets, &fit);
+#endif
 #endif
         const int p = k ? t->src[k - 1] : 0;
         // Word compares: a frame with per-line HDMA gets here on every line, and the
@@ -1149,6 +1223,21 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
         HblankStart(1, t->scroll[0], 4, &REG_BG0HOFS, uniform);
 #endif
     } else {
+#if SNESDS_VIDEO_MODE2_TILT
+        if (t->use_tilt) {
+            // The DS adds PB and PD after every line, from the origin it loads in VBlank.
+            // A write during the picture counts from the line it lands on, so a late
+            // restart skips the lines already shown.
+            const unsigned line = REG_VCOUNT;
+            const int32_t shown = line < kLines ? (int32_t)line : 0;
+            REG_BG3PA = 1 << 8;
+            REG_BG3PB = (int16_t)t->tilt_lines.step;
+            REG_BG3PC = (int16_t)t->tilt.columns.step;
+            REG_BG3PD = 1 << 8;
+            REG_BG3X = t->tilt_lines.origin + shown * t->tilt_lines.step;
+            REG_BG3Y = t->tilt.columns.origin + shown * 256;
+        }
+#endif
         HblankStart(0, t->scroll[0], 4, &REG_BG0HOFS, !t->raster_scroll);
         if (t->use_raster_subtract)
             HblankStart(1, s_raster[t == &s_tables[1]].palette[0], kRasterPaletteWords, BG_PALETTE, uniform);
@@ -1857,6 +1946,7 @@ static void PrepareBg(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
 #if SNESDS_VIDEO_MODE3
     // Mode 3's 8bpp BG1 borrows BG3's staging area. Each one invalidates the other's copy.
     const bool staged = layer == 2 || bpp == 8;
+    if (staged) ReleaseTilt();
     if (bpp == 8) {
         chars = kCharBase[2];
         s_bg_win[2].bpp = 0;
@@ -1865,6 +1955,7 @@ static void PrepareBg(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
     }
 #else
     const bool staged = layer == 2;
+    if (staged) ReleaseTilt();
 #endif
     volatile uint32_t *tiles = staged ? s_bg3_tile_stage :
         (volatile uint32_t *)((uint8_t *)BG_GFX + chars * 16384u);
@@ -1886,6 +1977,127 @@ static void PrepareBg(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
     s_layer_cnt[layer] = (uint16_t)(common | BG_MAP_BASE(kMapOffset[layer] / 2048));
     if (split) s_layer_cnt[low_bg] = (uint16_t)(common | BG_MAP_BASE(kMapOffset[low_bg] / 2048));
 }
+
+#if SNESDS_VIDEO_MODE2_TILT
+// ---- Mode 2 tilt ----
+// A tilted BG2 shows on DS BG3 as an extended affine layer: 256-colour tiles and a
+// 64x64 map of 16-bit entries, stored row by row. Each screen column reads the map at
+// a height proportional to its x, and each line starts at a column proportional to its
+// y: a turn by a few degrees without HBlank work. A tile's pixels hold their CGRAM
+// index, so colour changes need no work here. The map and tiles sit in the areas of
+// DS BG3's text map and of SNES BG3's tiles, both unused in a Mode 2 frame. They are
+// staged the first time the layer tilts. From then on the affine layer also shows it
+// level, with the same pixels as the text layer, until other graphics need the space.
+static struct {
+    uint32_t key, rejected;  // layer source staged, and the last one that cannot be
+    MapGeom geom;
+    uint32_t base, tiles[32];  // SNES tile address and the tiles the map uses
+} s_tilt;
+
+// SNES 4bpp tile -> DS 8bpp, 16 * palette + colour with colour 0 transparent.
+static void ConvertTile4To8(uint32_t *dst, const uint16_t *vram, uint32_t w, unsigned palette)
+{
+    const uint16_t *tile = vram + (w & 0x7fffu);
+    for (unsigned r = 0; r < 8; ++r) {
+        const unsigned a = tile[r], b = tile[8 + r];
+        for (unsigned half = 0; half < 2; ++half) {
+            const uint32_t *lut = s_byte_lut[half];
+            const uint32_t v = lut[a & 255u] | lut[a >> 8] << 1 | lut[b & 255u] << 2 | lut[b >> 8] << 3;
+            const uint32_t solid = (v | v >> 1 | v >> 2 | v >> 3) & 0x01010101u;
+            dst[r * 2 + half] = v | solid * (palette << 4);
+        }
+    }
+}
+
+// False if the map draws one tile in two palettes: the tile holds its palette.
+static bool StageTilt(const MapGeom *g, uint32_t base)
+{
+    const uint16_t *vram = g_snes->ppu->vram;
+    uint8_t palette[1024];
+    memset(palette, 0xff, sizeof palette);
+    // Both stages lose their owners' contents.
+    s_map_key[3] = 0;
+    s_bg_win[2].bpp = 0;
+    if (s_bg_win[0].bpp == 8) s_bg_win[0].bpp = 0;
+    memset(s_tilt.tiles, 0, sizeof s_tilt.tiles);
+    uint16_t *map = s_map_stage[3];
+    for (unsigned y = 0; y < 64; ++y) {
+        const unsigned bottom = (g->size & 2) && (y & 32u) ? (g->size & 1 ? 2048u : 1024u) : 0;
+        for (unsigned x = 0; x < 64; ++x) {
+            const unsigned right = (g->size & 1) && (x & 32u) ? 1024u : 0;
+            const uint16_t e = vram[(g->map_word + bottom + right + (y & 31u) * 32u + (x & 31u)) & 0x7fffu];
+            const unsigned n = e & 0x3ffu, p = e >> 10 & 7u;
+            if (palette[n] != p) {
+                if (palette[n] != 0xff) return false;
+                palette[n] = (uint8_t)p;
+                s_tilt.tiles[n >> 5] |= 1u << (n & 31u);
+                ConvertTile4To8(s_bg3_tile_stage + n * 16, vram, base + n * 16, p);
+            }
+            *map++ = (uint16_t)(n | (e >> 4 & 0xc00u));  // the flips move to bits 10 and 11
+        }
+    }
+    s_bg3_upload.count = s_map_upload[3].count = 0;
+    for (unsigned group = 0; group < 32; ++group)
+        MarkMask(&s_bg3_upload, s_tilt.tiles[group], group * 512u, 16);
+    MarkWords(&s_map_upload[3], 0, sizeof s_map_stage[3] / 4);
+    s_tilt.geom = *g;
+    s_tilt.base = base;
+    s_map_key[3] = kTiltMapKey;
+    ++g_snesds_video_hw_stats.tilt_stages;
+    return true;
+}
+
+// BG2 must be on from DS line 0 to a last line: the DS may not step the origin of an
+// affine background on lines that do not show it. Returns the number of lines, 0 = other.
+static int TiltLines(const LineTables *t)
+{
+    int lines = 0;
+    for (int k = 0; k < kLines; ++k) {
+        const FrameRegs *r = &t->regs[t->src[k]];
+        if (PPU_forcedBlank(r) || !(r->screenEnabled[0] & 2u)) continue;
+        if (lines != k) return 0;
+        ++lines;
+    }
+    return lines;
+}
+
+// Whether this frame shows BG2 on DS BG3. Call with the frame's complete dirty bits.
+static bool PrepareTilt(LineTables *t, const FrameRegs *r, const MapGeom *g, bool available)
+{
+    if (s_map_key[3] == kTiltMapKey) {
+        bool changed = MapDirty(&s_tilt.geom);
+        for (unsigned group = 0; group < 32 && !changed; ++group)
+            changed = PendingTiles(g_sr_ppu_vram_dirty, s_tilt.base + group * 512u, 4,
+                                   s_tilt.tiles[group], s_tilt.tiles[group]) != 0;
+        if (changed) ReleaseTilt();
+    }
+    if (!available || t->tilt.seen != 1) return false;
+    const uint32_t base = PPU_bgTileAdr(r, 1);
+    const uint32_t key = g->map_word | (uint32_t)g->size << 15 | (base >> 12) << 17 | 1u << 31;
+    if (s_map_key[3] != kTiltMapKey || s_tilt.key != key) {
+        if (!t->tilt.columns.step) return false;  // level: the text layer is as good
+        if (s_tilt.rejected == key && !MapDirty(g)) return false;
+    }
+    const int lines = TiltLines(t);
+    if (!lines || !Mode2FitLines(t->src, (const uint32_t (*)[4])t->scroll, 1, lines, &t->tilt_lines)) return false;
+    if (s_map_key[3] != kTiltMapKey || s_tilt.key != key) {
+        s_tilt.key = key;
+        s_tilt.rejected = 0;
+        if (!StageTilt(g, base)) {
+            s_tilt.rejected = key;
+            ++g_snesds_video_hw_stats.tilt_rejects;
+            return false;
+        }
+    }
+    s_layer_cnt[3] = (uint16_t)(BG_RS_64x64 | BG_WRAP_ON | BG_MAP_BASE(kMapOffset[3] / 2048) |
+                                BG_TILE_BASE(kCharBase[2]));
+    // The hidden text layer needs no HBlank scroll.
+    for (int k = 1; k < kLines; ++k)
+        if (t->src[k] == k) t->scroll[k][1] = t->scroll[0][1];
+    ++g_snesds_video_hw_stats.tilt_frames;
+    return true;
+}
+#endif
 
 #if SNESDS_VIDEO_MODE0
 // ---- Mode 0 ----
@@ -1928,6 +2140,7 @@ static int PrepareMode0(const FrameRegs *r, uint8_t bg[kM0Layers])
     for (int a = 0; a < areas; a++) {
         if (a == 0) {
             // This area aliases Mode 1 BG3.
+            ReleaseTilt();
             SyncWindow(&s_m0_win[a], area_base[a], 2, kM0Tiles[a],
                        s_bg3_tile_stage, false, false);
         } else {
@@ -2066,6 +2279,14 @@ static Layering AssignLayering(bool mode2, bool bg3prio, const bool present[3][2
         if (record_stats) g_snesds_video_hw_stats.unsplit_layers++;
         merge_drop[l] = 0;  // keep the high half's position: it usually carries the shapes
     }
+#if SNESDS_VIDEO_MODE2_TILT
+    // Leave DS BG3, the only affine background, to a tilted BG2. BG1's low
+    // half fits DS BG2 as well.
+    if (mode2 && allow_two_splits && L.low_layer[0] < 0 && L.low_layer[1] == 0) {
+        L.low_layer[0] = 0;
+        L.low_layer[1] = -1;
+    }
+#endif
     int level = 0, max_index = -1;
     bool bg_here = false;
     for (int i = 0; i < n; i++) {
@@ -2497,6 +2718,9 @@ static uint64_t CaptureFingerprint(const LineTables *t)
                              s_bands, (int32_t)(uintptr_t)s_sprite_crop, 0};
     uint64_t h = FingerprintWords(UINT64_C(0xcbf29ce484222325), view, sizeof view);
     h = FingerprintWords(h, t->src, sizeof t->src);
+#if SNESDS_VIDEO_MODE2_TILT
+    h = FingerprintWords(h, &t->tilt, sizeof t->tilt);
+#endif
     for (int k = 0; k < kLines; k++) {
         const FrameRegs *r = &t->regs[t->src[k]];
         if (PPU_mode(r) == 7) h = FingerprintWords(h, &t->affine[k][kM7TrackWord], 4 * sizeof(uint32_t));
@@ -3869,6 +4093,12 @@ void SnesDs_VideoHwPrepare(void)
     const uint32_t m0_pal_key = m0 ? 1u | (uint32_t)m0_bg[0] << 4 | (uint32_t)m0_bg[1] << 8 |
                                          (uint32_t)m0_bg[2] << 12 | (uint32_t)m0_count << 16 : 0u;
 #endif
+#if SNESDS_VIDEO_MODE2_TILT
+    t->use_tilt = PrepareTilt(t, src[1], &geom[1], modes_seen == 1u << 2 && src[1] && !bg2_conflicts &&
+                              split < 0 && L->low_layer[0] != 1 && present[1][0] && !present[1][1]);
+    // BG2's blending and windows follow it to DS BG3, as they do for a low half there.
+    if (t->use_tilt) s_layering.low_layer[1] = 1;
+#endif
     uint16_t subtract = !m7 && !sub && !sub_bg2 && src[0] && src[1] && split != 2
         ? FindFixedSubtract(t) : 0;
     if (!PrepareSubtractMaps(geom, L, subtract != 0)) subtract = 0;
@@ -4116,7 +4346,11 @@ void SnesDs_VideoHwPrepare(void)
             s_scan[l].key = 0;
             if (l != 2 || L->low_layer[0] < 0) s_map_key[l] = 0;
         }
+#if SNESDS_VIDEO_MODE2_TILT
+        if (split < 0 && s_map_key[3] != kTiltMapKey) s_map_key[3] = 0;
+#else
         if (split < 0) s_map_key[3] = 0;
+#endif
         memset(g_sr_ppu_vram_dirty, 0, sizeof g_sr_ppu_vram_dirty);
         for (int w = 0; w < kObjWindows; w++) {
             // A window no snapshot converted this frame may be stale: convert it whole next time.
@@ -4206,6 +4440,12 @@ void SnesDs_VideoHwPrepare(void)
             dispcnt |= DISPLAY_BG0_ACTIVE | ENABLE_3D;
             cnt[0] = (uint16_t)((cnt[0] & ~3u) | BG_PRIORITY(priority3d));
         }
+#endif
+#if SNESDS_VIDEO_MODE2_TILT
+        // The affine layer takes the place of BG2's text layer. Without extended
+        // palettes its pixels index CGRAM. The other layers have 16-colour tiles.
+        if (t->use_tilt)
+            dispcnt = (dispcnt & ~(uint32_t)(7u | DISPLAY_BG1_ACTIVE | DISPLAY_BG_EXT_PALETTE)) | MODE_3_2D;
 #endif
         if (subtract && FixedSubtractLine(r)) {
             for (int bg = 0; bg < 4; bg++)

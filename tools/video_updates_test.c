@@ -196,6 +196,57 @@ static void CheckMode2(void)
     Mode2ReadOffsets(&o, vram, 0x2f, 0, 224);
     assert(Mode2Scroll(&o, 1, 128, 232, 16) == (64u | 249u << 16));
 
+    // The same offsets as an affine slope. Level and tilted columns fit at
+    // every wrap. At any fine scroll a pixel lands within 2 lines of its column.
+    Mode2Axis axis;
+    for (int tilt = -24; tilt <= 24; ++tilt) {
+        for (unsigned base = 0; base < 1024; base += 41) {
+            for (int i = 0; i < 32; ++i)
+                vram[0x2fa0 + i] = (uint16_t)(0x4000 | ((base + (unsigned)((i * tilt + 160 * 16) / 16 - 160)) & 0x3ff));
+            assert(Mode2FitColumns(vram, 0x2f, 0, 224, &axis));
+            assert(tilt ? (axis.step < 0) == (tilt < 0) : !axis.step && axis.origin == (int)base * 256 + 128);
+            for (unsigned fine = 0; fine < 8; ++fine)
+                for (unsigned x = 8 - fine; x < 256 - fine; ++x) {
+                    const unsigned shown = (unsigned)((axis.origin + axis.step * (int)x) >> 8);
+                    const int off = (int)((shown - vram[0x2fa0 + (x + fine) / 8 - 1] + 512) & 0x3ff) - 512;
+                    assert(off >= -2 && off <= 2);
+                }
+        }
+    }
+    // A bend, a large step and a single stray column are not a tilt.
+    for (int i = 0; i < 32; ++i) vram[0x2fa0 + i] = (uint16_t)(0x4000 | (i < 16 ? i : 31 - i));
+    assert(!Mode2FitColumns(vram, 0x2f, 0, 224, &axis));
+    for (int i = 0; i < 32; ++i) vram[0x2fa0 + i] = (uint16_t)(0x4000 | i * 9);
+    assert(!Mode2FitColumns(vram, 0x2f, 0, 224, &axis));
+    for (int i = 0; i < 32; ++i) vram[0x2fa0 + i] = (uint16_t)(0x4000 | (i + (i == 9) * 4));
+    assert(!Mode2FitColumns(vram, 0x2f, 0, 224, &axis));
+
+    // Horizontal scroll stepping down the screen, as runs of equal lines. A
+    // constant scroll is exact. Waves and splits fail.
+    static uint32_t scroll[192][4];
+    uint8_t src[192];
+    for (int lines = 16; lines <= 192; lines += 16) {
+        for (int shear = -40; shear <= 40; ++shear) {
+            for (unsigned base = 0; base < 1024; base += 93) {
+                for (int k = 0; k < lines; ++k) {
+                    scroll[k][1] = 7u << 16 | ((base + (unsigned)((k * shear + 400 * 128) / 128 - 400)) & 0x3ff);
+                    src[k] = k && scroll[k][1] == scroll[src[k - 1]][1] ? src[k - 1] : (uint8_t)k;
+                }
+                assert(Mode2FitLines(src, (const uint32_t (*)[4])scroll, 1, lines, &axis));
+                assert(shear || (!axis.step && axis.origin == (int)base * 256 + 128));
+                for (int k = 0; k < lines; ++k) {
+                    const unsigned shown = (unsigned)((axis.origin + axis.step * k) >> 8);
+                    const int off = (int)((shown - scroll[src[k]][1] + 512) & 0x3ff) - 512;
+                    assert(off >= -1 && off <= 1);
+                }
+            }
+        }
+    }
+    for (int k = 0; k < 192; ++k) { src[k] = (uint8_t)k; scroll[k][1] = (unsigned)(k / 8 % 8); }
+    assert(!Mode2FitLines(src, (const uint32_t (*)[4])scroll, 1, 192, &axis));
+    for (int k = 0; k < 192; ++k) scroll[k][1] = k < 30 ? 0 : 128;
+    assert(!Mode2FitLines(src, (const uint32_t (*)[4])scroll, 1, 192, &axis));
+
     // An inverted inner window AND a fixed outer window leaves a
     // moving hole. Check inclusive edges, empty ranges and all four
     // logic operations against a direct pixel-by-pixel calculation.

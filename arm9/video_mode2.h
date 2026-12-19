@@ -81,6 +81,86 @@ static inline uint32_t Mode2Scroll(const Mode2Offsets *offsets, unsigned layer,
     return (x & 0x3ffu) | ((y + top + 1) & 0x3ffu) << 16;
 }
 
+// A tilted background as a DS affine layer. Games turn a background by a few
+// degrees with two shears: BG3 steps the vertical offset of every column and
+// HDMA steps the horizontal scroll down the screen. Screen column x of line k
+// then shows BG column (x0 + shear * k + 256 * x) >> 8 and BG line
+// (y0 + slope * x + 256 * k) >> 8. Origins and steps are in 1/256 pixels.
+typedef struct { int32_t origin, step; } Mode2Axis;
+
+// Fit a straight line through the 31 column offsets that begin on the screen
+// (the SNES leaves the first fetch alone), by least squares. Fails if a
+// column steps by over 8 lines or lies over 2 lines off the result. A unit of
+// step is one line across the whole screen, and the fit turns around the
+// middle, so rounding it adds at most half a line at the edges.
+static inline bool Mode2FitColumns(const uint16_t *vram, unsigned sc, unsigned table_x,
+                                   unsigned table_y, Mode2Axis *out)
+{
+    enum { kColumns = 31, kMiddle = kColumns / 2 };
+    const unsigned col = (table_x >> 3) & 63u, row = ((table_y >> 3) & 63u) + 1u;
+    const int first = vram[Mode2Word(sc, col, row)] & 0x3ff;
+    int offset[kColumns];  // unwrapped, relative to the first column
+    int sum = 0, moment = 0;
+    for (int n = 0, last = 0; n < kColumns; ++n) {
+        const unsigned v = vram[Mode2Word(sc, col + (unsigned)n, row)];
+        const int step = (int)((v - (unsigned)(first + last) + 512u) & 0x3ffu) - 512;
+        if (step < -8 || step > 8) return false;
+        last += step;
+        offset[n] = last;
+        sum += last;
+        moment += last * (n - kMiddle);
+    }
+    // The squared distances from the middle column sum to 2480, and a column
+    // is 8 pixels: step = 256 * moment / (2480 * 8).
+    const int step = (moment * 2 + (moment < 0 ? -77 : 77)) / 155;
+    const int middle = first * 256 + sum * 256 / kColumns;
+    for (int n = 0; n < kColumns; ++n) {
+        const int off = (first + offset[n]) * 256 - middle - step * 8 * (n - kMiddle);
+        if (off < -512 || off > 512) return false;
+    }
+    // Column n begins at pixel 8 (n + 1) less the fine scroll, which can differ
+    // on every line. The middle column's centre is at pixel 128 on average.
+    out->step = step;
+    out->origin = middle + 128 - step * 128;
+    return true;
+}
+
+// The same through the horizontal scroll (the low 10 bits) of lines 0 to
+// lines - 1, at most 192. src[k] is the line whose scroll line k repeats.
+// Fails if a line lies over 2 pixels off the result (a wave, a split), and
+// for too few lines or too large a shear to be a small turn.
+static inline bool Mode2FitLines(const uint8_t *src, const uint32_t (*scroll)[4], unsigned layer,
+                                 int lines, Mode2Axis *out)
+{
+    const int first = (int)(scroll[src[0]][layer] & 0x3ffu);
+    int sum = 0, moment = 0, last = 0;  // moment counts half lines from the middle
+    if (lines < 16) return false;
+    for (int k = 0, end; k < lines; k = end) {
+        for (end = k + 1; end < lines && src[end] == src[k]; ++end) {}
+        const unsigned v = scroll[src[k]][layer];
+        last += (int)((v - (unsigned)(first + last) + 512u) & 0x3ffu) - 512;
+        if (last > 60 || last < -60) return false;
+        sum += last * (end - k);
+        moment += last * (end - k) * (k + end - lines);
+    }
+    // The squared distances from the middle sum to lines * (lines^2 - 1) / 12.
+    const int squares = lines * (lines * lines - 1) / 12;
+    const int step = (moment * 256 + (moment < 0 ? -squares : squares)) / (2 * squares);
+    const int origin = first * 256 + sum * 256 / lines - step * (lines - 1) / 2;
+    last = 0;
+    for (int k = 0, end; k < lines; k = end) {
+        for (end = k + 1; end < lines && src[end] == src[k]; ++end) {}
+        const unsigned v = scroll[src[k]][layer];
+        last += (int)((v - (unsigned)(first + last) + 512u) & 0x3ffu) - 512;
+        const int a = (first + last) * 256 - origin - step * k;
+        const int b = (first + last) * 256 - origin - step * (end - 1);
+        if (a < -512 || a > 512 || b < -512 || b > 512) return false;
+    }
+    out->step = step;
+    out->origin = origin + 128;
+    return true;
+}
+
 // Reduce two SNES windows and their logical operation to at most
 // two disjoint intervals hiding the same layers. Each window can
 // change state only at its inclusive start and one past its end.
