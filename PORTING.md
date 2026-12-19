@@ -188,9 +188,14 @@ unverified drivers. These ARM9 build flags apply only to live ports.
 - `SNESDS_EARLY_ECHO_MASK` defaults to zero and requires relaxed ports when
   nonzero. A nonzero mask limits relaxed reads to the selected ports. On those
   ports the read can also return before ARM7 takes the write, but only if the
-  published byte differs from the last byte sent. A match forces a wait while
-  any staged or queued work remains, including cycles that can change the
-  reply after ARM7 takes the write. Bits 0 through 3 select `$2140` through `$2143`.
+  published byte differs from the last byte sent. While staged or queued work
+  remains, a match returns at once only if ARM7 proves it. Every port write
+  carries a number, and ARM7 publishes the number of the write that an output
+  latch echoes: the driver must have read that write first. An equal byte from
+  an earlier write or an unrelated output has no proof, and the read waits.
+  Resets, uploads, ARAM writes, program-counter swaps and packet transfers drop
+  the proof. Bits 0 through 3 select `$2140` through `$2143`. `build_arm7.sh`
+  forwards this flag; if only the ARM9 has it, every match waits.
 
 For a driver that checks an exact command echo on `$2143` once per frame,
 add `-DSNESDS_RELAXED_PORTS=1 -DSNESDS_EARLY_ECHO_MASK=0x08` to

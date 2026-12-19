@@ -174,7 +174,8 @@
 // Ring messages (32-bit words; the top 4 bits are the kind).
 enum {
     SNESDS_MSG_RUN = 1,     // low 28 bits: APU cycles to run
-    SNESDS_MSG_PORT = 2,    // bits 8-9 port, 0-7 value; then target sample (lo, hi)
+    SNESDS_MSG_PORT = 2,    // bits 16-23 write number (0 none), 8-9 port, 0-7 value; then
+                            // target sample (lo, hi)
     SNESDS_MSG_RESET = 3,   // apu_reset
     SNESDS_MSG_DATA = 4,    // low 16 bits: ARAM address, bit 16: samples changed now (no
                           // upload follows); then length; then the bytes, padded
@@ -209,6 +210,7 @@ typedef struct SnesDsShared {
     volatile uint32_t spc_ports;   // packed output latches after ring replay
     volatile uint32_t spc_ack_mask; // observed transactions ready to overwrite
     volatile uint32_t spc_poll_count; // reads performed by the last POLL command
+    volatile uint32_t spc_proof;   // per port: number of the write its output latch echoes
 #if SNESDS_HW_TRACE
     volatile uint32_t dsp_underruns;  // entries into the DSP starvation state
 #endif

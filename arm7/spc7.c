@@ -38,6 +38,10 @@
 #define SPC7_IPL_ENGINE 1
 #endif
 
+// The ARM9 option, forwarded by tools/build_arm7.sh. Without it spc_proof stays zero.
+#ifndef SNESDS_EARLY_ECHO_MASK
+#define SNESDS_EARLY_ECHO_MASK 0
+#endif
 #ifndef SNESDS_ARM7_IPL_HANDSHAKE
 #define SNESDS_ARM7_IPL_HANDSHAKE 0
 #endif
@@ -54,6 +58,25 @@ static bool s_live_ports;
 // A read joins open transactions. A same-port echo closes one and the host's
 // read acknowledges the participating latches. New input revokes old evidence.
 static uint8_t s_port_reads, s_port_ack, s_port_transactions[4], s_port_echoes[4];
+
+// A published byte alone cannot tell a new echo from an equal older one. Number
+// each write: an output proves write N if the driver read N before echoing it.
+// Anything that bypasses numbered writes drops the proof, and the ARM9 waits.
+#if SNESDS_EARLY_ECHO_MASK
+static uint8_t s_port_write[4], s_port_seen[4], s_port_proof[4];
+
+static void ForgetProof(unsigned port)
+{
+    s_port_write[port] = s_port_seen[port] = s_port_proof[port] = 0;
+}
+
+static void ForgetProofs(void)
+{
+    for (unsigned port = 0; port < 4; ++port) ForgetProof(port);
+}
+#else
+static inline void ForgetProofs(void) {}
+#endif
 
 static void ForgetPort(unsigned port)
 {
@@ -72,6 +95,7 @@ static void ResetPortEvidence(void)
     s_port_reads = s_port_ack = 0;
     memset(s_port_transactions, 0, sizeof s_port_transactions);
     memset(s_port_echoes, 0, sizeof s_port_echoes);
+    ForgetProofs();
 }
 
 static void ObservePorts(unsigned mask)
@@ -92,7 +116,7 @@ static uint64_t s_now;               // cycles run so far (all cycles < s_now ar
 static bool s_sample_data_pending;
 static uint64_t s_next_op;           // cycle of the next opcode
 
-typedef struct { uint64_t visible_after; uint8_t port, val; } PortWrite7;
+typedef struct { uint64_t visible_after; uint8_t port, val, number; } PortWrite7;
 #define PORTQ 32u  // apu.c has 128; games keep a few pending; tunable: an overflow applies the oldest
 static PortWrite7 s_q[PORTQ];
 static uint32_t s_qh, s_qt;
@@ -142,6 +166,11 @@ static void ApplyPort(const PortWrite7 *w)
     const unsigned port = w->port & 3u;
     if (s_live_ports && s_in[port] != w->val) ForgetPort(port);
     s_in[port] = w->val;
+#if SNESDS_EARLY_ECHO_MASK
+    // Even an equal byte is a new command: the driver has not read it yet.
+    ForgetProof(port);
+    s_port_write[port] = w->number;
+#endif
 }
 
 static inline __attribute__((always_inline)) void DrainPorts(uint64_t t)
@@ -163,6 +192,9 @@ static uint8_t IoRead(uint16_t a)
             s_port_reads |= bit;
             for (unsigned p = 0; p < 4; ++p)
                 if (s_port_reads & (1u << p)) s_port_transactions[p] |= bit;
+#if SNESDS_EARLY_ECHO_MASK
+            s_port_seen[a - 0xf4u] = s_port_write[a - 0xf4u];
+#endif
         }
         return s_in[a - 0xf4u];
     case 0xf8: case 0xf9: return s_in[a - 0xf4u];
@@ -197,10 +229,16 @@ static void IoWrite(uint16_t a, uint8_t v)
         if (v & 0x10u) {
             s_in[0] = 0; s_in[1] = 0;
             if (s_live_ports) { ForgetPort(0); ForgetPort(1); }
+#if SNESDS_EARLY_ECHO_MASK
+            ForgetProof(0); ForgetProof(1);
+#endif
         }
         if (v & 0x20u) {
             s_in[2] = 0; s_in[3] = 0;
             if (s_live_ports) { ForgetPort(2); ForgetPort(3); }
+#if SNESDS_EARLY_ECHO_MASK
+            ForgetProof(2); ForgetProof(3);
+#endif
         }
         s_ram[0xf1] = v;
         SetRomReadable((v & 0x80u) != 0);
@@ -217,6 +255,10 @@ static void IoWrite(uint16_t a, uint8_t v)
             const uint8_t bit = (uint8_t)(s_port_reads & (1u << port));
             s_port_echoes[port] = bit && s_in[port] == v ? s_port_transactions[port] : 0;
             s_port_transactions[port] = bit;
+#if SNESDS_EARLY_ECHO_MASK
+            s_port_proof[port] = s_in[port] == v && s_port_seen[port] == s_port_write[port]
+                ? s_port_write[port] : 0;
+#endif
         }
         break;
     }
@@ -275,6 +317,7 @@ static void TrySwap(void)
     for (unsigned i = 0; i < s_swap.n; ++i)
         if (s_ram[(uint16_t)(s_swap.addr + i)] != s_swap.bytes[i]) return;
     s_cpu.pc = s_swap.repl;
+    ForgetProofs();
     s_swap.on = false;
 }
 
@@ -324,7 +367,7 @@ ARM7_COLD void Spc7_Init(void) { Reset(); }
 #if SNESDS_CHUNK_APU_TRANSFERS
 ARM7_UPLOAD
 #endif
-static void PushPort(uint8_t port, uint8_t val, uint64_t target)
+static void PushNumberedPort(uint8_t port, uint8_t val, uint8_t number, uint64_t target)
 {
     if (s_qt - s_qh >= PORTQ) { ApplyPort(&s_q[s_qh & (PORTQ - 1u)]); ++s_qh; }
     // Drained by the first sample boundary at or after both the target sample and now.
@@ -335,7 +378,14 @@ static void PushPort(uint8_t port, uint8_t val, uint64_t target)
     w->visible_after = at;
     w->port = port;
     w->val = val;
+    w->number = number;
     ++s_qt;
+}
+
+// A write made here for a packet transfer: it has no number, so nothing proves it.
+static inline __attribute__((always_inline)) void PushPort(uint8_t port, uint8_t val, uint64_t target)
+{
+    PushNumberedPort(port, val, 0, target);
 }
 
 ARM7_COLD static void Upload(uint32_t entry, uint32_t requested_pc, uint32_t max_cycles,
@@ -698,12 +748,13 @@ ARM7_COLD void Spc7_Pump(void)
         switch (m >> 28) {
         case SNESDS_MSG_RUN: RunTo(s_now + (m & 0x0fffffffu)); r += 1; break;
         case SNESDS_MSG_PORT:
-            PushPort((uint8_t)((m >> 8) & 3u), (uint8_t)m,
-                     RingWord(ring, r + 1) | (uint64_t)RingWord(ring, r + 2) << 32);
+            PushNumberedPort((uint8_t)((m >> 8) & 3u), (uint8_t)m, (uint8_t)(m >> 16),
+                             RingWord(ring, r + 1) | (uint64_t)RingWord(ring, r + 2) << 32);
             r += 3;
             break;
         case SNESDS_MSG_RESET: Reset(); r += 1; break;
         case SNESDS_MSG_DATA: {
+            ForgetProofs();
             uint16_t addr = (uint16_t)m;
             const uint32_t len = RingWord(ring, r + 1);
             for (uint32_t i = 0; i < len; ++i)
@@ -730,6 +781,7 @@ ARM7_COLD void Spc7_Pump(void)
             break;
         }
         case SNESDS_MSG_PCSWAP: {
+            ForgetProofs();
             const unsigned n = m & 0xffu;
             const uint32_t w1 = RingWord(ring, r + 1), w2 = RingWord(ring, r + 2);
             s_swap.low = (uint16_t)w1; s_swap.high = (uint16_t)(w1 >> 16);
@@ -750,7 +802,7 @@ ARM7_COLD void Spc7_Pump(void)
             break;
 #endif
 #if SNESDS_CHUNK_APU_TRANSFERS
-        case SNESDS_MSG_PACKETS: TransferPackets(); r += 1; break;
+        case SNESDS_MSG_PACKETS: ForgetProofs(); TransferPackets(); r += 1; break;
 #endif
         default: r = w; break;  // corrupt: drop the rest
         }
@@ -762,6 +814,10 @@ ARM7_COLD void Spc7_Pump(void)
         sh->spc_ack_mask = ack;
         sh->spc_ports = (uint32_t)s_out[0] | (uint32_t)s_out[1] << 8 |
                         (uint32_t)s_out[2] << 16 | (uint32_t)s_out[3] << 24;
+#if SNESDS_EARLY_ECHO_MASK
+        sh->spc_proof = (uint32_t)s_port_proof[0] | (uint32_t)s_port_proof[1] << 8 |
+                        (uint32_t)s_port_proof[2] << 16 | (uint32_t)s_port_proof[3] << 24;
+#endif
     }
     sh->spc_cycles_lo = (uint32_t)s_now;
     sh->spc_cycles_hi = (uint32_t)(s_now >> 32);

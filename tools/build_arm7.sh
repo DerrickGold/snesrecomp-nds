@@ -38,6 +38,10 @@ case " ${SNESDS_CFLAGS:-} " in
     *" -DSNESDS_ARM7_PCM_STATS=1 "*|*" -DSNESDS_ARM7_PCM_STATS "*)
         SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_ARM7_PCM_STATS=1" ;;
 esac
+# Early sound replies: the ARM7 proves which port write an output latch echoes.
+for flag in ${SNESDS_CFLAGS:-}; do
+    case $flag in -DSNESDS_EARLY_ECHO_MASK=*) SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS $flag" ;; esac
+done
 mkdir -p $O
 sdk_lib=$BLOCKSDS/libs/libnds/lib
 lib=$sdk_lib

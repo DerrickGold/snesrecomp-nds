@@ -43,7 +43,9 @@ static uint8_t s_sync_ports;    // first read per port after a change of driver
 uint32_t g_snesds_apu7_relaxed_reads;  // answered without waiting
 #if SNESDS_EARLY_ECHO_MASK
 static uint8_t s_port_value[4];
+static uint8_t s_port_number[4];       // of the last write, 1 to 255; 0 is never sent
 uint32_t g_snesds_apu7_early_reads;    // subset answered before ARM7 reached the write
+uint32_t g_snesds_apu7_proven_reads;   // subset: an echo of this very write, with work queued
 #endif
 #endif
 
@@ -143,6 +145,8 @@ static void SnesDs_Apu7Port(uint8_t port, uint8_t value, uint64_t target_sample)
     s_port_at[port & 3u] = Sh()->ring_write + s_n;
 #if SNESDS_EARLY_ECHO_MASK
     s_port_value[port & 3u] = value;
+    if (++s_port_number[port & 3u] == 0) s_port_number[port & 3u] = 1;
+    p[0] |= (uint32_t)s_port_number[port & 3u] << 16;
 #endif
 #endif
 }
@@ -301,9 +305,16 @@ static bool ReadPublished(uint8_t mask, uint32_t *ports, bool *observe)
     const bool caught_up = read == Sh()->ring_write + s_n;
 #if SNESDS_EARLY_ECHO_MASK
     // Taking a PORT from the ring queues it for a sample boundary. A
-    // pending RUN can still invalidate a match with the previous command.
-    if (!caught_up && (uint8_t)(reply >> (port * 8u)) == s_port_value[port]) return false;
-    if ((int32_t)(read - s_port_at[port]) < 0) ++g_snesds_apu7_early_reads;
+    // pending RUN can still invalidate a match with the previous command,
+    // so a match counts only if the driver read this write and then echoed
+    // it. The queue is far shorter than 255 writes: once ARM7 has taken the
+    // last one, an equal number cannot belong to an older write.
+    const bool taken = (int32_t)(read - s_port_at[port]) >= 0;
+    if (!caught_up && (uint8_t)(reply >> (port * 8u)) == s_port_value[port]) {
+        if (!taken || (uint8_t)(Sh()->spc_proof >> (port * 8u)) != s_port_number[port]) return false;
+        ++g_snesds_apu7_proven_reads;
+    }
+    if (!taken) ++g_snesds_apu7_early_reads;
 #else
     if ((int32_t)(read - s_port_at[port]) < 0) return false;
 #endif

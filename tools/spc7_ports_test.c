@@ -165,6 +165,154 @@ static void CheckDriverChanges(void)
     }
 }
 
+#if SNESDS_EARLY_ECHO_MASK & 8
+// Queue a write and let the driver answer it, then leave work pending.
+static void Answer(uint8_t value)
+{
+    SnesDs_Apu7Port(3, value, 0);
+    SnesDs_Apu7Run(128);
+    Drain();
+    SnesDs_Apu7Run(64);
+}
+
+// Whether a read of port 3 was answered without running the pending work.
+static bool Immediate(uint8_t expected)
+{
+    const uint64_t now = Spc7_Now();
+    ReadPorts(&apu, 8);
+    assert(apu.outPorts[3] == expected);
+    return Spc7_Now() == now;
+}
+
+static void CheckProof(void)
+{
+    static const SrSpcUploadContext upload;
+    const uint8_t byte = 0x88;
+
+    Driver(3, 0x11000000);
+    Answer(0x42);
+    const uint32_t proven = g_snesds_apu7_proven_reads;
+    assert(Immediate(0x42) && g_snesds_apu7_proven_reads == proven + 1);
+    Drain();
+    assert(!PortAcknowledged(3)); // the skipped work may not waive the dwell
+
+    // The same byte again, taken from the ring but not yet read by the driver.
+    Answer(0x42);
+    SnesDs_Apu7Port(3, 0x42, 1000);
+    Drain();
+    SnesDs_Apu7Run(64);
+    assert(!Immediate(0x42));
+
+    // The driver read the old byte, but writes it after the new one arrived.
+    Driver(3, 0x11000000);
+    Answer(0x42);
+    Drain();
+    assert(s_port_proof[3] == s_port_number[3]);
+    IoRead(0xf7);
+    ApplyPort(&(PortWrite7){.port = 3, .val = 0x42, .number = 77});
+    IoWrite(0xf7, 0x42);
+    assert(!s_port_proof[3]);
+    IoRead(0xf7);
+    IoWrite(0xf7, 0x42);
+    assert(s_port_proof[3] == 77);
+    IoWrite(0xf7, 0); // the driver moved on
+    assert(!s_port_proof[3]);
+
+    // An equal byte from a driver that never reads the port proves nothing.
+    Driver(3, 0x11000000);
+    const uint8_t blind[] = {0x8f, 0x42, 0xf7, 0x2f, 0xfb}; // MOV port,#$42 / BRA
+    memcpy(s_ram + 0x200, blind, sizeof blind);
+    Answer(0x42);
+    assert(!Immediate(0x42));
+
+    // After each change of driver the first read waits, and the old echo
+    // never becomes proof for a later one.
+    for (unsigned i = 0; i < 5; ++i) {
+        Driver(3, 0x11000000);
+        Answer(0x42);
+        Drain();
+        const uint8_t halt[] = {0x2f, 0xfe};
+        memcpy(s_ram + 0x200, halt, sizeof halt);
+        s_cpu.pc = 0x200;
+        assert(s_port_proof[3]);
+        switch (i) {
+        case 0: SnesDs_Apu7Reset(); break;
+        case 1: SnesDs_Apu7Upload(&apu, &upload); break;
+        case 2: SnesDs_Apu7WriteAram(0x1234, &byte, 1); break;
+        case 3: SnesDs_Apu7PcSwap(0x200, 0x201, 0x200, 0x200, s_ram + 0x200, 1); break;
+        case 4: { // the driver clears ports 2 and 3
+            const uint8_t clear[] = {0x8f, 0x20, 0xf1, 0x2f, 0xfe};
+            memcpy(s_ram + 0x200, clear, sizeof clear);
+            SnesDs_Apu7Run(64);
+            break;
+        }
+        }
+        Drain();
+        assert(!s_port_proof[3]);
+        for (unsigned frame = 0; frame < 3; ++frame) {
+            SnesDs_Apu7Run(64);
+            const bool match = s_out[3] == 0x42;
+            assert(!(Immediate(s_out[3]) && match));
+            Drain();
+        }
+    }
+
+    // 255 writes later the number is the same again. ARM7 has not taken them.
+    Driver(3, 0x11000000);
+    Answer(0x42);
+    for (unsigned i = 0; i < 255; ++i) SnesDs_Apu7Port(3, 0x42, 0);
+    assert((uint8_t)(Sh()->spc_proof >> 24) == s_port_number[3]);
+    assert(!Immediate(0x42));
+
+    // Numbers wrap at 255 without using zero.
+    Driver(3, 0x11000000);
+    for (unsigned i = 0; i < 600; ++i) {
+        Answer((uint8_t)(i & 1u));
+        assert(Immediate((uint8_t)(i & 1u)) && s_port_number[3]);
+        Drain();
+    }
+}
+
+// Random traffic with few distinct bytes, so that equal commands are common.
+// A second channel checks the proof: the host tags each command on port 2, the
+// driver reads port 3 and then the tag, and shows the tag before it echoes.
+static void CheckRandom(void)
+{
+    uint32_t seed = 1, matches = 0;
+#define NEXT(n) ((seed = seed * 1664525u + 1013904223u) >> 16) % (n)
+    Driver(3, 0x11000000);
+    const uint8_t loop[] = {0xe4, 0xf7, 0xf8, 0xf6, 0xd8, 0xf5, 0xc4, 0xf7, 0x2f, 0xf6};
+    memcpy(s_ram + 0x200, loop, sizeof loop);
+    s_cpu.pc = 0x200;
+    uint8_t tag = 0;
+    for (unsigned i = 0; i < 500000; ++i) {
+        switch (NEXT(8)) {
+        case 0: case 1: {
+            const uint64_t target = Spc7_Now() / 32u + NEXT(40);
+            SnesDs_Apu7Port(2, ++tag, target);
+            SnesDs_Apu7Port(3, (uint8_t)(NEXT(3)), target);
+            break;
+        }
+        case 2: case 3: SnesDs_Apu7Run(1u + NEXT(300)); break;
+        case 4: SnesDs_Apu7Flush(); break;
+        case 5: Drain(); break;
+        default: {
+            s_ports_read = 0;
+            const uint32_t proven = g_snesds_apu7_proven_reads;
+            ReadPorts(&apu, 8);
+            if (g_snesds_apu7_proven_reads == proven) break;
+            assert(apu.outPorts[3] == s_port_value[3]);
+            assert((uint8_t)(Sh()->spc_ports >> 8) == tag);
+            ++matches;
+        }
+        }
+    }
+#undef NEXT
+    printf("%u proven replies checked\n", matches);
+    assert(matches > 1000);
+}
+#endif
+
 int main(void)
 {
     SnesDs_Apu7Init(true);
@@ -177,6 +325,10 @@ int main(void)
     CheckSynchronousReads();
     CheckBatchedPoll();
     CheckDriverChanges();
+#if SNESDS_EARLY_ECHO_MASK & 8
+    CheckProof();
+    CheckRandom();
+#endif
     printf("Live port checks passed (relaxed=%d, early mask=%#x)\n",
            SNESDS_RELAXED_PORTS, SNESDS_EARLY_ECHO_MASK);
 }
