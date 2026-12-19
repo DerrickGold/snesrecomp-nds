@@ -24,20 +24,27 @@ static bool s_on;
 uint32_t g_snesds_apu7_stalls;  // flushes that waited for ring space
 uint32_t g_snesds_apu7_ring_peak;  // peak published queue depth, in words
 
-// SNESDS_RELAXED_PORTS: the game asks for sound replies without stopping the ARM9 until the
-// ARM7 has run the SPC700 up to this very moment (about a third of a SNES frame's time).
-// Once per SNES frame and port it gets the last published reply, if the ARM7 has already
-// passed the last write to that port in the ring. So a reply is never older than the command
-// it answers, only up to a frame late. A port read again in the same frame is a polling loop
-// and synchronizes as before. Likewise a write that would replace a value the SPC700 may not
-// have read yet does not wait for the answer: it keeps the runtime's ordinary spacing.
+// A relaxed first read may use the last published latch after ARM7 passes
+// the write in the ring. Early replies additionally require a port whose
+// caller retries on any mismatch with the last byte written (PORTING.md).
 #ifndef SNESDS_RELAXED_PORTS
 #define SNESDS_RELAXED_PORTS 0
+#endif
+#ifndef SNESDS_EARLY_ECHO_MASK
+#define SNESDS_EARLY_ECHO_MASK 0
+#endif
+#if (SNESDS_EARLY_ECHO_MASK & ~0x0f) || (SNESDS_EARLY_ECHO_MASK && !SNESDS_RELAXED_PORTS)
+#error SNESDS_EARLY_ECHO_MASK requires SNESDS_RELAXED_PORTS and a four-bit port mask
 #endif
 #if SNESDS_RELAXED_PORTS
 static uint32_t s_port_at[4];   // ring position after the last write of each port
 static uint8_t s_ports_read;    // ports read since the last SNES frame
+static uint8_t s_sync_ports;    // first read per port after a change of driver
 uint32_t g_snesds_apu7_relaxed_reads;  // answered without waiting
+#if SNESDS_EARLY_ECHO_MASK
+static uint8_t s_port_value[4];
+uint32_t g_snesds_apu7_early_reads;    // subset answered before ARM7 reached the write
+#endif
 #endif
 
 static SnesDsShared *Sh(void) { return (SnesDsShared *)SNESDS_SHARED_ARM9; }
@@ -134,6 +141,9 @@ static void SnesDs_Apu7Port(uint8_t port, uint8_t value, uint64_t target_sample)
     p[2] = (uint32_t)(target_sample >> 32);
 #if SNESDS_RELAXED_PORTS
     s_port_at[port & 3u] = Sh()->ring_write + s_n;
+#if SNESDS_EARLY_ECHO_MASK
+    s_port_value[port & 3u] = value;
+#endif
 #endif
 }
 
@@ -141,6 +151,10 @@ static void SnesDs_Apu7Port(uint8_t port, uint8_t value, uint64_t target_sample)
 static void PortsChanged(void)
 {
 #if SNESDS_RELAXED_PORTS
+    // Subsequent port writes and frame flushes must not lose the read fence.
+    // ACKs have their own progress check: a batched poll can observe an
+    // echo without a scalar read, even for data on another port.
+    s_sync_ports = 0x0fu;
     for (unsigned port = 0; port < 4; ++port) s_port_at[port] = Sh()->ring_write + s_n;
 #endif
 }
@@ -205,6 +219,7 @@ void SnesDs_Apu7WriteAram(uint16_t address, const uint8_t *bytes, uint32_t lengt
         address = (uint16_t)(address + len);
         bytes += len;
         length -= len;
+        PortsChanged();
     }
 }
 
@@ -220,6 +235,7 @@ static void SnesDs_Apu7PcSwap(uint16_t low, uint16_t high, uint16_t replacement,
     p[2] = replacement | (uint32_t)aram_address << 16;
     memset(p + 3, 0, ((count + 3u) >> 2) * 4u);
     memcpy(p + 3, aram, count);
+    PortsChanged();
 }
 
 // Either an ARM9 reply policy or a synchronous ARM7 reply completes this backend.
@@ -257,39 +273,73 @@ static SnesDsShared *Sync(void)
 }
 
 #if SNESDS_RELAXED_PORTS
-// The ARM7's last published state, or NULL if it has not reached the last write of one of
-// these ports. The ARM7 writes ring_read last: a reply read after it is at least as new.
-static const SnesDsShared *Published(unsigned mask)
+// ARM7 publishes ring_read last. Read it before sampling either latch or ACK.
+static uint32_t Arm7Position(void)
 {
     const SnesDsShared *sh = Sh();
     DC_InvalidateRange((void *)&sh->ring_read, sizeof(*sh) - 32u);
-    for (unsigned port = 0; port < 4; ++port)
-        if ((mask & (1u << port)) && (int32_t)(sh->ring_read - s_port_at[port]) < 0) return NULL;
-    return sh;
+    return sh->ring_read;
+}
+
+static bool ReadPublished(uint8_t mask, uint32_t *ports, bool *observe)
+{
+    if (mask & (s_ports_read | s_sync_ports)) return false;
+#if SNESDS_EARLY_ECHO_MASK
+    // In a mixed protocol, other ports can implement non-echo handshakes.
+    if (!(mask & SNESDS_EARLY_ECHO_MASK)) return false;
+#endif
+    unsigned port;
+    switch (mask) {
+    case 1: port = 0; break;
+    case 2: port = 1; break;
+    case 4: port = 2; break;
+    case 8: port = 3; break;
+    default: return false; // word reads always synchronize
+    }
+    const uint32_t read = Arm7Position();
+    const uint32_t reply = Sh()->spc_ports;
+    const bool caught_up = read == Sh()->ring_write + s_n;
+#if SNESDS_EARLY_ECHO_MASK
+    // Taking a PORT from the ring queues it for a sample boundary. A
+    // pending RUN can still invalidate a match with the previous command.
+    if (!caught_up && (uint8_t)(reply >> (port * 8u)) == s_port_value[port]) return false;
+    if ((int32_t)(read - s_port_at[port]) < 0) ++g_snesds_apu7_early_reads;
+#else
+    if ((int32_t)(read - s_port_at[port]) < 0) return false;
+#endif
+    *ports = reply;
+    // OBSERVE runs after queued work. Even a RUN after a retired PORT
+    // could produce a different echo that the caller has never seen.
+    *observe = caught_up;
+    ++g_snesds_apu7_relaxed_reads;
+    return true;
 }
 #endif
 
 static void ReadPorts(Apu *apu, uint8_t mask)
 {
+    bool observe = true;
 #if SNESDS_RELAXED_PORTS
-    const SnesDsShared *sh = s_ports_read & mask ? NULL : Published(mask);
+    uint32_t ports;
+    if (!ReadPublished(mask, &ports, &observe)) {
+        ports = Sync()->spc_ports;
+        s_sync_ports &= (uint8_t)~mask;
+    }
     s_ports_read |= mask;
-    if (sh) ++g_snesds_apu7_relaxed_reads;
-    const uint32_t ports = (sh ? sh : Sync())->spc_ports;
 #else
     const uint32_t ports = Sync()->spc_ports;
 #endif
     for (unsigned port = 0; port < 4; ++port)
         if (mask & (1u << port)) apu->outPorts[port] = (uint8_t)(ports >> (port * 8u));
     ++g_snesds_apu7_live_reads;
-    *Reserve(1) = (uint32_t)SNESDS_MSG_OBSERVE << 28 | mask;
+    if (observe) *Reserve(1) = (uint32_t)SNESDS_MSG_OBSERVE << 28 | mask;
 }
 
 static bool PortAcknowledged(uint8_t port)
 {
 #if SNESDS_RELAXED_PORTS
-    const SnesDsShared *sh = Published(1u << port);
-    if (!sh || !(sh->spc_ack_mask & (1u << port))) return false;
+    if (port >= 4 || (int32_t)(Arm7Position() - s_port_at[port]) < 0 ||
+        !(Sh()->spc_ack_mask & (1u << port))) return false;
 #else
     if (!(Sync()->spc_ack_mask & (1u << port))) return false;
 #endif
@@ -311,6 +361,11 @@ static unsigned PollPorts(Apu *apu, unsigned port, unsigned width,
     const SnesDsShared *sh = Sync();
     const uint32_t ports = sh->spc_ports;
     for (unsigned i = port; i < port + width; ++i) apu->outPorts[i] = ports >> (i * 8u);
+#if SNESDS_RELAXED_PORTS
+    const uint8_t mask = (uint8_t)(((1u << width) - 1u) << port);
+    s_ports_read |= mask;
+    s_sync_ports &= (uint8_t)~mask;
+#endif
     ++g_snesds_apu7_poll_batches;
     g_snesds_apu7_batched_reads += sh->spc_poll_count;
     return sh->spc_poll_count;
@@ -332,6 +387,7 @@ static void TransferPackets(const SrApuPacketRequest *request, SrApuPacketReply 
     DC_FlushRange(shared_request, sizeof(*shared_request));
     *Reserve(1) = (uint32_t)SNESDS_MSG_PACKETS << 28;
     Sync();
+    PortsChanged();
     DC_InvalidateRange((void *)shared_reply, sizeof(*shared_reply));
     *reply = *shared_reply;
     ++g_snesds_apu7_packet_chunks;

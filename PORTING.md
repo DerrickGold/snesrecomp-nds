@@ -174,18 +174,38 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   the title music, effects, and at least one later sound-bank or scene
   transition. Live replies require interprocessor synchronization. Measure
   their cost before deciding whether the driver needs a faster policy.
-- `SNESDS_RELAXED_PORTS=1` (default 0, live ports only) lets a game that asks
-  the sound driver something once per frame go on without waiting. A live read
-  otherwise stops the ARM9 until the ARM7 has run the SPC700 up to that moment:
-  5.8 ms in one Super FX game, whenever a sound effect was on its way. With the
-  option the first read of a port in a SNES frame returns the last reply the
-  ARM7 published, if the ARM7 has already passed the last write to that port.
-  So an old reply is never taken for the answer to a new command, and an answer
-  arrives up to a frame late. Further reads of the port in the same frame are a
-  polling loop and wait as before, as do batched polls and packet transfers.
-  A write that replaces a value the SPC700 may not have read does not wait
-  either; it keeps the runtime's minimum spacing (128 samples). Leave the
-  option off if a driver answers on a port other than the one written.
+
+### Optional live port timing
+
+Live reads normally wait for ARM7 to replay all queued work. In one Super FX
+game this cost 5.8 ms while a sound effect was pending. Keep the default for
+unverified drivers. These ARM9 build flags apply only to live ports.
+
+- `SNESDS_RELAXED_PORTS=1` lets the first single-byte read of a port in a
+  SNES frame use the last published reply once ARM7 has taken the last write
+  to that port from the ring. The SPC700 can still be waiting for its scheduled
+  sample. Enable this only if the game tolerates delayed replies.
+- `SNESDS_EARLY_ECHO_MASK` defaults to zero and requires relaxed ports when
+  nonzero. A nonzero mask limits relaxed reads to the selected ports. On those
+  ports the read can also return before ARM7 takes the write, but only if the
+  published byte differs from the last byte sent. A match forces a wait while
+  any staged or queued work remains, including cycles that can change the
+  reply after ARM7 takes the write. Bits 0 through 3 select `$2140` through `$2143`.
+
+For a driver that checks an exact command echo on `$2143` once per frame,
+add `-DSNESDS_RELAXED_PORTS=1 -DSNESDS_EARLY_ECHO_MASK=0x08` to
+`SNESDS_CFLAGS`. Verify that **every** single-byte poll on that port compares
+against the last byte sent and retries a mismatch without changing state.
+Exclude ports that use ready codes, resend on mismatch or answer on another
+port. A driver that writes `$FF` and waits for `$BBAA` could otherwise accept
+an earlier ready signal.
+
+Word reads, same-frame repeat reads, batched polls and packet transfers always
+synchronize. The first read of each port also synchronizes after reset, upload,
+native ARAM writes and SPC program-counter swaps. A read that skips queued
+work cannot acknowledge a later echo. Without confirmation the runtime keeps
+its ordinary write spacing (128 samples). Run `sh tools/spc7_ports_test.sh`
+to check these boundaries with a synthetic SPC driver.
 
 ## 3. Wire the game adapter and external ROM
 

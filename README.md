@@ -40,12 +40,17 @@ cc -std=c11 -O2 tools/video_updates_test.c -o /tmp/snesds-video-test
 /tmp/snesds-video-test
 sh tools/gsu_test.sh
 sh tools/spc7_lockstep.sh
+sh tools/spc7_ports_test.sh
 sh tools/spc7_packets_test.sh
 sh tools/spc7_transfer_test.sh
 sh diagnostics/build.sh
 ```
 
 The Go tests use only the standard library. The video test checks dirty masks, sparse Mode 7 writes against full plane copies, affine steps across signed limits and origin wrap, and tile-zero clipping, masks and layer activation. The Super FX test covers resident, shadowed, paged and indexed cartridge reads. The ARM7 test checks instruction results, timing and upload boundaries against the portable SPC700. The packet and transfer tests compare [upload optimizations](PORTING.md#arm7-upload-options) with individual SPC polls, including a mid-packet boot ROM unmap. They check clocks, acknowledgments, pending writes, memory and register state. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression, ARM7 contention, VRAM transfer timings and pixel checks for affine scanout.
+
+The live port test runs the ARM9 queue and ARM7 interpreter together on
+the host. It checks synchronized reads, [optional early echo replies](PORTING.md#optional-live-port-timing),
+upload boundaries and the delay between sound commands.
 
 During hardware Mode 7 scanout the renderer gives ARM9 main RAM priority.
 On leaving the affine scene it restores the previous priority. See the
