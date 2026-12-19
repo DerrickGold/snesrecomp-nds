@@ -2427,6 +2427,12 @@ void SnesDs_VideoHwInit(int crop_top)
 static int8_t s_3d_layer = -1;  // BG1 half whose DS priority the 3D layer takes, -1 = off
 static bool s_3d_swap_queued;    // a 3D buffer swap waits for the next published frame
 static uint32_t s_3d_swap_mode;  // its glFlush argument
+// Set while a published frame waits for the swap issued with it and no later
+// geometry command has been sent: the engine then stays busy until it swaps.
+static volatile bool s_3d_swap_wait;
+static uint8_t s_3d_swap_held;   // VBlanks the frame has waited for a late swap
+static uint32_t s_3d_swap_clock;
+uint32_t SnesDs_Clock(void);
 
 void SnesDs_VideoHwSet3dLayer(int bg1_half)
 {
@@ -2444,9 +2450,32 @@ void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode)
 
 void SnesDs_VideoHwIssue3dSwap(void)
 {
+    s_3d_swap_wait = false;
     if (!s_3d_swap_queued) return;
     s_3d_swap_queued = false;
     glFlush(s_3d_swap_mode);
+}
+
+// At VBlank, for a frame published with a 3D swap: true to keep the previous
+// frame for another refresh. The engine swaps as VBlank begins and goes idle
+// within a line. If it stays busy the swap missed this VBlank, and publishing
+// now would show the new layers behind the old 3D picture.
+enum { kMaxSwapHold = 2, kRefreshTicks = 560190 / 64 };
+static bool Hold3dFrame(unsigned enter)
+{
+    if (!s_3d_swap_wait) return false;
+    while (GFX_BUSY && REG_VCOUNT >= enter && REG_VCOUNT <= enter + 1u) {}
+    if (GFX_BUSY) {
+        if (!s_3d_swap_held) ++g_snesds_video_hw_stats.swap_late;
+        if (s_3d_swap_held < kMaxSwapHold) {
+            ++s_3d_swap_held;
+            return true;
+        }
+    } else if (!s_3d_swap_held && SnesDs_Clock() - s_3d_swap_clock > kRefreshTicks + kRefreshTicks / 16) {
+        ++g_snesds_video_hw_stats.layers_late;
+    }
+    s_3d_swap_wait = false;
+    return false;
 }
 // The 3D layer at BG1's low half: that half's tiles stay visible in front of it.
 #define KEEP_BG1_LOW(regs) (s_3d_layer == 0 && (PPU_mode(regs) == 1 || PPU_mode(regs) == 2))
@@ -4387,7 +4416,11 @@ void SnesDs_VideoHwPrepare(void)
 #if SNESDS_3D_LAYER
     // The 3D engine swaps at the first VBlank after this command, the one that
     // commits this frame: the 3D picture and the other layers change together.
+    const bool swap = s_3d_swap_queued;
     SnesDs_VideoHwIssue3dSwap();
+    s_3d_swap_wait = swap;
+    s_3d_swap_held = 0;
+    s_3d_swap_clock = SnesDs_Clock();
 #endif
     s_pending = true;
 #if defined(SNESDS_GPU_COMPOSITE) || SNESDS_3D_LAYER
@@ -4720,7 +4753,12 @@ static void VblankHandler(void)
 #endif
         return;
     }
-    if (s_pending && (!keep_raster || s_uploaded || enter <= kLastMode7UploadLine)) {
+#if SNESDS_3D_LAYER
+    const bool hold = s_pending && Hold3dFrame(enter);
+#else
+    const bool hold = false;
+#endif
+    if (s_pending && !hold && (!keep_raster || s_uploaded || enter <= kLastMode7UploadLine)) {
 #if SNESDS_HW_TRACE
 #if SNESDS_VIDEO_SPARSE_UPDATES
         const bool held_tiles = Mode7NeedsTextPage(&s_tables[s_back]);

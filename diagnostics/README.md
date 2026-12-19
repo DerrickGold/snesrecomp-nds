@@ -19,10 +19,12 @@ then shows a synthetic pattern during the affine checks. No game input
 or photography is required.
 
 Each run appends a block to `snesds-timing.csv` at the root. A repeats all tests.
+Hold **R** while the probe starts (or with A) to run the ARM7 checks and the
+[3D and 2D publication round](#3d-and-2d-publication) only.
 The write test creates a free `sdprNNNN.tmp` file at the root and removes that
 file on completion. A block ends with `# end`. With both NitroFS and writable
-FAT available, expect **3,936 timing rows in v3.2** (3,520 in v3.1,
-3,392 in v3, 1,441 in v2 and 511 in v1).
+FAT available, expect **4,406 timing rows in v3.3** (3,936 in v3.2, 3,520 in
+v3.1, 3,392 in v3, 1,441 in v2 and 511 in v1).
 Keep flagged rows for diagnosis. The flags
 include unexpected transfer contents, line-control errors and FIFO timeouts.
 A missing storage path can reduce the row count without producing errors.
@@ -235,6 +237,52 @@ and two 512 B palette copies (`irq_upload`) and a three-channel raster
 restart (`irq_restart`) inside the ARM9 VBlank interrupt. `irq_publish`
 already includes both costs. ARM7 and ARM9 can overlap, so do not add
 the input time to the publication time.
+
+## 3D and 2D publication
+
+Version 3.3 checks that a 3D buffer swap and the 2D changes published with it
+reach the screen in the same refresh. The renderer issues `glFlush` and marks
+its 2D frame pending in one critical section. The geometry engine swaps at the
+next VBlank. The 2D frame is written by the VBlank interrupt. Nothing in
+software makes the two agree, so a swap that misses its VBlank shows new
+backgrounds behind an old 3D picture.
+
+Every trial paints one colour on the left half with 3D and writes the same
+colour to the backdrop from the interrupt. Display capture reads back the
+composited picture of the next six refreshes from bank D. `# swap` records
+give the refresh in which each half first appeared. Equal numbers pass.
+
+| Case | Scene |
+|---|---|
+| `swap_plain`, `swap_load`, `swap_heavy` | 2, 300 and 1,500 polygons with the 3D layer always on. |
+| `swap_next` | 300 polygons, with 300 more sent behind the swap command. They have to wait for the swap. |
+| `swap_game`, `swap_game_heavy` | 300 and 1,500 polygons under a game's load: three HBlank streams that switch the 3D layer on at line 16 and off at 176, sprite and palette uploads in the interrupt, the local ARM7 loop and timer, and ARM9 main RAM reads. |
+| `swap_masked` | Control. The VBlank interrupt is held off and the swap command issued after the edge. The 2D half must appear exactly one refresh early. |
+
+The scene starts at 72 lines of the refresh per case, with every line near the
+VBlank edge, so the swap command is issued before, during and after the edge.
+
+| Column | Meaning |
+|---|---|
+| `line`, `first`, `flush_line`, `irq_line` | Requested and actual first line of the scene, the line of the swap command and the line at which the interrupt published the 2D half. |
+| `shown_3d`, `shown_2d` | Refreshes until each half appeared. 9 means never. |
+| `flags` | 1: one half changed inside a refresh. 2: a half never appeared. 4: the control did not slip. |
+| `gx_at_flush`, `gx_at_blank` | `GXSTAT` before the swap command and at interrupt entry. Bit 27 can still be set at entry by a swap on time. |
+| `settle_ticks` | Ticks from entry until the engine went idle, or 65535 after two lines. With no later commands 65535 means the swap is still waiting. |
+| `polygons_at_flush`, `polygons_at_blank` | Polygon list use before the swap command and after settling. The swap empties the list. |
+
+In the seven-column rows, operations holds `shown_3d - shown_2d` and detail
+`flush_line * 1000 + irq_line`. The same round times 300 triangles sent and
+finished (`gx_send`, `gx_done`), 256 matrix products (`gx_matrix`), 256
+position tests with their results (`gx_point`) and 256 divisions with the
+hardware divider and the SDK routine (`divide_hardware`, `divide_software`).
+
+```sh
+grep '^# swap' /path/to/card/snesds-timing.csv | awk -F, '$7!=$8 || $9'
+```
+
+This lists every trial whose halves disagreed. The eight `swap_masked` rows
+always appear.
 
 ## ARM7 contention and SPC transport
 

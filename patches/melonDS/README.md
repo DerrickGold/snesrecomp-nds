@@ -41,7 +41,7 @@ build-core/melonds-stock "$probe" --no-jit --headless --fast --frames 6200 \
 sh "$platform/tools/snesds" compare --arm7 timing-stock/files/snesds-timing.csv
 ```
 
-Check the startup log for `main RAM 4 MB` and `JIT off`. A complete v3.2 report has 3,936 timing rows on a working FAT and NitroFS setup, zero flags and a final `# end`. If the file is missing or incomplete, allow more display frames. The [probe guide](../../diagnostics/README.md) explains the rows. Use the same probe cartridge on the physical DS. A host wall-clock FPS printed at process exit measures how fast the computer ran melonDS.
+Check the startup log for `main RAM 4 MB` and `JIT off`. A complete v3.3 report has 4,406 timing rows on a working FAT and NitroFS setup, zero flags and a final `# end`. If the file is missing or incomplete, allow more display frames. The [probe guide](../../diagnostics/README.md) explains the rows. Use the same probe cartridge on the physical DS. A host wall-clock FPS printed at process exit measures how fast the computer ran melonDS.
 
 | Interpreter setting | Use |
 | --- | --- |

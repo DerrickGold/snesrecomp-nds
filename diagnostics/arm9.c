@@ -32,7 +32,7 @@ static unsigned errors, used;
 static struct Result {
     const char *test;
     unsigned bytes, pass, ticks, ops, aux, bad;
-} rows[4300];
+} rows[4900];
 static const char *volume;
 
 static u32 Now(void)
@@ -234,6 +234,7 @@ static void Raster(unsigned words, unsigned channels)
 #include "video.inc"
 #include "scan.inc"
 #include "irq.inc"
+#include "swap.inc"
 
 static void Cadence(void)
 {
@@ -343,6 +344,7 @@ static bool Save(void)
             (unsigned)CP15_GetITCM(),(unsigned)CP15_GetDTCM());
     for (unsigned i=0;i<8;++i) fprintf(f,"# region,%u,%08x\n",i,(unsigned)CP15_GetRegion(i));
     SaveScans(f);
+    SaveSwaps(f);
     fprintf(f,"test,bytes,trial,ticks,operations,detail,errors\n");
     for (unsigned i=0;i<used;++i) {
         const struct Result *r=rows+i;
@@ -355,7 +357,10 @@ static bool Save(void)
 
 int main(void)
 {
-    consoleDemoInit();
+    // Keep the text in bank H, like the game. The ARM7 borrows bank C later.
+    videoSetModeSub(MODE_0_2D);
+    vramSetBankH(VRAM_H_SUB_BG);
+    consoleInit(NULL,0,BgType_Text4bpp,BgSize_T_256x256,15,0,false,true);
     videoSetMode(MODE_2_2D);
     REG_WININ=REG_WINOUT=0x3f3f;
     TIMER_CR(0)=TIMER_CR(1)=0;
@@ -367,8 +372,16 @@ int main(void)
     const bool fat=fatInit(2,false);
     do {
         consoleClear();
-        printf("SNESDS timing v3.2 IRQ\n\n");
-        used=errors=0;
+        printf("SNESDS timing v3.3 3D\n\n");
+        used=errors=scansUsed=swapsUsed=0;
+        for (unsigned i=0; i<4; ++i) swiWaitForVBlank();
+        scanKeys();
+        if (keysHeld() & KEY_R) {
+            // R held: only the 3D checks, in under two minutes.
+            printf("3D and 2D publication only\n");
+            Swaps(Contention());
+            goto done;
+        }
         printf("CPU, memory and VRAM\n");
         Memory();
         printf("ARM7 FIFO\n");
@@ -393,8 +406,11 @@ int main(void)
         Scanout(audioReady);
         printf("Checking VBlank and input IRQs\n");
         InputTiming(audioReady);
+        printf("Checking 3D and 2D publication\n");
+        Swaps(audioReady);
         printf("Storage and BIOS LZ10\n");
         Storage(nitro,fat);
+done:
         printf("%u rows, %u flagged\n",used,errors);
         if (fat && Save()) printf("\nSaved to card root\nsnesds-timing.csv\n");
         else printf("\nSave failed. Check DLDI.\n");

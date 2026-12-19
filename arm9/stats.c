@@ -123,7 +123,11 @@ static const uint8_t kPanelRows[] = {0,
 #if SNESDS_DSP_MIX_GUARD
     6,
 #endif
-    7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+    7,
+#if SNESDS_3D_LAYER && SNESDS_STOCK_RAM
+    8,
+#endif
+    9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
 static unsigned s_panel_row = sizeof kPanelRows;
 
 static void DrawNextRow(void)
@@ -186,6 +190,13 @@ static void DrawNextRow(void)
         printf("\x1b[8;0H         (%lu%% of a stock 4M)   ", (unsigned long)Percent(s_panel.used, kStockRam));
 #endif
         break;
+#if SNESDS_3D_LAYER && SNESDS_STOCK_RAM
+    case 8:
+        printf("\x1b[8;0H3D late %5lu  2D late %5lu  ",
+               (unsigned long)(g_snesds_video_hw_stats.swap_late % 100000u),
+               (unsigned long)(g_snesds_video_hw_stats.layers_late % 100000u));
+        break;
+#endif
     case 18:
         Size(b, s.heap_peak);
         Size(c, s_panel.arena);

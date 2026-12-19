@@ -471,6 +471,13 @@ places its output:
   frame's other layers reach the screen at the same VBlank. A frame that
   is not published keeps it queued. Call `SnesDs_VideoHwIssue3dSwap()`
   before sending the next scene's geometry if a swap may still wait.
+- The VBlank handler checks that the swap happened. If the engine is still
+  busy a line later it keeps the previous frame for another refresh, at
+  most two, and counts `g_snesds_video_hw_stats.swap_late`. `layers_late`
+  counts frames whose other layers came a refresh or more after their
+  swap. Both stay zero in melonDS. The status panel shows them as
+  **3D late** and **2D late**. The [timing probe](diagnostics/README.md#3d-and-2d-publication)
+  measures the swap on its own.
 - The dual-screen renderer has no 3D layer: Set3dLayer is a no-op and
   Queue flushes at once.
 
