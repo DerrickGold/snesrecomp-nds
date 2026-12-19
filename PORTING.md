@@ -471,6 +471,7 @@ places its output:
   split, the 3D layer takes BG1's low-half level instead, in front of
   that half. `half` 1 uses BG1's high-half level; -1 turns it off.
   BG0's scroll is zeroed: shift the geometry yourself for BG1's scroll.
+  The low half on its own DS background keeps BG1's scroll.
   Mode 7 frames and `SNESDS_GPU_COMPOSITE` frames do not show it.
 - `SnesDs_VideoHwQueue3dSwap(flush_mode)` queues a `glFlush(flush_mode)`
   for the next published frame. `SnesDs_VideoHwPrepare` issues it in the

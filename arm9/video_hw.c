@@ -3811,8 +3811,19 @@ void SnesDs_VideoHwPrepare(void)
     const int half3d = s_3d_layer >= 0 && !gpu && !m7 ? s_3d_layer : -1;
     const unsigned priority3d = half3d < 0 ? 0u : L->layer3d >= 0 ? (unsigned)L->layer3d
         : L->bg[0][present[0][half3d] || !present[0][!half3d] ? half3d : !half3d];
-    if (half3d >= 0)
+    uint32_t fourth_scroll = DISPLAY_BG3_ACTIVE;  // set if DS BG3's own scroll may change by line
+    if (half3d >= 0) {
+        // BG1's low half keeps BG1's scroll on its own DS background. The 3D output
+        // on DS BG0 must not scroll.
+        const int low = LowBg(L, 0);
+        bool moves = false;
+        for (int k = 0; low >= 0 && k < kLines; k++) {
+            t->scroll[k][low] = t->scroll[t->src[k]][0];
+            moves |= t->scroll[k][low] != t->scroll[0][low];
+        }
+        if (low == 3 && !moves) fourth_scroll = 0;
         for (int k = 0; k < kRasterRows; k++) t->scroll[k][0] = 0;
+    }
 #endif
     const SubscreenPlan addend = !m7 && !src[2] && subscreen_bg3
         ? PlanSubscreenBg3(t, present, obj_present, src[1], &geom[1]) : (SubscreenPlan){0};
@@ -3989,13 +4000,22 @@ void SnesDs_VideoHwPrepare(void)
     // Sparse tiled frames often have just one HUD or window split. With
     // no independently changing rows, decide each DMA stream from the
     // captured runs before copying their values over the rest of the screen.
+#if SNESDS_3D_LAYER
+    // The layers DS BG2 and BG3 scroll with. BG1's low half has its scroll already.
+    const int8_t low_scroll[2] = {half3d >= 0 && L->low_layer[0] == 0 ? -1 : L->low_layer[0],
+                                  half3d >= 0 && L->low_layer[1] == 0 ? -1 : L->low_layer[1]};
+#endif
     const bool text_runs = !uniform && !m7 && !gpu && !bg2_priority_bands &&
         t->changes < kLines / 2;
     if (!sparse && !text_runs) {
         for (int k = 1; k < lines; k++)
             if (t->src[k] != k) memcpy(t->scroll[k], t->scroll[k - 1], 3 * sizeof t->scroll[0][0]);
         for (int bg = 2; bg < 4; bg++) {
+#if SNESDS_3D_LAYER
+            const int layer = low_scroll[bg - 2];
+#else
             const int layer = L->low_layer[bg - 2];
+#endif
             if (layer >= 0)
                 for (int k = 0; k < lines; k++) t->scroll[k][bg] = t->scroll[k][layer];
         }
@@ -4260,7 +4280,11 @@ void SnesDs_VideoHwPrepare(void)
     if (text_runs) {
         const TextRaster change = StageTextControls(t->src, lines, t->scroll, t->bgcnt,
             t->dispcnt, t->use_fixed_window || t->use_layer_window ? t->window_dma : NULL,
+#if SNESDS_3D_LAYER
+            fourth_scroll, low_scroll);
+#else
             DISPLAY_BG3_ACTIVE, L->low_layer);
+#endif
         t->raster_scroll = change.scroll;
         t->raster_bgcnt = change.bgcnt;
         t->raster_dispcnt = change.dispcnt;
