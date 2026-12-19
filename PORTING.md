@@ -148,7 +148,23 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   the SPC700 registers, so the driver's own exit code still runs. Check that
   the SPC700 does not spend upload time it no longer needs to (for example
   as a pause in S-DSP writes after the transfer), and compare ARAM and the
-  S-DSP write sequence against the original transfer.
+  S-DSP write sequence against the original transfer. The boot ROM's list
+  can go the same way: the boot ROM waits for the first token at
+  `$FFCF-$FFD3`, with its work on the zero page done, and ends with the
+  entry address in `$0000` and a jump there.
+- Count the reads of every wait for the driver's reply, not only the bytes
+  of the transfer. A driver looks at its ports once per timer tick, and a
+  read of a port gives the SPC700 two or three cycles, so one wait can take
+  10,000 to 20,000 reads, each a full round trip to the ARM7 (about 0.1 ms).
+  In a wait that nothing else can end, add CPU cycles to
+  `g_apu_pace_cycles_estimate` between the reads (3.5 for each cycle of the
+  SPC700). The SPC700 runs as long as before, in far fewer trips.
+- If a game clears and sends a whole picture of which little is used, let it
+  describe the source with `g_sr_dma_rows`
+  ([`platform_hooks.h`](../snesrecomp-go/runtime/include/snesrecomp/platform_hooks.h)):
+  groups of bytes that are zero outside a given range. The copy then
+  compares only that range and what the same transfer left before. Prove
+  the description on the host at every transfer.
 - For a known driver, validate `SnesDsGame.spc_port_write` against the real
   driver before using it as a fast ARM9 reply policy. The actual SPC700 and
   audio output still run on ARM7. A null policy with live ports disabled
