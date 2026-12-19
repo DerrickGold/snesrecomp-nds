@@ -171,13 +171,30 @@ static void CheckMode2(void)
     o.key = 0;
     Mode2ReadOffsets(&o, vram, 0x2f, 0, 224);
     assert(Mode2Scroll(&o, 1, 128, 24, 16) == (64u | 57u << 16));
-    assert(Mode2Scroll(&o, 1, 133, 24, 16) == (69u | 41u << 16));
+    assert(Mode2Scroll(&o, 1, 133, 24, 16) == (69u | 57u << 16));
     assert(Mode2Scroll(&o, 0, 134, 1023, 16) == (70u | 16u << 16));
     // BG3 table coordinates wrap independently of the scrolled layer.
     Mode2ReadOffsets(&o, vram, 0x2f, 8, 224);
-    assert(Mode2Scroll(&o, 1, 128, 24, 16) == (64u | 41u << 16));
+    assert(Mode2Scroll(&o, 1, 128, 24, 16) == (64u | 57u << 16));
     Mode2ReadOffsets(&o, vram, 0x2f, 256, 224);
     assert(Mode2Scroll(&o, 1, 128, 24, 16) == (128u | 41u << 16));
+
+    // A tilt follows the middle column. A disabled column or a large step
+    // keeps the ordinary scroll, and the steps wrap at 1,024 lines.
+    for (unsigned i = 0; i < 32; ++i) vram[0x2fa0 + i] = (uint16_t)(0x4000 | ((i - 10) & 0x3ff));
+    o.key = 0;
+    Mode2ReadOffsets(&o, vram, 0x2f, 0, 224);
+    assert(Mode2Scroll(&o, 1, 128, 232, 16) == (64u | 22u << 16));
+    assert(Mode2Scroll(&o, 1, 133, 232, 16) == (69u | 22u << 16));
+    assert(Mode2Scroll(&o, 0, 128, 232, 16) == (64u | 249u << 16));
+    vram[0x2fa0 + 20] &= 0x3ff;
+    o.key = 0;
+    Mode2ReadOffsets(&o, vram, 0x2f, 0, 224);
+    assert(Mode2Scroll(&o, 1, 128, 232, 16) == (64u | 249u << 16));
+    vram[0x2fa0 + 20] = 0x4000 | 40;
+    o.key = 0;
+    Mode2ReadOffsets(&o, vram, 0x2f, 0, 224);
+    assert(Mode2Scroll(&o, 1, 128, 232, 16) == (64u | 249u << 16));
 
     // An inverted inner window AND a fixed outer window leaves a
     // moving hole. Check inclusive edges, empty ranges and all four

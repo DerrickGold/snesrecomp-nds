@@ -27,11 +27,6 @@ typedef struct {
 #if SNESDS_VIDEO_M7_STEP_DMA
     uint32_t step_frames, zero_matrix_frames, raster_ram, raster_late;
 #endif
-#if SNESDS_3D_LAYER
-    // Published frames whose 3D swap missed its VBlank (the other layers then
-    // wait for it), and ones whose other layers came a refresh or more after it.
-    uint32_t swap_late, layers_late;
-#endif
 } SnesDsVideoHwStats;
 extern SnesDsVideoHwStats g_snesds_video_hw_stats;
 

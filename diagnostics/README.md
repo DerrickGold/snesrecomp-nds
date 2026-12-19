@@ -284,6 +284,11 @@ grep '^# swap' /path/to/card/snesds-timing.csv | awk -F, '$7!=$8 || $9'
 This lists every trial whose halves disagreed. The eight `swap_masked` rows
 always appear.
 
+On a physical DS (2026-12-18) all 432 other trials changed both halves in the
+same refresh, and the engine was idle within 253 us of the VBlank interrupt.
+The renderer therefore has no guard for a late swap. One was written, counted
+no late swap in a game on the same DS, and was removed.
+
 ## ARM7 contention and SPC transport
 
 The v2 and v3 cartridges retain the original seven CSV columns and v1 file marker for
@@ -315,6 +320,11 @@ ROM load counts from the paged or shadow ROM backend. To include the guest PC,
 append `-DSNESRECOMP_BLOCK_TRACE_MODE=SNESRECOMP_BLOCK_TRACE_LATEST` to
 `SNESDS_RUNTIME_DEFS` for the core and ARM9. To omit it, pass
 `-DSNESDS_HW_TRACE_NO_PC=1` in `SNESDS_CFLAGS`.
+
+On a physical DS (2026-12-18) mode 6 slowed cold ARM9 instruction streams by
+12 to 19% and uncached main RAM reads by 14% against the timed interpreter,
+which models no contention. Modes 1, 2 and 7 stayed within 5%, and 1 KiB
+of cached reads agreed in every mode.
 
 Compare 1 with 2 for an active ARM7 with no shared polling. Compare 3 with
 4 for timer cost, 4 with 5 for the empty pump, and 5 with 6 for instruction

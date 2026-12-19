@@ -306,8 +306,11 @@ does not need them compiles the renderer it had.
   It uses spare layers for tile priorities and treats BG3 as a scroll table.
   For 8 × 8 tiles, each axis with a uniform override across the eligible
   columns uses that override for the whole line. The SNES leaves its
-  first tile fetch unchanged, so check the left edge. An axis with
-  varying offsets keeps its ordinary scroll. Two SNES windows can mask
+  first tile fetch unchanged, so check the left edge. A vertical tilt
+  (every column enabled, neighbours at most 8 lines apart) is shown level
+  at the middle column's offset, because a DS text background has one
+  vertical scroll per line. The sides can be off by half the tilt. Any
+  other axis with varying offsets keeps its ordinary scroll. Two SNES windows can mask
   layers together when they share a rule, the masked region fits in
   two intervals per line, and the layer masks stay fixed across partial
   lines. The first visible Mode 2 layer sets brightness for the frame.
@@ -471,13 +474,6 @@ places its output:
   frame's other layers reach the screen at the same VBlank. A frame that
   is not published keeps it queued. Call `SnesDs_VideoHwIssue3dSwap()`
   before sending the next scene's geometry if a swap may still wait.
-- The VBlank handler checks that the swap happened. If the engine is still
-  busy a line later it keeps the previous frame for another refresh, at
-  most two, and counts `g_snesds_video_hw_stats.swap_late`. `layers_late`
-  counts frames whose other layers came a refresh or more after their
-  swap. Both stay zero in melonDS. The status panel shows them as
-  **3D late** and **2D late**. The [timing probe](diagnostics/README.md#3d-and-2d-publication)
-  measures the swap on its own.
 - The dual-screen renderer has no 3D layer: Set3dLayer is a no-op and
   Queue flushes at once.
 

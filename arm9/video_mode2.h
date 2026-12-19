@@ -19,11 +19,31 @@ typedef struct {
 } Mode2Offsets;
 
 // A DS text BG has one scroll per line. An axis with any unselected
-// column or different offsets can just retain the ordinary scroll.
+// column or different offsets retains the ordinary scroll, except for
+// a tilt (below).
 // Disregard the unselected layer's enable bit and the unused fine X bits.
 static inline uint16_t Mode2Common(unsigned first, unsigned differences, unsigned bits)
 {
     return differences & bits ? 0 : first & ~differences;
+}
+
+// A game tilts a background by stepping the vertical offset by a few
+// lines per column. A text BG cannot tilt, and its ordinary scroll can be
+// unrelated to the table, so the whole layer would jump while tilted.
+// Follow the middle of the screen instead: the layer stays level at the
+// height the tilt turns around. Any column without the layer's enable bit,
+// or a step over 8 lines, is another effect and keeps the ordinary scroll.
+static inline uint16_t Mode2Tilt(const uint16_t *vram, unsigned sc, unsigned col, unsigned row,
+                                 unsigned count, unsigned first, unsigned differences)
+{
+    const unsigned enabled = first & ~differences & 0x6000u;
+    if (!enabled) return 0;
+    for (unsigned n = 1, last = first; n < count; ++n) {
+        const unsigned v = vram[Mode2Word(sc, col + n, row)];
+        if (((v - last + 8u) & 0x3ffu) > 16u) return 0;
+        last = v;
+    }
+    return (uint16_t)(enabled | (vram[Mode2Word(sc, col + 15, row)] & 0x3ffu));
 }
 
 static inline void Mode2ReadOffsets(Mode2Offsets *out, const uint16_t *vram,
@@ -42,7 +62,8 @@ static inline void Mode2ReadOffsets(Mode2Offsets *out, const uint16_t *vram,
         dv |= v ^ vram[Mode2Word(sc, col + n, row + 1)];
         if (n >= 30) {
             out->h[n - 30] = Mode2Common(h, dh, 0x3f8);
-            out->v[n - 30] = Mode2Common(v, dv, 0x3ff);
+            out->v[n - 30] = dv & 0x3ffu ? Mode2Tilt(vram, sc, col, row + 1, n + 1, v, dv)
+                                         : Mode2Common(v, dv, 0x3ff);
         }
     }
 }
