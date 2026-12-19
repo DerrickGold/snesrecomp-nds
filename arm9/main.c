@@ -103,6 +103,7 @@ u32 SnesDs_Clock(void)
 // Readable with --dump: waits taken, ticks waited, schedule restarts.
 volatile struct { u32 frames, waits, wait_ticks, restarts; } g_snesds_pace __attribute__((used));
 static volatile bool s_pace_alarm;
+bool g_snesds_pace_late;  // this guest frame started behind the schedule
 
 static void PaceAlarm(void)
 {
@@ -123,6 +124,7 @@ static void SnesDs_Pace(void)
         irqEnable(IRQ_TIMER2);
     }
     int32_t ahead = (int32_t)(due - now);
+    g_snesds_pace_late = ahead < 0;
     if (ahead > 0) {
         // Never more than one frame ahead: due moves one frame per call.
         s_pace_alarm = false;

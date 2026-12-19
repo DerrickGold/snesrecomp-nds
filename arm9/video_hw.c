@@ -2683,6 +2683,7 @@ void SnesDs_VideoHwIssue3dSwap(void)
 // a conversion, so a skipped frame's writes are converted at the next present.
 SnesDsPresentStats g_snesds_present_stats;
 static bool s_present_request;     // the game asked for the next frame to be published
+static uint8_t s_vram_waits;       // frames in a row kept back with only VRAM changes
 static uint64_t s_capture_fp, s_shown_fp;  // per-line capture of this / the shown frame
 static uint32_t s_seen_cgram_gen;  // CGRAM write count when CGRAM last equalled the shown copy
 static uint32_t s_seen_oam_gen;    // the same for the OAM snapshot
@@ -2856,7 +2857,17 @@ static bool PresentNeeded(const Ppu *ppu, const LineTables *t)
     if (s_capture_fp != s_shown_fp) { ++ps->capture; return true; }
     if (CgramChanged(ppu)) { ++ps->cgram; return true; }
     if (SpritesChanged(t)) { ++ps->obj; return true; }
-    if (VisibleVramDirty(t)) { ++ps->vram; return true; }
+    if (VisibleVramDirty(t)) {
+#if SNESDS_3D_LAYER && SNESDS_PRESENT_DEFER_VRAM
+        if (s_3d_layer >= 0 && s_vram_waits < SNESDS_PRESENT_DEFER_VRAM) {
+            ++s_vram_waits;
+            ++ps->deferred;
+            return false;
+        }
+#endif
+        ++ps->vram;
+        return true;
+    }
     return false;
 }
 
@@ -2865,6 +2876,7 @@ static void RecordPresent(const Ppu *ppu)
 {
     s_shown_fp = s_capture_fp;
     s_present_request = false;
+    s_vram_waits = 0;
     memcpy(s_shown_cgram, ppu->cgram, sizeof s_shown_cgram);
     s_seen_cgram_gen = g_sr_ppu_cgram_gen;
     memcpy(s_shown_oam, s_oam_snap, sizeof s_shown_oam);
@@ -2909,13 +2921,46 @@ void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int
     }
 }
 
+#if SNESDS_PRESENT_SKIP_LATE
+static void SkipLine(const Ppu *ppu, int line)
+{
+    (void)ppu;
+    (void)line;
+}
+#if SNESDS_SCANOUT_SPANS
+static bool SkipSpan(const Ppu *ppu, int line, unsigned count, const uint8_t *const m[4])
+{
+    (void)ppu;
+    (void)line;
+    (void)count;
+    (void)m;
+    return true;
+}
+#endif
+#endif
+
 void SnesDs_VideoHwBeginScanout(void)
 {
+#if SNESDS_PRESENT_SKIP_LATE
+    // Behind schedule with a frame still to be shown: let the game run on. HDMA and line
+    // IRQs run as usual. Prepare keeps the pending picture, and the dirty bits, a queued
+    // 3D swap and a present request stay for the next capture.
+    extern bool g_snesds_pace_late;
+    if (s_pending && g_snesds_pace_late) {
+        s_regs_valid = false;
+        g_sr_ppu_scanout_line = SkipLine;
+#if SNESDS_SCANOUT_SPANS
+        g_sr_ppu_scanout_span = SkipSpan;
+#endif
+        ++g_snesds_present_stats.late;
+        return;
+    }
+#endif
 #if SNESDS_OBJ_TABLES > 1
     s_bands = s_bands_next;
 #endif
     // The staging buffers and back line table belong to the vblank handler until the
-    // previous frame is shown; only a game running faster than 60 Hz ever waits here.
+    // previous frame is shown.
     if (s_pending) {
         extern u32 g_snesds_idle_ticks;
         u32 SnesDs_Clock(void);

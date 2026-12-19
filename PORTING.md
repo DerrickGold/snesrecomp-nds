@@ -158,6 +158,18 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   the title music, effects, and at least one later sound-bank or scene
   transition. Live replies require interprocessor synchronization. Measure
   their cost before deciding whether the driver needs a faster policy.
+- `SNESDS_RELAXED_PORTS=1` (default 0, live ports only) lets a game that asks
+  the sound driver something once per frame go on without waiting. A live read
+  otherwise stops the ARM9 until the ARM7 has run the SPC700 up to that moment:
+  5.8 ms in one Super FX game, whenever a sound effect was on its way. With the
+  option the first read of a port in a SNES frame returns the last reply the
+  ARM7 published, if the ARM7 has already passed the last write to that port.
+  So an old reply is never taken for the answer to a new command, and an answer
+  arrives up to a frame late. Further reads of the port in the same frame are a
+  polling loop and wait as before, as do batched polls and packet transfers.
+  A write that replaces a value the SPC700 may not have read does not wait
+  either; it keeps the runtime's minimum spacing (128 samples). Leave the
+  option off if a driver answers on a port other than the one written.
 
 ## 3. Wire the game adapter and external ROM
 
@@ -638,8 +650,22 @@ frames, timed 4 MiB interpreter): 229 of 898 frames published, the
 The check cost 0.23 s of that window, 0.13 s after comparing halfwords
 and skipping unchanged OAM; the option uses about 2.9 KB of heap (4.3 KB
 with the cheaper check, because GCC then inlines more into
-`SnesDs_VideoHwPrepare`). Every frame still runs its scanout capture, which the
+`SnesDs_VideoHwPrepare`). Every frame still runs its scanout, which the
 game's raster interrupts and HDMA need.
+
+`SNESDS_PRESENT_SKIP_LATE` (on with present on change) removes the wait that
+is left. A frame that starts while the last picture still waits for its
+VBlank, when the game is behind the SNES schedule, runs its scanout without
+capturing it: HDMA, the beam and raster interrupts run as always, nothing is
+converted, and the change stays marked for the next frame that is captured.
+So the picture appears at the same VBlank or one later, and the game goes on.
+A game on schedule still waits, which costs nothing. `late` in
+`g_snesds_present_stats` counts these frames.
+
+`SNESDS_PRESENT_DEFER_VRAM=N` (default 0) is for games with a 3D layer that
+update a meter or text in VRAM a frame or two after the 3D picture. Such a
+frame, when nothing but VRAM changed, waits up to N frames for another
+reason to publish, which saves a conversion. `deferred` counts them.
 
 ## 4. Fit and validate retail memory
 

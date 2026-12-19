@@ -89,12 +89,24 @@ void SnesDs_VideoHwSetViewport(int world_top, int bg3_top, int bg3_hud_rows, int
 #if SNESDS_PRESENT_ON_CHANGE && (SNESDS_VIDEO_SW || SNESDS_VIDEO_DUAL_SCREEN)
 #error Present on change needs the single-screen hardware renderer (video_hw.c)
 #endif
+// A guest frame that starts behind SnesDs_Pace's schedule while the last published frame
+// still waits for its VBlank captures and publishes nothing. The next one takes up its changes.
+#ifndef SNESDS_PRESENT_SKIP_LATE
+#define SNESDS_PRESENT_SKIP_LATE SNESDS_PRESENT_ON_CHANGE
+#endif
+// While the 3D layer is shown, a frame that differs only in VRAM (a meter or a letter in a
+// text layer) waits up to this many frames for the next 3D picture to carry it.
+#ifndef SNESDS_PRESENT_DEFER_VRAM
+#define SNESDS_PRESENT_DEFER_VRAM 0
+#endif
 #if SNESDS_PRESENT_ON_CHANGE
 void SnesDs_VideoHwRequestPresent(void);
 typedef struct {
     uint32_t presented, skipped;  // Prepare calls that published a frame / kept the last one
     // The first reason found per presented frame.
     uint32_t first, requested, swap3d, layer3d, raster, capture, cgram, obj, vram;
+    uint32_t late;      // frames that ran without a capture instead of waiting for a VBlank
+    uint32_t deferred;  // VRAM-only changes left for a later frame
 } SnesDsPresentStats;
 extern SnesDsPresentStats g_snesds_present_stats;
 #endif

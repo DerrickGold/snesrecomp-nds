@@ -24,6 +24,22 @@ static bool s_on;
 uint32_t g_snesds_apu7_stalls;  // flushes that waited for ring space
 uint32_t g_snesds_apu7_ring_peak;  // peak published queue depth, in words
 
+// SNESDS_RELAXED_PORTS: the game asks for sound replies without stopping the ARM9 until the
+// ARM7 has run the SPC700 up to this very moment (about a third of a SNES frame's time).
+// Once per SNES frame and port it gets the last published reply, if the ARM7 has already
+// passed the last write to that port in the ring. So a reply is never older than the command
+// it answers, only up to a frame late. A port read again in the same frame is a polling loop
+// and synchronizes as before. Likewise a write that would replace a value the SPC700 may not
+// have read yet does not wait for the answer: it keeps the runtime's ordinary spacing.
+#ifndef SNESDS_RELAXED_PORTS
+#define SNESDS_RELAXED_PORTS 0
+#endif
+#if SNESDS_RELAXED_PORTS
+static uint32_t s_port_at[4];   // ring position after the last write of each port
+static uint8_t s_ports_read;    // ports read since the last SNES frame
+uint32_t g_snesds_apu7_relaxed_reads;  // answered without waiting
+#endif
+
 static SnesDsShared *Sh(void) { return (SnesDsShared *)SNESDS_SHARED_ARM9; }
 
 void SnesDs_Apu7Init(bool live_ports)
@@ -48,7 +64,7 @@ void SnesDs_Apu7Init(bool live_ports)
     s_on = true;
 }
 
-void SnesDs_Apu7Flush(void)
+static void Publish(void)
 {
     if (!s_on || s_n == 0) return;
     SnesDsShared *sh = Sh();
@@ -80,9 +96,18 @@ void SnesDs_Apu7Flush(void)
     s_last_run = UINT32_MAX;
 }
 
+// Once per SNES frame (main.c).
+void SnesDs_Apu7Flush(void)
+{
+    Publish();
+#if SNESDS_RELAXED_PORTS
+    s_ports_read = 0;
+#endif
+}
+
 static uint32_t *Reserve(uint32_t words)
 {
-    if (s_n + words > STAGE_WORDS) SnesDs_Apu7Flush();
+    if (s_n + words > STAGE_WORDS) Publish();
     uint32_t *p = s_stage + s_n;
     s_n += words;
     return p;
@@ -107,12 +132,24 @@ static void SnesDs_Apu7Port(uint8_t port, uint8_t value, uint64_t target_sample)
     p[0] = (uint32_t)SNESDS_MSG_PORT << 28 | (uint32_t)(port & 3u) << 8 | value;
     p[1] = (uint32_t)target_sample;
     p[2] = (uint32_t)(target_sample >> 32);
+#if SNESDS_RELAXED_PORTS
+    s_port_at[port & 3u] = Sh()->ring_write + s_n;
+#endif
+}
+
+// A reset or an upload: no reply from before it answers a later read.
+static void PortsChanged(void)
+{
+#if SNESDS_RELAXED_PORTS
+    for (unsigned port = 0; port < 4; ++port) s_port_at[port] = Sh()->ring_write + s_n;
+#endif
 }
 
 static void SnesDs_Apu7Reset(void)
 {
     if (!s_on) return;
     *Reserve(1) = (uint32_t)SNESDS_MSG_RESET << 28;
+    PortsChanged();
 }
 
 // After an upload wrote ARAM (apu->ramWritten marks the bytes, apu->auditWritesEnabled is
@@ -150,6 +187,7 @@ static void SnesDs_Apu7Upload(Apu *apu, const SrSpcUploadContext *up)
     p[1] = up->entry_point | (uint32_t)up->requested_pc << 16;
     p[2] = up->max_cycles;
     for (unsigned i = 0; i < n; ++i) p[3 + i] = up->stop_pc[i];
+    PortsChanged();
 }
 
 // A port's native ARAM upload: the same data message as SnesDs_Apu7Upload, with no control
@@ -201,7 +239,7 @@ static SnesDsShared *Sync(void)
 #if SNESDS_HW_TRACE && SNESDS_HW_TRACE_SYNC
     const uint32_t start = SnesDs_Clock();
 #endif
-    SnesDs_Apu7Flush();
+    Publish();
     SnesDsShared *sh = Sh();
     const uint32_t target = sh->ring_write;
     for (unsigned tries = 0; tries < 1048576u; ++tries) {
@@ -218,9 +256,29 @@ static SnesDsShared *Sync(void)
     abort();
 }
 
+#if SNESDS_RELAXED_PORTS
+// The ARM7's last published state, or NULL if it has not reached the last write of one of
+// these ports. The ARM7 writes ring_read last: a reply read after it is at least as new.
+static const SnesDsShared *Published(unsigned mask)
+{
+    const SnesDsShared *sh = Sh();
+    DC_InvalidateRange((void *)&sh->ring_read, sizeof(*sh) - 32u);
+    for (unsigned port = 0; port < 4; ++port)
+        if ((mask & (1u << port)) && (int32_t)(sh->ring_read - s_port_at[port]) < 0) return NULL;
+    return sh;
+}
+#endif
+
 static void ReadPorts(Apu *apu, uint8_t mask)
 {
+#if SNESDS_RELAXED_PORTS
+    const SnesDsShared *sh = s_ports_read & mask ? NULL : Published(mask);
+    s_ports_read |= mask;
+    if (sh) ++g_snesds_apu7_relaxed_reads;
+    const uint32_t ports = (sh ? sh : Sync())->spc_ports;
+#else
     const uint32_t ports = Sync()->spc_ports;
+#endif
     for (unsigned port = 0; port < 4; ++port)
         if (mask & (1u << port)) apu->outPorts[port] = (uint8_t)(ports >> (port * 8u));
     ++g_snesds_apu7_live_reads;
@@ -229,7 +287,12 @@ static void ReadPorts(Apu *apu, uint8_t mask)
 
 static bool PortAcknowledged(uint8_t port)
 {
+#if SNESDS_RELAXED_PORTS
+    const SnesDsShared *sh = Published(1u << port);
+    if (!sh || !(sh->spc_ack_mask & (1u << port))) return false;
+#else
     if (!(Sync()->spc_ack_mask & (1u << port))) return false;
+#endif
     ++g_snesds_apu7_live_writes_acknowledged;
     return true;
 }
