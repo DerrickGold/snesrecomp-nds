@@ -4593,6 +4593,7 @@ void SnesDs_VideoHwPrepare(void)
         t->raster_bgcnt = bgcnt_change != 0;
         t->raster_dispcnt = dispcnt_change != 0;
     }
+    if (t->raster_dispcnt && !t->use_affine) EnableLayersEarly(t->dispcnt, (unsigned)lines);
     t->window_dma[kLines] = t->window_dma[kLines - 1];
 #if SNESDS_SPARSE_AFFINE
 #if SNESDS_VIDEO_M7_SPLIT_ADD

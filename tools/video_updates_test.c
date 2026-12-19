@@ -660,6 +660,45 @@ static void CheckMode7Fill(void)
     }
 }
 
+// The display's own delay: BG bits count from the second line after they are set, OBJ from
+// the next, and VBlank has held row 0 for long.
+static uint32_t ShownLayers(const uint32_t *display, unsigned k)
+{
+    const uint32_t two = display[k < 2 ? 0 : k - 2], one = display[k < 1 ? 0 : k - 1];
+    return display[k] & ((two & 0xf00u) | (one & 0x1000u));
+}
+
+static void CheckLayerStart(void)
+{
+    // A screen that comes out of forced blank on line 31.
+    uint32_t display[192];
+    for (unsigned k = 0; k < 192; ++k) display[k] = k < 31 ? 0x10000u : 0x11b00u;
+    EnableLayersEarly(display, 192);
+    for (unsigned k = 0; k < 192; ++k)
+        assert(ShownLayers(display, k) == (k < 31 ? 0u : 0x1b00u));
+
+    for (unsigned n = 0; n < 20000; ++n) {
+        uint32_t want[24], sent[24], bits = sample() & 0x1f07u;
+        for (unsigned k = 0; k < 24; ++k) {
+            if (sample() % (n % 2 ? 3u : 7u) == 0) bits = sample() & 0x1f07u;
+            want[k] = sent[k] = 0x10000u | bits;
+        }
+        EnableLayersEarly(sent, 24);
+        assert(sent[0] == want[0]);
+        for (unsigned k = 0; k < 24; ++k) {
+            const uint32_t shown = ShownLayers(sent, k);
+            assert((sent[k] & 0x100ffu) == (want[k] & 0x100ffu));
+            assert(!(shown & ~want[k]));                       // nothing extra
+            assert(!(ShownLayers(want, k) & ~shown));          // nothing lost
+            for (uint32_t bit = 0x100u; bit <= 0x1000u; bit <<= 1) {
+                // Off for four rows before it starts: complete from its first row.
+                if (k < 5 || !(want[k] & bit)) continue;
+                if (!((want[k - 1] | want[k - 2] | want[k - 3] | want[k - 4]) & bit)) assert(shown & bit);
+            }
+        }
+    }
+}
+
 int main(void)
 {
     // Two frames and the wrap guard, with any combination of controls.
@@ -683,6 +722,7 @@ int main(void)
     CheckTextPages();
     CheckInactivePage();
     CheckMode2();
-    puts("PASS  text page ownership, 4096 planar tiles, Mode 2 offsets and windows, palette and sprite updates, map spans, 12288 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions, 4096 text page transitions, 6144 tiled and 1024 affine scroll tables");
+    CheckLayerStart();
+    puts("PASS  text page ownership, 4096 planar tiles, Mode 2 offsets and windows, palette and sprite updates, map spans, 12288 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions, 4096 text page transitions, 6144 tiled and 1024 affine scroll tables, 20000 layer start tables");
     return 0;
 }

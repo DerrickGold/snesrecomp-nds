@@ -439,4 +439,23 @@ static inline bool UseSpareTextPage(bool front_spare, bool available, bool valid
     }
     return true;
 }
+
+// The DS shows a background from the second line after its DISPCNT bit is set and sprites
+// from the next line, but hides them at once. SNES layers that start on a line (a raster
+// split, the end of forced blank) would lose their first rows. Set their bits that much
+// earlier, where the same delay still hides them. Row 0 is loaded in VBlank, long before
+// its line, so it stays as it is.
+static inline void EnableLayersEarly(uint32_t *display, unsigned lines)
+{
+    const uint32_t bg = 0xf00u, obj = 0x1000u;
+    uint32_t before1 = display[0], before2 = display[0];  // as sent for the lines above
+    for (unsigned k = 1; k < lines; ++k) {
+        const uint32_t next = (k + 1 < lines ? display[k + 1] & (bg | obj) : 0u) |
+                              (k + 2 < lines ? display[k + 2] & bg : 0u);
+        display[k] |= next & ((~before2 & bg) | (~before1 & obj));
+        before2 = before1;
+        before1 = display[k];
+    }
+}
+
 #endif
