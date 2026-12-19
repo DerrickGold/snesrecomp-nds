@@ -51,6 +51,12 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
 
 #define RD(addr) ({ const uint32_t _a = (addr) & 0xffffu; \
     __builtin_expect((_a - 0xf0u) < 16u, 0) ? IoReadAt(_a, base + cyc) : ram[_a]; })
+#ifdef SPC7_MOV_IO
+#define MOV_RD(ad) (__builtin_expect(((ad) - 0xf0u) < 16u, 0) ? \
+    SPC7_MOV_IO((ad), base + cyc, pc, op) : ram[ad])
+#else
+#define MOV_RD(ad) RD(ad)
+#endif
 #define WR(addr, val) do { const uint32_t _a = (addr) & 0xffffu; const uint8_t _v = (uint8_t)(val); \
     if (__builtin_expect((_a - 0xf0u) < 16u || _a >= 0xffc0u, 0)) WriteSlow(_a, _v, base + cyc); \
     else ram[_a] = _v; } while (0)
@@ -231,7 +237,7 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
         case 0xc9: WR(F16(), x); break;
         case 0xcc: WR(F16(), y); break;
         case 0xe4: case 0xf8: case 0xeb: {  // MOV A/X/Y,dp (the timer wait loop lives here)
-            const uint32_t ad = DP(F8()); const uint32_t m = RD(ad); NZ(m);
+            const uint32_t ad = DP(F8()); const uint32_t m = MOV_RD(ad); NZ(m);
             if (op == 0xe4) a = m; else if (op == 0xf8) x = m; else y = m;
 #ifdef SPC7_IDLE_SKIP
             if (m == 0 && ad >= 0xfdu && ad <= 0xffu && stop_pc == UINT32_MAX &&
@@ -242,7 +248,7 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
 #endif
             } break;
         case 0xe5: case 0xe9: case 0xec: {  // MOV A/X/Y,abs
-            const uint32_t ad = F16(); const uint32_t m = RD(ad); NZ(m);
+            const uint32_t ad = F16(); const uint32_t m = MOV_RD(ad); NZ(m);
             if (op == 0xe5) a = m; else if (op == 0xe9) x = m; else y = m;
 #ifdef SPC7_IDLE_SKIP
             if (m == 0 && ad >= 0xfdu && ad <= 0xffu && (pc & 0xffffu) != stop_pc &&
@@ -319,6 +325,7 @@ save_state:
     st->c = c; st->zv = zv; st->nv = nv; st->v = v; st->h = h; st->p = dp != 0;
     return cyc;
 #undef RD
+#undef MOV_RD
 #undef WR
 #undef F8
 #undef F16

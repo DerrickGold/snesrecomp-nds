@@ -184,6 +184,135 @@ static bool Immediate(uint8_t expected)
     return Spc7_Now() == now;
 }
 
+// Zero means "no numbered write" on both CPUs. Even after the first
+// synchronized read, an unwritten port must not prove an initial zero.
+static void CheckUnwritten(void)
+{
+    Driver(3, 0);
+    const uint8_t boot[] = {0x8f, 0x42, 0xf7, 0x2f, 0xfe};
+    memcpy(s_ram + 0x200, boot, sizeof boot);
+    const uint32_t proven = g_snesds_apu7_proven_reads;
+    SnesDs_Apu7Run(128);
+    assert(!Immediate(0x42));
+    assert(g_snesds_apu7_proven_reads == proven);
+}
+
+// The ring can retire a write while its sample is still in the ARM7 queue.
+// A driver change must revoke the number without losing the scheduled byte.
+static void CheckDeferredWrite(void)
+{
+    for (unsigned i = 0; i < 2; ++i) {
+        Driver(3, 0x11000000);
+        SnesDs_Apu7Port(3, 0x42, 6);
+        Drain();
+        assert(s_qt - s_qh == 1);
+        const uint8_t byte = 0x88;
+        if (!i) SnesDs_Apu7WriteAram(0x1234, &byte, 1);
+        else SnesDs_Apu7PcSwap(0x200, 0x200, 0x200,
+                                0x200, s_ram + 0x200, 1);
+        ReadPorts(&apu, 8); // consume the first-read fence before the sample
+        assert(apu.outPorts[3] == 0x11);
+        Drain();
+        assert(s_qt - s_qh == 1 && !s_q[s_qh & (PORTQ - 1u)].number);
+        SnesDs_Apu7Run(320);
+        Drain();
+        assert(s_out[3] == 0x42 && !s_port_proof[3]);
+        SnesDs_Apu7Run(64);
+        assert(!Immediate(0x42));
+        Drain();
+
+        // A fresh write, even of the same value, can still be proven.
+        Answer(0x42);
+        assert(Immediate(0x42));
+        Drain();
+    }
+}
+
+// A conditional PC change may take effect after the next write retires.
+static void CheckDelayedSwap(void)
+{
+    Driver(3, 0x11000000);
+    SnesDs_Apu7PcSwap(0x202, 0x202, 0x200, 0x200, s_ram + 0x200, 1);
+    SnesDs_Apu7Port(3, 0x42, 6);
+    SnesDs_Apu7Run(8);
+    Drain();
+    assert(s_swap.on && s_cpu.pc == 0x202 && s_qh != s_qt);
+    assert(s_q[s_qh & (PORTQ - 1u)].number);
+    SnesDs_Apu7Run(312);
+    Drain();
+    assert(!s_swap.on && s_out[3] == 0x42 && !s_port_proof[3]);
+}
+
+// A stable echo polls twice, retries on a mismatch and copies A to the
+// same port. Check both addressing modes and interruption between reads.
+static void CheckStableEcho(void)
+{
+    const uint8_t absolute[] = {
+        0xe5, 0xf7, 0, 0x65, 0xf7, 0, 0xd0, 0xf8, 0xc5, 0xf7, 0, 0x2f, 0xf3
+    };
+    const uint8_t direct[] = {
+        0xe4, 0xf7, 0x64, 0xf7, 0xd0, 0xfa, 0xc4, 0xf7, 0x2f, 0xf6
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        Driver(3, 0x11000000);
+        memcpy(s_ram + 0x200, i ? direct : absolute, i ? sizeof direct : sizeof absolute);
+        Answer(0x42);
+        assert(Immediate(0x42));
+        Drain();
+
+        // Present another equal write between the load and the compare.
+        // The driver has not copied the new command yet.
+        s_cpu.pc = 0x200;
+        RunTo(s_next_op + 1);
+        ApplyPort(&(PortWrite7){.port = 3, .val = 0x42, .number = 77});
+        RunTo(s_next_op + (i ? 6 : 7));
+        assert(s_out[3] == 0x42 && !s_port_proof[3]);
+        RunTo(s_next_op + 64);
+        assert(s_port_proof[3] == 77);
+    }
+}
+
+// A driver may echo every poll but play a repeated command only after
+// seeing a separator. Count actual changes in SPC RAM independently.
+static void CheckRepeatedEffect(void)
+{
+    Driver(3, 0);
+    const uint8_t driver[] = {
+        0xe4, 0xf7, 0x64, 0xf7, 0xd0, 0xfa, 0xc4, 0xf7, // stable echo
+        0x64, 0x10, 0xf0, 0x04,                         // skip duplicates
+        0xc4, 0x10, 0xab, 0x11, 0x2f, 0xee              // save, count, repeat
+    };
+    memcpy(s_ram + 0x200, driver, sizeof driver);
+    s_ram[0x10] = s_ram[0x11] = 0;
+    const uint8_t commands[] = {0x42, 0x42, 0, 0x42};
+    const uint8_t changes[] = {1, 1, 2, 3};
+    for (unsigned i = 0; i < sizeof commands; ++i) {
+        Answer(commands[i]);
+        assert(Immediate(commands[i]));
+        Drain();
+        assert(s_ram[0x10] == commands[i] && s_ram[0x11] == changes[i]);
+        assert(!PortAcknowledged(3));
+    }
+}
+
+static void CheckUnrelatedReply(void)
+{
+    Driver(3, 0x11000000);
+    // Read the command, write an equal constant, then replace that output
+    // in the staged RUN. An input read alone cannot certify the constant.
+    const uint8_t unrelated[] = {
+        0xe4, 0xf7, 0x8f, 0x42, 0xf7, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x8f, 0x33, 0xf7, 0x2f, 0xfe
+    };
+    memcpy(s_ram + 0x200, unrelated, sizeof unrelated);
+    SnesDs_Apu7Port(3, 0x42, 0);
+    SnesDs_Apu7Run(18);
+    Drain();
+    assert(s_out[3] == 0x42 && !s_port_proof[3]);
+    SnesDs_Apu7Run(64);
+    assert(!Immediate(0x33));
+}
+
 static void CheckProof(void)
 {
     static const SrSpcUploadContext upload;
@@ -212,8 +341,12 @@ static void CheckProof(void)
     ApplyPort(&(PortWrite7){.port = 3, .val = 0x42, .number = 77});
     IoWrite(0xf7, 0x42);
     assert(!s_port_proof[3]);
+    // Only a real copy can renew evidence, not a read followed by a
+    // coincidentally equal output from another instruction.
     IoRead(0xf7);
     IoWrite(0xf7, 0x42);
+    assert(!s_port_proof[3]);
+    RunTo(s_now + 128);
     assert(s_port_proof[3] == 77);
     IoWrite(0xf7, 0); // the driver moved on
     assert(!s_port_proof[3]);
@@ -317,6 +450,14 @@ int main(void)
 {
     SnesDs_Apu7Init(true);
     SnesDs_Apu7SetLivePorts();
+#if SNESDS_EARLY_ECHO_MASK & 8
+    CheckUnwritten();
+    CheckDeferredWrite();
+    CheckDelayedSwap();
+    CheckStableEcho();
+    CheckRepeatedEffect();
+    CheckUnrelatedReply();
+#endif
     // Reset and observe occupy two words. The first PORT crosses UINT32_MAX.
     Sh()->ring_read = Sh()->ring_write = UINT32_MAX - 3u;
     CheckEcho(Staged);

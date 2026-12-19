@@ -42,6 +42,7 @@ static uint8_t s_ports_read;    // ports read since the last SNES frame
 static uint8_t s_sync_ports;    // first read per port after a change of driver
 uint32_t g_snesds_apu7_relaxed_reads;  // answered without waiting
 #if SNESDS_EARLY_ECHO_MASK
+static uint8_t s_numbered_ports;       // ports written since the last driver change
 static uint8_t s_port_value[4];
 static uint8_t s_port_number[4];       // of the last write, 1 to 255; 0 is never sent
 uint32_t g_snesds_apu7_early_reads;    // subset answered before ARM7 reached the write
@@ -144,6 +145,7 @@ static void SnesDs_Apu7Port(uint8_t port, uint8_t value, uint64_t target_sample)
 #if SNESDS_RELAXED_PORTS
     s_port_at[port & 3u] = Sh()->ring_write + s_n;
 #if SNESDS_EARLY_ECHO_MASK
+    s_numbered_ports |= (uint8_t)(1u << (port & 3u));
     s_port_value[port & 3u] = value;
     if (++s_port_number[port & 3u] == 0) s_port_number[port & 3u] = 1;
     p[0] |= (uint32_t)s_port_number[port & 3u] << 16;
@@ -159,6 +161,11 @@ static void PortsChanged(void)
     // ACKs have their own progress check: a batched poll can observe an
     // echo without a scalar read, even for data on another port.
     s_sync_ports = 0x0fu;
+#if SNESDS_EARLY_ECHO_MASK
+    // Keep the counters advancing across fences. No pre-fence command can
+    // qualify, even after a synchronous read clears its first-read fence.
+    s_numbered_ports = 0;
+#endif
     for (unsigned port = 0; port < 4; ++port) s_port_at[port] = Sh()->ring_write + s_n;
 #endif
 }
@@ -290,7 +297,7 @@ static bool ReadPublished(uint8_t mask, uint32_t *ports, bool *observe)
     if (mask & (s_ports_read | s_sync_ports)) return false;
 #if SNESDS_EARLY_ECHO_MASK
     // In a mixed protocol, other ports can implement non-echo handshakes.
-    if (!(mask & SNESDS_EARLY_ECHO_MASK)) return false;
+    if (!(mask & SNESDS_EARLY_ECHO_MASK & s_numbered_ports)) return false;
 #endif
     unsigned port;
     switch (mask) {
@@ -311,7 +318,9 @@ static bool ReadPublished(uint8_t mask, uint32_t *ports, bool *observe)
     // last one, an equal number cannot belong to an older write.
     const bool taken = (int32_t)(read - s_port_at[port]) >= 0;
     if (!caught_up && (uint8_t)(reply >> (port * 8u)) == s_port_value[port]) {
-        if (!taken || (uint8_t)(Sh()->spc_proof >> (port * 8u)) != s_port_number[port]) return false;
+        if (!taken) return false;
+        const uint8_t proof = (uint8_t)(Sh()->spc_proof >> (port * 8u));
+        if (!proof || proof != s_port_number[port]) return false;
         ++g_snesds_apu7_proven_reads;
     }
     if (!taken) ++g_snesds_apu7_early_reads;

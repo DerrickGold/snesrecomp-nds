@@ -186,24 +186,32 @@ unverified drivers. These ARM9 build flags apply only to live ports.
   to that port from the ring. The SPC700 can still be waiting for its scheduled
   sample. Enable this only if the game tolerates delayed replies.
 - `SNESDS_EARLY_ECHO_MASK` defaults to zero and requires relaxed ports when
-  nonzero. A nonzero mask limits relaxed reads to the selected ports. On those
-  ports the read can also return before ARM7 takes the write, but only if the
-  published byte differs from the last byte sent. While staged or queued work
-  remains, a match returns at once only if ARM7 proves it. Every port write
-  carries a number, and ARM7 publishes the number of the write that an output
-  latch echoes: the driver must have read that write first. An equal byte from
-  an earlier write or an unrelated output has no proof, and the read waits.
-  Resets, uploads, ARAM writes, program-counter swaps and packet transfers drop
-  the proof. Bits 0 through 3 select `$2140` through `$2143`. `build_arm7.sh`
-  forwards this flag; if only the ARM9 has it, every match waits.
+  nonzero. Bits 0 through 3 select `$2140` through `$2143`. A nonzero mask
+  restricts relaxed reads to these ports. Each port needs a fresh numbered
+  write after a driver change. A mismatch may then return even before ARM7
+  takes the write. If there is pending work, a match can return early only
+  when ARM7 has verified that the driver copied this particular write.
+
+ARM7 recognizes a short SPC700 load from the port into A and a store back
+to the same port. It also recognizes a stable double read with a retry on
+mismatch, or an intervening payload copy through X. It checks the actual
+store, its cycle and the write number. Repeating a byte starts a new command.
+Unrecognized sequences and unrelated equal outputs cannot prove a match.
+Resets, uploads, native ARAM writes, PC swaps and packet transfers revoke
+proofs, including the numbers on writes still waiting for a sample boundary.
+`build_arm7.sh` forwards the mask to ARM7. With an ARM9-only mask, a match
+must wait for pending work.
 
 For a driver that checks an exact command echo on `$2143` once per frame,
 add `-DSNESDS_RELAXED_PORTS=1 -DSNESDS_EARLY_ECHO_MASK=0x08` to
 `SNESDS_CFLAGS`. Verify that **every** single-byte poll on that port compares
 against the last byte sent and retries a mismatch without changing state.
-Exclude ports that use ready codes, resend on mismatch or answer on another
-port. A driver that writes `$FF` and waits for `$BBAA` could otherwise accept
-an earlier ready signal.
+The SPC driver must keep the echo valid until the next command. An echo
+confirms a latch copy. Playback may start later. Test repeated effects,
+including any intervening zero that tells the driver to accept the same
+command again. Exclude ports that use ready codes, resend on mismatch or
+answer on another port. A driver that writes `$FF` and waits for `$BBAA`
+could otherwise accept an earlier ready signal.
 
 Word reads, same-frame repeat reads, batched polls and packet transfers always
 synchronize. The first read of each port also synchronizes after reset, upload,

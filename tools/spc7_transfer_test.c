@@ -33,6 +33,10 @@ void Dsp7_SamplesChanged(void) {}
 typedef struct State {
     uint8_t ram[0x10000], hidden[0x40], dsp[0x80], in[6], out[4], dsp_adr;
     uint8_t reads, ack, transactions[4], echoes[4];
+#if SNESDS_EARLY_ECHO_MASK
+    uint8_t write[4], proof[4], echo_number, echo_port;
+    uint64_t echo_cycle;
+#endif
     bool rom_readable, live_ports, sample_data_pending;
     Timer7 timer[3];
     uint64_t timer_sync, t, now, next_op;
@@ -43,7 +47,13 @@ typedef struct State {
     uint8_t reply[sizeof(SrApuPacketReply)];
 } State;
 
-#define EACH(X) X(ram, s_ram) X(hidden, s_hidden) X(dsp, s_dsp) X(in, s_in) X(out, s_out) \
+#if SNESDS_EARLY_ECHO_MASK
+#define EACH_PROOF(X) X(write, s_port_write) X(proof, s_port_proof) \
+    X(echo_number, s_echo_number) X(echo_port, s_echo_port) X(echo_cycle, s_echo_cycle)
+#else
+#define EACH_PROOF(X)
+#endif
+#define EACH(X) EACH_PROOF(X) X(ram, s_ram) X(hidden, s_hidden) X(dsp, s_dsp) X(in, s_in) X(out, s_out) \
     X(dsp_adr, s_dsp_adr) X(reads, s_port_reads) X(ack, s_port_ack) X(transactions, s_port_transactions) \
     X(echoes, s_port_echoes) X(rom_readable, s_rom_readable) X(live_ports, s_live_ports) \
     X(sample_data_pending, s_sample_data_pending) X(timer, s_timer) X(timer_sync, s_timer_sync) X(t, s_t) \

@@ -315,9 +315,11 @@ stop:
     w->visible_after = base + (uint32_t)visible1;
     w->port = 1u;
     w->val = (uint8_t)data;
+    w->number = 0;
     w = &s_q[(s_qt - 1u) & (PORTQ - 1u)];
     w->visible_after = base + (uint32_t)visible;
     w->port = 0u;
     w->val = token;
+    w->number = 0;
     return done;
 }

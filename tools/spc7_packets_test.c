@@ -48,7 +48,12 @@ static unsigned driver, trial, prefix;
 #else
 #define POLL_STATE(X)
 #endif
-#define STATE(X) POLL_STATE(X) X(s_cpu) X(s_ram) X(s_hidden) X(s_dsp) X(s_dsp_adr) X(s_timer) X(s_timer_sync) \
+#if SNESDS_EARLY_ECHO_MASK
+#define PROOF_STATE(X) X(s_port_write) X(s_port_proof) X(s_echo_number) X(s_echo_port) X(s_echo_cycle)
+#else
+#define PROOF_STATE(X)
+#endif
+#define STATE(X) POLL_STATE(X) PROOF_STATE(X) X(s_cpu) X(s_ram) X(s_hidden) X(s_dsp) X(s_dsp_adr) X(s_timer) X(s_timer_sync) \
     X(s_live_ports) X(s_rom_readable) X(s_sample_data_pending) X(s_in) X(s_out) X(s_port_reads) \
     X(s_port_ack) X(s_port_transactions) X(s_port_echoes) X(s_t) X(s_now) X(s_next_op) \
     X(s_qh) X(s_qt) X(s_q) X(s_swap)
@@ -128,6 +133,11 @@ static bool one(PacketClock *clock, SrApuPacketRequest *state, uint8_t token, ui
 
 static void boot(void)
 {
+    // Reset discards live entries, but their storage can still contain
+    // nonzero numbers from an earlier stream of scalar port writes.
+    Reset();
+    for (unsigned q = 0; q < PORTQ; ++q)
+        PushNumberedPort(q & 3u, 0x42, q + 1, 10000);
     Reset();
     s_live_ports = true;
     RunTo(5000);
@@ -177,6 +187,8 @@ static void boot(void)
         // Only pending writes are observable. The computed run skips materializing
         // writes that were consumed before the end of the packet.
         CHECK(s_qt == expected.s_qt && s_qh == expected.s_qh && s_qt - s_qh <= PORTQ);
+        for (uint32_t q = s_qh; q != s_qt; ++q)
+            CHECK(!s_q[q & (PORTQ - 1u)].number);
         for (uint32_t q = s_qt; q != s_qh + PORTQ; ++q)
             expected.s_q[q & (PORTQ - 1u)] = s_q[q & (PORTQ - 1u)];
 #endif
@@ -212,8 +224,8 @@ static void boundaries(void)
         const uint64_t when = s_now + (i >> 4) % 257;
         s_qh = UINT32_MAX - (i & (PORTQ - 1));
         s_qt = s_qh + 2;
-        s_q[s_qh & (PORTQ - 1)] = (PortWrite7){when,1,i & 2 ? s_in[1] : (uint8_t)rnd()};
-        s_q[(s_qh + 1) & (PORTQ - 1)] = (PortWrite7){when,0,token};
+        s_q[s_qh & (PORTQ - 1)] = (PortWrite7){when,1,i & 2 ? s_in[1] : (uint8_t)rnd(), 0};
+        s_q[(s_qh + 1) & (PORTQ - 1)] = (PortWrite7){when,0,token, 0};
         SrApuPacketRequest request = { .sample_clock = s_now >> 5, .dsp_slot = i & 31u,
             .port_clock = (s_now >> 5) + i % 8, .valid_mask = 7, .last_values = rnd(),
             .minimum_dwell = 128, .maximum_lead = 16384 };
@@ -286,8 +298,8 @@ static void guards(void)
     s_next_op = s_now + 1;
     s_qh = 0;
     s_qt = 2;
-    s_q[0] = (PortWrite7){s_now+8, 1, 0xab};
-    s_q[1] = (PortWrite7){s_now+8, 0, token};
+    s_q[0] = (PortWrite7){s_now+8, 1, 0xab, 0};
+    s_q[1] = (PortWrite7){s_now+8, 0, token, 0};
     PacketClock clock = new_clock(0);
     SrApuPacketRequest request = {0};
     SrApuPacketTiming timing = {0};

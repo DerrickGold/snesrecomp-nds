@@ -59,20 +59,34 @@ static bool s_live_ports;
 // read acknowledges the participating latches. New input revokes old evidence.
 static uint8_t s_port_reads, s_port_ack, s_port_transactions[4], s_port_echoes[4];
 
+typedef struct { uint64_t visible_after; uint8_t port, val, number; } PortWrite7;
+#define PORTQ 32u  // apu.c has 128; games keep a few pending; tunable: an overflow applies the oldest
+static PortWrite7 s_q[PORTQ];
+static uint32_t s_qh, s_qt;
+
 // A published byte alone cannot tell a new echo from an equal older one. Number
 // each write: an output proves write N if the driver read N before echoing it.
 // Anything that bypasses numbered writes drops the proof, and the ARM9 waits.
 #if SNESDS_EARLY_ECHO_MASK
-static uint8_t s_port_write[4], s_port_seen[4], s_port_proof[4];
+static uint8_t s_port_write[4], s_port_proof[4];
+// A candidate belongs to the accumulator. Only a verified store at the
+// predicted cycle can promote it to a published echo.
+static uint8_t s_echo_number, s_echo_port;
+static uint64_t s_echo_cycle;
 
 static void ForgetProof(unsigned port)
 {
-    s_port_write[port] = s_port_seen[port] = s_port_proof[port] = 0;
+    s_port_write[port] = s_port_proof[port] = 0;
+    if (s_echo_port == port) s_echo_number = 0;
 }
 
-static void ForgetProofs(void)
+ARM7_COLD static void ForgetProofs(void)
 {
     for (unsigned port = 0; port < 4; ++port) ForgetProof(port);
+    // A ring-retired command can still be awaiting its sample. Preserve
+    // the byte and its deadline, but never certify it in the next driver.
+    for (uint32_t q = s_qh; q != s_qt; ++q)
+        s_q[q & (PORTQ - 1u)].number = 0;
 }
 #else
 static inline void ForgetProofs(void) {}
@@ -115,11 +129,6 @@ static uint64_t s_t;                 // cycle of the opcode being run (also in s
 static uint64_t s_now;               // cycles run so far (all cycles < s_now are done)
 static bool s_sample_data_pending;
 static uint64_t s_next_op;           // cycle of the next opcode
-
-typedef struct { uint64_t visible_after; uint8_t port, val, number; } PortWrite7;
-#define PORTQ 32u  // apu.c has 128; games keep a few pending; tunable: an overflow applies the oldest
-static PortWrite7 s_q[PORTQ];
-static uint32_t s_qh, s_qt;
 
 // Boot ROM: copied from apu.c k_recomp_boot_rom (original firmware, not a Nintendo dump).
 static const uint8_t k_boot[0x40] = {
@@ -192,9 +201,6 @@ static uint8_t IoRead(uint16_t a)
             s_port_reads |= bit;
             for (unsigned p = 0; p < 4; ++p)
                 if (s_port_reads & (1u << p)) s_port_transactions[p] |= bit;
-#if SNESDS_EARLY_ECHO_MASK
-            s_port_seen[a - 0xf4u] = s_port_write[a - 0xf4u];
-#endif
         }
         return s_in[a - 0xf4u];
     case 0xf8: case 0xf9: return s_in[a - 0xf4u];
@@ -216,32 +222,42 @@ static uint8_t IoRead(uint16_t a)
 static enum { POLL_OFF, POLL_ARMED, POLL_WRITE, POLL_SLEEP } s_poll_stop;
 #endif
 
+// Leave local RAM for the interpreter and audio IRQ when tracking echoes.
+// Control register writes (timer setup and latch resets) are infrequent.
+#if SNESDS_EARLY_ECHO_MASK
+ARM7_COLD
+#endif
+static void WriteControl(uint8_t v)
+{
+    SyncTimers(s_t);
+    for (unsigned i = 0; i < 3u; ++i) {
+        const bool on = (v & (1u << i)) != 0;
+        if (!s_timer[i].enabled && on) { s_timer[i].divider = 0; s_timer[i].counter = 0; }
+        s_timer[i].enabled = on;
+    }
+    if (v & 0x10u) {
+        s_in[0] = 0; s_in[1] = 0;
+        if (s_live_ports) { ForgetPort(0); ForgetPort(1); }
+#if SNESDS_EARLY_ECHO_MASK
+        ForgetProof(0); ForgetProof(1);
+#endif
+    }
+    if (v & 0x20u) {
+        s_in[2] = 0; s_in[3] = 0;
+        if (s_live_ports) { ForgetPort(2); ForgetPort(3); }
+#if SNESDS_EARLY_ECHO_MASK
+        ForgetProof(2); ForgetProof(3);
+#endif
+    }
+    s_ram[0xf1] = v;
+    SetRomReadable((v & 0x80u) != 0);
+}
+
 static void IoWrite(uint16_t a, uint8_t v)
 {
     switch (a) {
     case 0xf1:
-        SyncTimers(s_t);
-        for (unsigned i = 0; i < 3u; ++i) {
-            const bool on = (v & (1u << i)) != 0;
-            if (!s_timer[i].enabled && on) { s_timer[i].divider = 0; s_timer[i].counter = 0; }
-            s_timer[i].enabled = on;
-        }
-        if (v & 0x10u) {
-            s_in[0] = 0; s_in[1] = 0;
-            if (s_live_ports) { ForgetPort(0); ForgetPort(1); }
-#if SNESDS_EARLY_ECHO_MASK
-            ForgetProof(0); ForgetProof(1);
-#endif
-        }
-        if (v & 0x20u) {
-            s_in[2] = 0; s_in[3] = 0;
-            if (s_live_ports) { ForgetPort(2); ForgetPort(3); }
-#if SNESDS_EARLY_ECHO_MASK
-            ForgetProof(2); ForgetProof(3);
-#endif
-        }
-        s_ram[0xf1] = v;
-        SetRomReadable((v & 0x80u) != 0);
+        WriteControl(v);
         return;
     case 0xf2: s_dsp_adr = v; break;
     case 0xf3: if (s_dsp_adr < 0x80u) { s_dsp[s_dsp_adr] = v; Dsp7_Write(s_dsp_adr, v, s_t); } break;
@@ -256,8 +272,9 @@ static void IoWrite(uint16_t a, uint8_t v)
             s_port_echoes[port] = bit && s_in[port] == v ? s_port_transactions[port] : 0;
             s_port_transactions[port] = bit;
 #if SNESDS_EARLY_ECHO_MASK
-            s_port_proof[port] = s_in[port] == v && s_port_seen[port] == s_port_write[port]
-                ? s_port_write[port] : 0;
+            s_port_proof[port] = s_echo_number && port == s_echo_port && s_t == s_echo_cycle &&
+                                 s_in[port] == v ? s_echo_number : 0;
+            if (port == s_echo_port) s_echo_number = 0;
 #endif
         }
         break;
@@ -283,7 +300,54 @@ static uint32_t IdleSkip(uint32_t ad, uint64_t t);
 #ifdef SNESDS_ARM7_PROFILE  // test builds: SPC PC histogram (u16 counts would wrap: u32 per PC)
 #define SPC7_COUNT_PC(p) (((volatile uint32_t *)(SNESDS_SHARED_ARM7 + SNESDS_DSPLOG_OFFSET))[(p) & 0xfffcu]++)
 #endif
+#if SNESDS_EARLY_ECHO_MASK
+// Only direct MOV loads from I/O enter this path. Ordinary RAM reads and
+// opcode dispatch pay no tracking cost.
+static uint8_t ReadMovPort(uint32_t ad, uint64_t t, uint32_t pc, uint32_t op);
+#define SPC7_MOV_IO(ad, t, pc, op) ReadMovPort(ad, t, pc, op)
+#endif
 #include "spc7_core.inc"
+
+#if SNESDS_EARLY_ECHO_MASK
+// Follow a short, straight-line copy from the input latch to the output
+// latch. A stable double read may compare A against the same port and
+// retry on a mismatch. A payload byte may be copied through X. No other
+// control flow, writes to code, or changes to A qualify. A new command
+// cancels the prediction even if its byte is identical.
+ARM7_COLD static void PredictEcho(unsigned ad, uint64_t cycle, uint32_t pc, bool page_zero)
+{
+    const unsigned port = ad - 0xf4u;
+    if (port >= 4 || !(SNESDS_EARLY_ECHO_MASK & (1u << port)) || !s_port_write[port]) return;
+    // Decline wrapping instruction streams and the switchable boot window.
+    if (pc < 0x100u || pc > 0xffc0u - 8u) return;
+    const uint8_t *p = s_ram + pc;
+    if ((p[0] == 0x65 && p[1] == ad && !p[2] && p[3] == 0xd0) ||
+        (page_zero && p[0] == 0x64 && p[1] == ad && p[2] == 0xd0)) {
+        // Direct-page addressing can select page 1. Only allow the
+        // direct-page compare when the load already proved page 0.
+        cycle += k_cyc7[p[0]] + k_cyc7[0xd0];
+        p += p[0] == 0x65 ? 5 : 4;
+    } else if (page_zero && p[0] == 0xf8 && p[2] == 0xd8 && p[3] >= 0xf4 && p[3] <= 0xf7 && p[3] != ad) {
+        cycle += k_cyc7[0xf8] + k_cyc7[0xd8];
+        p += 4;
+    }
+    if (p[1] != ad || !((page_zero && p[0] == 0xc4) || (p[0] == 0xc5 && !p[2]))) return;
+    s_echo_port = port;
+    s_echo_number = s_port_write[port];
+    s_echo_cycle = cycle;
+}
+
+static uint8_t ReadMovPort(uint32_t ad, uint64_t t, uint32_t pc, uint32_t op)
+{
+    const uint8_t value = IoReadAt(ad, t);
+    if (op == 0xe4 || op == 0xe5) {
+        s_echo_number = 0;
+        if (ad >= 0xf4 && ad <= 0xf7)
+            PredictEcho(ad, t + k_cyc7[op], pc, op == 0xe4);
+    }
+    return value;
+}
+#endif
 
 static Cpu7 s_cpu;
 
