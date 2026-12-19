@@ -23,6 +23,8 @@
 
 The DS displays 256 × 192 pixels. A port can select a crop, position its HUD independently and enable specific renderer features. SNES and DS layer priorities, windows, color math and audio differ. Check the [hardware compatibility matrix](COMPATIBILITY.md) for background modes, raster effects, audio limits and optional features. Compare representative scenes and sound against a desktop reference before enabling shortcuts.
 
+Ports can opt into [drawing between game frames](PORTING.md#drawing-the-3d-layer-at-every-refresh) or a [touch menu](PORTING.md#touch-menu) on the bottom screen. Each feature is off by default. The menu can also adjust volume when ARM7 owns the master gain.
+
 ## Try it without a game
 
 Use a POSIX shell, Go 1.27.4 or newer, a host C compiler and [BlocksDS](https://blocksds.skylyrac.net/) installed through Wonderful. The scripts default to `/opt/wonderful`. Override `WONDERFUL_TOOLCHAIN`, `BLOCKSDS` or `BLOCKSDSEXT` before running them if needed.
@@ -42,6 +44,10 @@ cc -std=c11 -O2 tools/video_plane_test.c -o /tmp/snesds-plane-test
 /tmp/snesds-plane-test
 cc -std=c11 -O2 tools/video_blank_test.c -o /tmp/snesds-blank-test
 /tmp/snesds-blank-test
+cc -std=c11 -O2 tools/video_refresh_test.c -o /tmp/snesds-refresh-test
+/tmp/snesds-refresh-test
+cc -std=c11 -O2 -Iinclude tools/touch_menu_test.c -o /tmp/snesds-menu-test
+/tmp/snesds-menu-test
 sh tools/gsu_test.sh
 sh tools/spc7_lockstep.sh
 sh tools/spc7_ports_test.sh

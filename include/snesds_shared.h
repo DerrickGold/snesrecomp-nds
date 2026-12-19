@@ -8,6 +8,7 @@
 #ifndef SNESDS_SHARED_H
 #define SNESDS_SHARED_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifndef SNESDS_STOCK_RAM
@@ -197,7 +198,8 @@ typedef struct SnesDsShared {
     volatile uint32_t ring_write;  // words
     volatile uint32_t bench_flag;  // test builds: 1 = an ARAM image is at SNESDS_BENCH_OFFSET
     volatile uint32_t spc_live_ports;  // request synchronous port transport
-    uint32_t pad9[4];
+    volatile uint32_t volume_cut;  // what the DS master volume is below its full 127
+    uint32_t pad9[3];
     // ARM7 -> ARM9.
     volatile uint32_t ring_read;   // words
     volatile uint32_t arm7_ready;
@@ -239,5 +241,18 @@ typedef struct SnesDsShared {
                                            // panel) over 1024 S-DSP ticks, about a second
 #endif
 } SnesDsShared;
+
+#if SNESDS_DSP_MIX_GUARD
+enum { kSnesDsMixerGain = 127 };
+
+// The input IRQ may fire before ARM9 has set up the shared audio header.
+static inline bool SnesDs_ReadMixerGain(const SnesDsShared *sh, uint8_t *gain)
+{
+    if (sh->magic != SNESDS_SHARED_MAGIC) return false;
+    const unsigned cut = sh->volume_cut;
+    *gain = cut < kSnesDsMixerGain ? (uint8_t)(kSnesDsMixerGain - cut) : 0;
+    return true;
+}
+#endif
 
 #endif

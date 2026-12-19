@@ -87,6 +87,10 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   Rebuild both CPUs. This uses the SDK startup gain of 127, preserves
   SNES mute and per-channel volumes, and keeps the mixer silent during
   a playback stall. Leave it off for ports that set their own master gain.
+  On ARM9, call `SnesDs_SetVolume(step)` before `SnesDs_Run` or during
+  playback. Steps range from 0 (mute) to 10 (full gain, the default).
+  With the guard disabled, the setter has no effect and
+  `SnesDs_Volume()` returns 10.
 - Individual live port accesses are the default. After validating a game
   against that path, set `SNESDS_SPC_BATCHING=polls` before sourcing
   `tools/env.sh` to batch recognized port-compare waits, or set
@@ -563,6 +567,9 @@ A frame falls back to the level text background unless all of these hold:
   a straight line and moves at most 60 pixels.
 - BG2 has 8 × 8 tiles, no visible high-priority tiles, and draws each tile
   in one palette (`tilt_rejects` in `g_snesds_video_hw_stats` counts this).
+  With `-DSNESDS_VIDEO_TILT_COPIES=1`, the default with `SNESDS_3D_REFRESH`,
+  each additional palette gets a copy in a free tile slot. The renderer
+  tracks up to 255 copies using 2 KiB of working memory.
 - BG1 and BG2 need no second priority split.
 
 The slopes have steps of 1/256 pixel, up to half a line at the screen
@@ -656,6 +663,62 @@ cache into main RAM at the expense of ROM cache pages.
 
 The geometry engine's time counts against the ARM9 frame; measure a
 flight with it (`Measuring optimizations`).
+
+### Drawing the 3D layer at every refresh
+
+To draw intermediate pictures between game updates, add
+`-DSNESDS_3D_REFRESH=1` to `SNESDS_CFLAGS`. This requires the single-screen
+hardware renderer, one OAM table, `SNESDS_3D_LAYER=1` and
+`SNESDS_VIDEO_MODE2_TILT=1`. The option defaults to off.
+
+1. Register a hook with `SnesDs_VideoHwSet3dRefresh(hook)`. Only the hook
+   may draw to the geometry engine while registered. Without a hook,
+   `SnesDs_VideoHwQueue3dSwap` keeps its normal swap behavior.
+2. Prepare the scene before queueing a swap. With a hook installed, the
+   queue marks the frame as carrying a new scene. The hook receives
+   `scene = true` when VBlank publishes that frame. Keep scene data stable
+   until the hook takes the next scene.
+3. The hook runs at the end of each VBlank. Draw and call `glFlush` to
+   display the result at the next VBlank. To match the background and
+   up to 16 moving sprites to that picture, call `SnesDs_VideoHwGlide(part)`
+   in the hook. Use 0 for the previous scene and 4096 for the new one.
+   Only sprites moving at most 32 pixels with otherwise unchanged attributes
+   qualify. Omit the call to return to the game's own positions.
+4. Detach with `SnesDs_VideoHwSet3dRefresh(NULL)` between scenes when no
+   swap is pending.
+
+The hook runs with interrupts disabled on the libnds 2 KiB interrupt stack.
+Keep large buffers static and avoid the hardware divider shared with the
+main program. Budget for the hook on every refresh. Even a level background
+can use the affine layer while the hook is active. The first 3D picture of
+a scene appears one refresh after publication. The host tests in
+`tools/video_refresh_test.c` and `tools/video_updates_test.c` cover swap
+timing, sprite tracking and scroll wrap.
+
+### Touch menu
+
+Add `-DSNESDS_TOUCH_MENU=1` to `SNESDS_CFLAGS` and set `SnesDsGame.menu`
+to a [menu descriptor](include/touch_menu.h). The default is the text
+console. The menu needs exclusive use of the bottom screen and cannot
+run with the dual-screen renderer.
+
+Supply up to four rows of switches, adjustable values or screen controls.
+A value without a unit appears as ten bars. Hold minus or plus to repeat.
+The screen controls show the console or turn off the bottom screen and
+backlight. A new tap returns to the menu without activating a control.
+The game supplies the initial settings and handles any persistence.
+
+The menu uses 24 KiB of tiles and a map in VRAM banks H and I. It uses
+the console font unless the game supplies a glyph callback. Leave
+`SnesDsMenu.background` unset for a plain background. To decorate it,
+supply a callback that calls `SnesDs_MenuPixel` with the game's
+`accent_rgb15` colour or the menu text highlight. The callback runs
+once on open, before the title and controls. The canvas is valid only
+during that call.
+
+Call `SnesDs_MenuClose()` before printing messages. On `exit` or `abort`, the
+runtime restores the screen and the full status panel. Run
+`tools/touch_menu_test.c` on the host to check drawing and input.
 
 ### Present on change
 

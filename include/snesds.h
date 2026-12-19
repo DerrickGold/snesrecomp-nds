@@ -75,6 +75,8 @@ typedef struct SnesDsGame {
     // Required for a Super FX cartridge. Attached before boot().
     const SnesDsGsu *gsu;
 #endif
+    // Optional bottom-screen menu with SNESDS_TOUCH_MENU=1 (include/touch_menu.h).
+    const struct SnesDsMenu *menu;
 } SnesDsGame;
 
 // Resolve the flashcart's argv[0] to a drive-qualified .nds path.

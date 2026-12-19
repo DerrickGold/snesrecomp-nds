@@ -200,3 +200,30 @@ static inline bool Mode2Window(unsigned flags, unsigned op, uint32_t bounds,
     }
     return true;
 }
+
+// A tile of a 256-colour layer holds its palette, so a tile that the map draws in
+// several palettes needs a copy for each of the others. The copies take tile
+// numbers that the map does not use.
+enum { kTileCopies = 255 };
+typedef struct {
+    struct { uint16_t number; uint8_t palette, next; } copy[kTileCopies];
+    uint8_t first[1024];  // 1 + the first copy of each tile, 0 = none
+    unsigned count, number;
+} TileCopies;
+
+// The tile number for `tile` in `palette`, -1 if no number is free. `used`: the map's
+// own tiles. *added tells a new copy, which the caller draws. Start with zeros.
+static inline int TileCopy(TileCopies *c, const uint32_t used[32], unsigned tile, unsigned palette, bool *added)
+{
+    *added = false;
+    for (unsigned i = c->first[tile]; i; i = c->copy[i - 1].next)
+        if (c->copy[i - 1].palette == palette) return c->copy[i - 1].number;
+    while (c->number < 1024u && (used[c->number >> 5] >> (c->number & 31u) & 1u)) ++c->number;
+    if (c->number == 1024u || c->count == kTileCopies) return -1;
+    c->copy[c->count].number = (uint16_t)c->number;
+    c->copy[c->count].palette = (uint8_t)palette;
+    c->copy[c->count].next = c->first[tile];
+    c->first[tile] = (uint8_t)++c->count;
+    *added = true;
+    return (int)c->number++;
+}

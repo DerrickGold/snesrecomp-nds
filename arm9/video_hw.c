@@ -225,6 +225,22 @@ SnesDsVideoHwStats g_snesds_video_hw_stats;
 #ifndef SNESDS_3D_TEXTURES
 #define SNESDS_3D_TEXTURES 0
 #endif
+// -DSNESDS_3D_REFRESH=1: the game draws the 3D layer again at every VBlank from a hook
+// (SnesDs_VideoHwSet3dRefresh), for pictures between the frames it publishes.
+#ifndef SNESDS_3D_REFRESH
+#define SNESDS_3D_REFRESH 0
+#endif
+#if SNESDS_3D_REFRESH && (!SNESDS_3D_LAYER || !SNESDS_VIDEO_MODE2_TILT || SNESDS_OBJ_TABLES > 1)
+#error SNESDS_3D_REFRESH needs SNESDS_3D_LAYER and SNESDS_VIDEO_MODE2_TILT, and one OAM table
+#endif
+#if SNESDS_3D_REFRESH
+#include "video_glide.h"
+static void (*s_3d_refresh)(bool scene);
+#endif
+// -DSNESDS_VIDEO_TILT_COPIES=1: a tilted background may draw a tile in several palettes.
+#ifndef SNESDS_VIDEO_TILT_COPIES
+#define SNESDS_VIDEO_TILT_COPIES SNESDS_3D_REFRESH
+#endif
 #if SNESDS_3D_TEXTURES && !SNESDS_3D_LAYER
 #error SNESDS_3D_TEXTURES gives the game-owned 3D layer its banks: it needs SNESDS_3D_LAYER
 #endif
@@ -350,6 +366,9 @@ typedef struct {
     struct { Mode2Axis columns; int32_t seen; } tilt;
     Mode2Axis tilt_lines;  // its column on DS line 0, and the DS PB value
     bool use_tilt;
+#if SNESDS_3D_REFRESH
+    bool use_game3d;  // Captured with this frame, independent of the next one in preparation.
+#endif
 #endif
 } LineTables;
 
@@ -1102,6 +1121,23 @@ static const void *AffineSource(const LineTables *t)
 }
 #endif
 
+#if SNESDS_VIDEO_MODE2_TILT
+// The DS adds PB and PD after every line, from the origin it loads in VBlank.
+// A write during the picture counts from the line it lands on, so a late
+// restart skips the lines already shown.
+static inline void WriteTilt(int32_t x, int32_t y, int32_t shear, int32_t slope)
+{
+    const unsigned line = REG_VCOUNT;
+    const int32_t shown = line < kLines ? (int32_t)line : 0;
+    REG_BG3PA = 1 << 8;
+    REG_BG3PB = (int16_t)shear;
+    REG_BG3PC = (int16_t)slope;
+    REG_BG3PD = 1 << 8;
+    REG_BG3X = x + shown * shear;
+    REG_BG3Y = y + shown * 256;
+}
+#endif
+
 static bool HblankRestart(const LineTables *t, bool keep_raster)
 {
     if (keep_raster && !RasterPublishWindow(REG_VCOUNT)) return false;
@@ -1209,19 +1245,8 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
 #endif
     } else {
 #if SNESDS_VIDEO_MODE2_TILT
-        if (t->use_tilt) {
-            // The DS adds PB and PD after every line, from the origin it loads in VBlank.
-            // A write during the picture counts from the line it lands on, so a late
-            // restart skips the lines already shown.
-            const unsigned line = REG_VCOUNT;
-            const int32_t shown = line < kLines ? (int32_t)line : 0;
-            REG_BG3PA = 1 << 8;
-            REG_BG3PB = (int16_t)t->tilt_lines.step;
-            REG_BG3PC = (int16_t)t->tilt.columns.step;
-            REG_BG3PD = 1 << 8;
-            REG_BG3X = t->tilt_lines.origin + shown * t->tilt_lines.step;
-            REG_BG3Y = t->tilt.columns.origin + shown * 256;
-        }
+        if (t->use_tilt)
+            WriteTilt(t->tilt_lines.origin, t->tilt.columns.origin, t->tilt_lines.step, t->tilt.columns.step);
 #endif
         HblankStart(0, t->scroll[0], 4, &REG_BG0HOFS, !t->raster_scroll);
         if (t->use_raster_subtract)
@@ -1995,7 +2020,12 @@ static void ConvertTile4To8(uint32_t *dst, const uint16_t *vram, uint32_t w, uns
     }
 }
 
-// False if the map draws one tile in two palettes: the tile holds its palette.
+#if SNESDS_VIDEO_TILT_COPIES
+static TileCopies s_tilt_copies;
+#endif
+
+// False if the map draws one tile in two palettes, since the tile holds its palette, and
+// there is no room for a copy.
 static bool StageTilt(const MapGeom *g, uint32_t base)
 {
     const uint16_t *vram = g_snes->ppu->vram;
@@ -2006,15 +2036,44 @@ static bool StageTilt(const MapGeom *g, uint32_t base)
     s_bg_win[2].bpp = 0;
     if (s_bg_win[0].bpp == 8) s_bg_win[0].bpp = 0;
     memset(s_tilt.tiles, 0, sizeof s_tilt.tiles);
+#if SNESDS_VIDEO_TILT_COPIES
+    memset(&s_tilt_copies, 0, sizeof s_tilt_copies);
+    // The copies take what the map leaves free, so collect its tiles first.
+    for (unsigned k = 0; k < 4; ++k) {
+        if (k & ~(unsigned)g->size) continue;
+        const unsigned screen = (k & 1u ? 1024u : 0) + (k & 2u ? (g->size & 1 ? 2048u : 1024u) : 0);
+        for (unsigned i = 0; i < 1024; ++i) {
+            const unsigned n = vram[(g->map_word + screen + i) & 0x7fffu] & 0x3ffu;
+            s_tilt.tiles[n >> 5] |= 1u << (n & 31u);
+        }
+    }
+    uint32_t staged[32];
+    memcpy(staged, s_tilt.tiles, sizeof staged);
+#else
+    const uint32_t *const staged = s_tilt.tiles;
+#endif
     uint16_t *map = s_map_stage[3];
     for (unsigned y = 0; y < 64; ++y) {
         const unsigned bottom = (g->size & 2) && (y & 32u) ? (g->size & 1 ? 2048u : 1024u) : 0;
         for (unsigned x = 0; x < 64; ++x) {
             const unsigned right = (g->size & 1) && (x & 32u) ? 1024u : 0;
             const uint16_t e = vram[(g->map_word + bottom + right + (y & 31u) * 32u + (x & 31u)) & 0x7fffu];
-            const unsigned n = e & 0x3ffu, p = e >> 10 & 7u;
-            if (palette[n] != p) {
-                if (palette[n] != 0xff) return false;
+            const unsigned p = e >> 10 & 7u;
+            unsigned n = e & 0x3ffu;
+            if (palette[n] != p && palette[n] != 0xff) {
+#if SNESDS_VIDEO_TILT_COPIES
+                bool added;
+                const int copy = TileCopy(&s_tilt_copies, s_tilt.tiles, n, p, &added);
+                if (copy < 0) return false;
+                if (added) {
+                    staged[copy >> 5] |= 1u << (copy & 31);
+                    ConvertTile4To8(s_bg3_tile_stage + copy * 16, vram, base + n * 16, p);
+                }
+                n = (unsigned)copy;
+#else
+                return false;
+#endif
+            } else if (palette[n] != p) {
                 palette[n] = (uint8_t)p;
                 s_tilt.tiles[n >> 5] |= 1u << (n & 31u);
                 ConvertTile4To8(s_bg3_tile_stage + n * 16, vram, base + n * 16, p);
@@ -2024,7 +2083,7 @@ static bool StageTilt(const MapGeom *g, uint32_t base)
     }
     s_bg3_upload.count = s_map_upload[3].count = 0;
     for (unsigned group = 0; group < 32; ++group)
-        MarkMask(&s_bg3_upload, s_tilt.tiles[group], group * 512u, 16);
+        MarkMask(&s_bg3_upload, staged[group], group * 512u, 16);
     MarkWords(&s_map_upload[3], 0, sizeof s_map_stage[3] / 4);
     s_tilt.geom = *g;
     s_tilt.base = base;
@@ -2061,7 +2120,12 @@ static bool PrepareTilt(LineTables *t, const FrameRegs *r, const MapGeom *g, boo
     const uint32_t base = PPU_bgTileAdr(r, 1);
     const uint32_t key = g->map_word | (uint32_t)g->size << 15 | (base >> 12) << 17 | 1u << 31;
     if (s_map_key[3] != kTiltMapKey || s_tilt.key != key) {
-        if (!t->tilt.columns.step) return false;  // level: the text layer is as good
+        // A registered hook can move a level background between publications too.
+        if (!t->tilt.columns.step
+#if SNESDS_3D_REFRESH
+            && !(s_3d_refresh && t->use_game3d)
+#endif
+        ) return false;
         if (s_tilt.rejected == key && !MapDirty(g)) return false;
     }
     const int lines = TiltLines(t);
@@ -2619,8 +2683,7 @@ void SnesDs_VideoHwInit(int crop_top)
 
 #if SNESDS_3D_LAYER
 static int8_t s_3d_layer = -1;  // BG1 half whose DS priority the 3D layer takes, -1 = off
-static bool s_3d_swap_queued;    // a 3D buffer swap waits for the next published frame
-static uint32_t s_3d_swap_mode;  // its glFlush argument
+#include "video_refresh.inc"
 
 void SnesDs_VideoHwSet3dLayer(int bg1_half)
 {
@@ -2630,18 +2693,6 @@ void SnesDs_VideoHwSet3dLayer(int bg1_half)
 #endif
 }
 
-void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode)
-{
-    s_3d_swap_mode = flush_mode;
-    s_3d_swap_queued = true;
-}
-
-void SnesDs_VideoHwIssue3dSwap(void)
-{
-    if (!s_3d_swap_queued) return;
-    s_3d_swap_queued = false;
-    glFlush(s_3d_swap_mode);
-}
 // The 3D layer at BG1's low half: that half's tiles stay visible in front of it.
 #define KEEP_BG1_LOW(regs) (s_3d_layer == 0 && (PPU_mode(regs) == 1 || PPU_mode(regs) == 2))
 #else
@@ -4028,6 +4079,9 @@ void SnesDs_VideoHwPrepare(void)
     // low half when AssignLayering placed one, else the requested half's DS level, or
     // the other half's when the requested one has no tiles this frame.
     const int half3d = s_3d_layer >= 0 && !gpu && !m7 ? s_3d_layer : -1;
+#if SNESDS_3D_REFRESH
+    t->use_game3d = half3d >= 0;
+#endif
     uint32_t fourth_scroll = DISPLAY_BG3_ACTIVE;  // set if DS BG3's own scroll may change by line
     if (half3d >= 0) {
         // BG1's low half keeps BG1's scroll on its own DS background. The 3D output
@@ -4976,6 +5030,9 @@ static void VblankHandler(void)
     // First: these few words must land before the 3D engine starts at line 215.
     Apply3dUploads();
 #endif
+#if SNESDS_3D_REFRESH
+    bool published = false;
+#endif
     const unsigned enter = REG_VCOUNT;
     const bool keep_raster = (s_front && s_front->use_affine) ||
                              (s_pending && s_tables[s_back].use_affine);
@@ -5024,6 +5081,9 @@ static void VblankHandler(void)
             if (REG_VCOUNT < kLines) ++g_snesds_vblank_overruns;
 #endif
             s_pending = false;
+#if SNESDS_3D_REFRESH
+            published = true;
+#endif
             g_snesds_video_hw_stats.commits++;
 #if SNESDS_HW_TRACE
 #if SNESDS_VIDEO_SPARSE_UPDATES
@@ -5052,6 +5112,9 @@ static void VblankHandler(void)
 #if SNESDS_HW_TRACE
     if (s_pending) flags |= SNESDS_TRACE_VIDEO_DEFERRED;
     TraceVblank(g_snesds_vblanks, enter, dma_before, flags, mode7_bytes);
+#endif
+#if SNESDS_3D_REFRESH
+    Refresh3d(published);
 #endif
 }
 

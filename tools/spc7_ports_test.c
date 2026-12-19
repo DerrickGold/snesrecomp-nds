@@ -2,6 +2,7 @@
 // thread. ARM7 runs only on a blocking wait or an explicit pump by the test.
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <nds.h>
@@ -28,7 +29,9 @@ void Dsp7_SamplesChanged(void) {}
 
 static uint16_t ipc;
 #define REG_IPC_SYNC ipc
-#define DC_FlushRange(p, n) ((void)0)
+static const void *flushed;
+static size_t flush_size;
+#define DC_FlushRange(p, n) ((void)(flushed = (const void *)(p), flush_size = (n)))
 #define DC_InvalidateRange(p, n) ((void)0)
 #define vramSetBankC(bank) ((void)0)
 #define vramSetBankD(bank) ((void)0)
@@ -446,9 +449,50 @@ static void CheckRandom(void)
 }
 #endif
 
+static void CheckVolume(void)
+{
+    _Static_assert(offsetof(SnesDsShared, volume_cut) == 16, "ARM9 volume offset");
+    _Static_assert(offsetof(SnesDsShared, ring_read) == 32, "ARM7 owns the second line");
+    SnesDsShared *sh = Sh();
+    assert(SnesDs_Volume() == kSnesDsVolumeMost);
+    sh->volume_cut = 66;
+    SnesDs_SetVolume(5);
+    assert(!flushed && sh->volume_cut == 66);
+#if SNESDS_DSP_MIX_GUARD
+    uint8_t gain = 99;
+    assert(!SnesDs_ReadMixerGain(sh, &gain) && gain == 99);
+#endif
+    SnesDs_Apu7Init(true);
+    assert(sh->magic == SNESDS_SHARED_MAGIC);
+    sh->ring_write = 10;
+    sh->ring_read = 9;
+    flushed = NULL;
+#if SNESDS_DSP_MIX_GUARD
+    assert(SnesDs_Volume() == 5 && sh->volume_cut == 95);
+    assert(SnesDs_ReadMixerGain(sh, &gain) && gain == 32);
+    static const uint8_t gains[] = {0, 1, 5, 11, 20, 32, 46, 62, 81, 103, 127};
+    for (int step = -1; step <= kSnesDsVolumeMost + 1; ++step) {
+        const int expected = step < 0 ? 0 : step > kSnesDsVolumeMost ? kSnesDsVolumeMost : step;
+        SnesDs_SetVolume(step);
+        assert(SnesDs_Volume() == expected);
+        assert(SnesDs_ReadMixerGain(sh, &gain) && gain == gains[expected]);
+        assert(flushed == sh && flush_size == 32);
+        flushed = NULL;
+    }
+    sh->volume_cut = UINT32_MAX;
+    assert(SnesDs_ReadMixerGain(sh, &gain) && gain == 0);
+#else
+    SnesDs_SetVolume(0);
+    assert(!flushed && SnesDs_Volume() == kSnesDsVolumeMost && !sh->volume_cut);
+#endif
+    assert(sh->ring_write == 10 && sh->ring_read == 9);
+}
+
 int main(void)
 {
+    CheckVolume();
     SnesDs_Apu7Init(true);
+    assert(!Sh()->volume_cut);
     SnesDs_Apu7SetLivePorts();
 #if SNESDS_EARLY_ECHO_MASK & 8
     CheckUnwritten();

@@ -12,6 +12,10 @@
 #define SNESDS_VIDEO_DUAL_SCREEN 0
 #endif
 
+#if SNESDS_3D_REFRESH && (SNESDS_VIDEO_SW || SNESDS_VIDEO_DUAL_SCREEN)
+#error SNESDS_3D_REFRESH requires the single-screen hardware renderer
+#endif
+
 #if SNESRECOMP_PPU_HARDWARE_ONLY && (SNESDS_VIDEO_SW || SNESDS_VIDEO_DUAL_SCREEN || defined(SNESDS_RASTER_COMPOSITE))
 #error The hardware-only PPU profile requires the hardware tile renderer
 #endif
@@ -29,7 +33,8 @@ typedef struct {
 #endif
 #if SNESDS_VIDEO_MODE2_TILT
     // Frames with BG2 on the affine layer, times its graphics were staged, and
-    // tilts shown level because a tile is drawn in two palettes.
+    // tilts shown level because a tile is drawn in two palettes (without room for a
+    // copy of it, with -DSNESDS_VIDEO_TILT_COPIES=1).
     uint32_t tilt_frames, tilt_stages, tilt_rejects;
 #endif
 } SnesDsVideoHwStats;
@@ -48,6 +53,16 @@ void SnesDs_VideoHwSet3dLayer(int bg1_half);
 // still queued swap at once (before sending the next scene's geometry) with Issue.
 void SnesDs_VideoHwQueue3dSwap(uint32_t flush_mode);
 void SnesDs_VideoHwIssue3dSwap(void);
+// With -DSNESDS_3D_REFRESH=1 as well: the hook runs at the end of every VBlank interrupt and
+// may draw a 3D picture and glFlush it, which shows with the next VBlank. scene: this VBlank
+// published the frame that a queued swap (above, which then only marks the frame) was waiting
+// for. Draw nowhere else. Glide, called from the hook, says how far that picture is between
+// the scene before (0) and the new one (4096). The tilted background and sprites that move by
+// small steps take the same part of their way, at the same VBlank as the picture.
+// Pass NULL to remove the hook. Without it, queued swaps use ordinary glFlush.
+// A hook that omits Glide for a refresh releases its previous offsets.
+void SnesDs_VideoHwSet3dRefresh(void (*hook)(bool scene));
+void SnesDs_VideoHwGlide(int part);
 // With -DSNESDS_3D_TEXTURES=1 as well: bank D is 3D texture slot 0 (128 KiB, texture
 // offset 0 = 0x0000 in TEXIMAGE_PARAM units of 8 bytes) and bank G texture palette slot 0
 // (16 KiB, PLTT_BASE units of 16 bytes for 4/16-colour textures). The ARM7 sample cache

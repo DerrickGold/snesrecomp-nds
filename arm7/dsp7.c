@@ -92,7 +92,7 @@ static bool s_playing, s_starved;
 // For ports that give the DSP exclusive ownership of the DS master gain.
 // This is the level established by enableSound(). SNES mute and fades
 // are applied separately to the individual channels.
-enum { kMixerGain = 127 };
+static uint8_t s_mixer_gain = kSnesDsMixerGain;
 static uint8_t s_gain_repairs;
 #else
 static uint8_t s_master_volume;
@@ -140,7 +140,7 @@ ARM7_COLD void Dsp7_Reset(void)
     s_ev_head = s_ev_tail = 0;
     s_playing = false;
 #if SNESDS_DSP_MIX_GUARD
-    REG_MASTER_VOLUME = kMixerGain;
+    REG_MASTER_VOLUME = s_mixer_gain;
 #else
     if (s_starved) REG_MASTER_VOLUME = s_master_volume;
 #endif
@@ -569,6 +569,16 @@ VOICE_CODE static void Volume(unsigned v, Voice7 *vo)
 // gain if audible voices are running and neither mixer requested silence.
 ARM7_COLD void Dsp7_CheckMixer(void)
 {
+    SnesDsShared *sh = (SnesDsShared *)SNESDS_SHARED_ARM7;
+    uint8_t wanted;
+    if (!SnesDs_ReadMixerGain(sh, &wanted)) return;
+    if (wanted != s_mixer_gain) {
+        const uint16_t ime = REG_IME;  // the tick IRQ mutes a starved mixer
+        REG_IME = 0;
+        s_mixer_gain = wanted;
+        if (!s_starved) REG_MASTER_VOLUME = wanted;
+        REG_IME = ime;
+    }
     const unsigned control = REG_SOUNDCNT;
     unsigned gain = control & 127u, count = 0, peak = 0;
     for (unsigned v = 0; v < 8; ++v) {
@@ -579,12 +589,12 @@ ARM7_COLD void Dsp7_CheckMixer(void)
         ++count;
         if (level > peak) peak = level;
     }
-    if (count && !gain && (control & SOUNDCNT_ENABLE) && !s_starved && !(s_reg[0x6c] & 0xc0u)) {
-        REG_MASTER_VOLUME = kMixerGain;
+    if (count && !gain && s_mixer_gain && (control & SOUNDCNT_ENABLE) && !s_starved && !(s_reg[0x6c] & 0xc0u)) {
+        REG_MASTER_VOLUME = s_mixer_gain;
         gain = REG_MASTER_VOLUME & 127u;
         if (s_gain_repairs < 255) ++s_gain_repairs;
     }
-    ((SnesDsShared *)SNESDS_SHARED_ARM7)->mixer_status =
+    sh->mixer_status =
         gain | (count << 8) | (peak << 16) | ((uint32_t)s_gain_repairs << 24);
 }
 #endif
@@ -714,7 +724,7 @@ static void Tick(void)
     }
     if (s_starved) {
 #if SNESDS_DSP_MIX_GUARD
-        REG_MASTER_VOLUME = kMixerGain;
+        REG_MASTER_VOLUME = s_mixer_gain;
 #else
         REG_MASTER_VOLUME = s_master_volume;
 #endif

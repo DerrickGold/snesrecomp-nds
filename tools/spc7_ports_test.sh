@@ -6,11 +6,12 @@ SNESDS_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p build
 dir=$(mktemp -d "$PWD/build/spc7-ports.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
-for mode in strict relaxed echo; do
+for mode in strict relaxed echo mixer; do
     case $mode in
         strict) flags= ;;
         relaxed) flags=-DSNESDS_RELAXED_PORTS=1 ;;
         echo) flags="-DSNESDS_RELAXED_PORTS=1 -DSNESDS_EARLY_ECHO_MASK=8" ;;
+        mixer) flags=-DSNESDS_DSP_MIX_GUARD=1 ;;
     esac
     ${CC:-cc} -O2 -std=gnu11 -Wall -Wextra -Wno-unused-function -Wno-sign-compare ${CFLAGS:-} -UNDEBUG \
         -DSNESRECOMP_PLATFORM_HOOKS=1 -DSNESDS_BATCH_APU_POLLS=1 $flags \

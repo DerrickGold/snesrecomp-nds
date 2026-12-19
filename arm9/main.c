@@ -40,6 +40,7 @@ uint64_t g_spc_pc_histogram[0x10000];
 #include "video.h"
 #include "profile.h"
 #include "stats.h"
+#include "touch_menu.h"
 #include "hw_trace.h"
 #include "m7_capture.h"
 #if SNESDS_HW_TRACE
@@ -169,6 +170,7 @@ __attribute__((noreturn)) static void SnesDs_Halt(u32 code, void *caller)
 {
     g_snesds_debug.exit_code = code;
     g_snesds_debug.exit_caller = (u32)caller;
+    SnesDs_MenuClose();  // the message is on the console
     fflush(stdout);
     fflush(stderr);
     printf("\nexit(%ld) from %p\n", (long)code, caller);
@@ -301,6 +303,7 @@ static uint32_t SnesDs_ReadPad(const SnesDsGame *game)
 {
     scanKeys();
     uint32_t k = keysHeld();
+    SnesDs_MenuFrame();
 #if SNESDS_M7_CAPTURE
     k = SnesDs_M7Keys(k, game->launch_path);
 #endif
@@ -344,7 +347,9 @@ int SnesDs_Run(const SnesDsGame *game)
     // The text console uses VRAM H: stock-RAM builds give banks C and D to the ARM7.
     videoSetModeSub(MODE_0_2D);
     vramSetBankH(VRAM_H_SUB_BG);
-    PrintConsole *console = consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, 15, 0, false, true);
+    // The touch menu takes the room above the console's font and map.
+    PrintConsole *console = consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, SNESDS_TOUCH_MENU ? 4 : 15, 0,
+                                        false, true);
     SnesDs_Apu7Init(game->spc_live_ports);  // before the runtime resets the APU: the ARM7 replays from here
     defaultExceptionHandler();  // red register dump on data/prefetch aborts
 #if SNESDS_VIDEO_SW
@@ -469,6 +474,7 @@ int SnesDs_Run(const SnesDsGame *game)
     g_snes->apu->diagnosticCountersEnabled = true;
 #endif
 
+    SnesDs_MenuOpen(game->menu);
     while (1)
     {
 #if SNESDS_VIDEO_SW

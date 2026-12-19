@@ -8,6 +8,7 @@
 #define SNESDS_VIDEO_MODE3 1
 #include "../arm9/video_updates.h"
 #include "../arm9/video_mode2.h"
+#include "../arm9/video_glide.h"
 #include "../arm9/video_m7_fill.h"
 
 static uint32_t seed = 0x42;
@@ -699,6 +700,149 @@ static void CheckLayerStart(void)
     }
 }
 
+// Moves between two published frames (SNESDS_3D_REFRESH).
+static void CheckTileCopies(void)
+{
+    static TileCopies c;
+    uint32_t used[32] = {0x0000000fu, 0, 1};  // tiles 0 to 3 and 64
+    bool added;
+    assert(TileCopy(&c, used, 2, 5, &added) == 4 && added);
+    assert(TileCopy(&c, used, 2, 6, &added) == 5 && added);
+    assert(TileCopy(&c, used, 64, 5, &added) == 6 && added);
+    assert(TileCopy(&c, used, 2, 5, &added) == 4 && !added);
+    assert(TileCopy(&c, used, 2, 6, &added) == 5 && !added);
+    assert(TileCopy(&c, used, 64, 5, &added) == 6 && !added);
+    // No copy on a tile of the map, and an end when the copies run out.
+    unsigned n = 3;
+    int last = 6;
+    for (unsigned tile = 0; tile < 1024; ++tile) {
+        const int got = TileCopy(&c, used, tile, 7, &added);
+        if (got < 0) continue;
+        assert(added && got > last && !(used[got >> 5] >> (got & 31) & 1u));
+        last = got;
+        ++n;
+    }
+    assert(n == kTileCopies && c.count == kTileCopies);
+    // A map that uses every tile leaves no number.
+    memset(&c, 0, sizeof c);
+    memset(used, 0xff, sizeof used);
+    assert(TileCopy(&c, used, 2, 5, &added) == -1 && !added);
+}
+
+static void CheckGlide(void)
+{
+    GlideBackground g = {.on = false};
+    GlidePlace p = {300 * 256, 20 * 256, 3, -5};
+    GlideArrive(&g, p, true);
+    assert(g.on && g.shown.x == p.x && g.shown.slope == p.slope);
+    for (unsigned n = 0; n < 20000; ++n) {
+        const bool scene = sample() % 8 != 0;
+        const GlidePlace was = g.to, shown = g.shown;
+        const int32_t dx = (int32_t)(sample() % 16001) - 8000, dy = (int32_t)(sample() % 16001) - 8000;
+        // The game's scroll wraps at 512 pixels.
+        p.x = (p.x + dx) & (kGlideWrap - 1);
+        p.y = (p.y + dy) & (kGlideWrap - 1);
+        p.shear = (int32_t)(sample() % 101) - 50;
+        GlideArrive(&g, p, scene);
+        assert(g.shown.x == shown.x && g.shown.y == shown.y);  // moves only with the 3D picture
+        assert(g.to.x == ((was.x + dx) & (kGlideWrap - 1)) && g.to.y == ((was.y + dy) & (kGlideWrap - 1)));
+        assert(g.to.x == p.x && g.to.y == p.y);
+        GlideShow(&g, 0);
+        if (scene) assert(g.shown.x == shown.x && g.shown.y == shown.y && g.shown.shear == shown.shear);
+        GlideShow(&g, kGlideWhole);
+        assert(g.shown.x == g.to.x && g.shown.y == g.to.y && g.shown.shear == p.shear);
+        GlideShow(&g, (int32_t)(sample() % (kGlideWhole + 1)));
+    }
+    // Another place: at once, and not from where it was.
+    p.x = (p.x + 100 * 256) & (kGlideWrap - 1);
+    GlideArrive(&g, p, true);
+    GlideShow(&g, 1);
+    assert(!((g.shown.x - p.x) & (kGlideWrap - 1)));
+
+    // Both directions cross the map seam on the shortest path.
+    g = (GlideBackground){0};
+    GlideArrive(&g, (GlidePlace){.x = 511 * 256, .y = 256}, true);
+    GlideArrive(&g, (GlidePlace){.x = 256, .y = 511 * 256}, true);
+    GlideShow(&g, kGlideWhole / 2);
+    assert(!g.shown.x && !g.shown.y);
+    // Repeated half-map cuts used to accumulate beyond a signed 32-bit origin.
+    g = (GlideBackground){0};
+    for (unsigned n = 0; n < 33000; ++n) {
+        const int32_t origin = n & 1 ? kGlideWrap / 2 : 0;
+        GlideArrive(&g, (GlidePlace){.x = origin}, true);
+        GlideShow(&g, kGlideWhole / 2);
+        assert(g.to.x == origin && g.shown.x == origin);
+    }
+
+    static GlideObj o;
+    uint16_t oam[128 * 4];
+    for (unsigned i = 0; i < 128; ++i) {
+        oam[i * 4] = kGlideDisabled;
+        oam[i * 4 + 1] = oam[i * 4 + 2] = oam[i * 4 + 3] = 0;
+    }
+    int x = 100, y = 80;
+    oam[12] = (uint16_t)y;
+    oam[13] = (uint16_t)(0x4000 | x);
+    oam[14] = 0x20e1;
+    GlideObjArrive(&o, oam, true);
+    assert(!o.count);
+    for (unsigned n = 0; n < 20000; ++n) {
+        const bool scene = sample() % 8 != 0;
+        const int wx = x, wy = y, sx = o.count ? o.sprite[0].shown[0] : x, sy = o.count ? o.sprite[0].shown[1] : y;
+        x += (int)(sample() % 33) - 16;
+        y += (int)(sample() % 33) - 16;
+        if (x < -40 || x > 250) x = wx;
+        if (y < -40 || y > 180) y = wy;
+        oam[12] = (uint16_t)(y & 0xff);
+        oam[13] = (uint16_t)(0x4000 | (x & 0x1ff));
+        GlideObjArrive(&o, oam, scene);
+        if (x == wx && y == wy && sx == x && sy == y) {
+            assert(!o.count);
+            continue;
+        }
+        assert(o.count == 1 && o.sprite[0].index == 3 && o.sprite[0].attr1 == 0x4000);
+        assert(o.sprite[0].shown[0] == sx && o.sprite[0].shown[1] == sy);
+        GlideObjShow(&o, 0);
+        if (scene) assert(o.sprite[0].shown[0] == sx && o.sprite[0].shown[1] == sy);
+        GlideObjShow(&o, kGlideWhole);
+        assert(o.sprite[0].shown[0] == x && o.sprite[0].shown[1] == y);
+        GlideObjShow(&o, (int32_t)(sample() % (kGlideWhole + 1)));
+    }
+    oam[14] = 0x20e2;  // other graphics: no move
+    oam[13] = (uint16_t)(0x4000 | ((x + 1) & 0x1ff));
+    GlideObjArrive(&o, oam, true);
+    assert(!o.count);
+
+    // Keep unfinished moves on repeated publications, then free all slots.
+    memset(&o, 0, sizeof o);
+    memset(oam, 0, sizeof oam);
+    GlideObjArrive(&o, oam, true);
+    for (unsigned i = 0; i < kGlideSprites; ++i) oam[i * 4] = 10;
+    GlideObjArrive(&o, oam, true);
+    assert(o.count == kGlideSprites);
+    GlideObjShow(&o, kGlideWhole / 2);
+    GlideObjArrive(&o, oam, false);
+    assert(o.count == kGlideSprites && o.sprite[kGlideSprites - 1].shown[1] == 5);
+    GlideObjShow(&o, kGlideWhole);
+    const unsigned base = kGlideSprites * 4;
+    oam[base + 1] = 12;
+    GlideObjArrive(&o, oam, true);
+    assert(o.count == 1 && o.sprite[0].index == kGlideSprites);
+
+    // Restore positions from the last publication on exit, or the new
+    // publication on replacement. Leave graphics and affine words alone.
+    uint16_t live[128 * 4] = {0};
+    live[base + 2] = 0x1234;
+    live[base + 3] = 0x5678;
+    oam[base] = kGlideDisabled;
+    oam[base + 1] = 0x4004;
+    GlideObjRestore(&o, live, NULL);
+    assert(live[base] == 0 && live[base + 1] == 12);
+    GlideObjRestore(&o, live, oam);
+    assert(live[base] == kGlideDisabled && live[base + 1] == 0x4004);
+    assert(live[base + 2] == 0x1234 && live[base + 3] == 0x5678);
+}
+
 int main(void)
 {
     // Two frames and the wrap guard, with any combination of controls.
@@ -722,7 +866,9 @@ int main(void)
     CheckTextPages();
     CheckInactivePage();
     CheckMode2();
+    CheckTileCopies();
+    CheckGlide();
     CheckLayerStart();
-    puts("PASS  text page ownership, 4096 planar tiles, Mode 2 offsets and windows, palette and sprite updates, map spans, 12288 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions, 4096 text page transitions, 6144 tiled and 1024 affine scroll tables, 20000 layer start tables");
+    puts("PASS  text page ownership, 4096 planar tiles, Mode 2 offsets and windows, palette and sprite updates, map spans, 12288 tile masks, 400 Mode 7 frames, 6.4M exterior samples, 65539 affine step pairs, RAM priority transitions, 4096 text page transitions, 6144 tiled and 1024 affine scroll tables, 20000 layer start tables, 20000 steps of a gliding background and sprites");
     return 0;
 }

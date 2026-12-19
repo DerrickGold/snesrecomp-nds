@@ -125,6 +125,13 @@ static const uint8_t kPanelRows[] = {0,
 #endif
     7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
 static unsigned s_panel_row = sizeof kPanelRows;
+static bool s_hidden;
+
+void SnesDs_StatsShow(bool shown)
+{
+    s_hidden = !shown;
+    s_panel_row = shown && s.drawn ? 0 : sizeof kPanelRows;
+}
 
 static void DrawNextRow(void)
 {
@@ -328,8 +335,16 @@ void SnesDs_StatsFrame(u32 busy_ticks)
     if (s_panel_row == sizeof kPanelRows) {
         if (s.drawn && now - s.clock < kRedrawTicks) return;
         SamplePanel(now);
+        if (s_hidden) s_panel_row = sizeof kPanelRows;
     }
-    DrawNextRow();
+    if (!s_hidden) DrawNextRow();
+}
+
+void SnesDs_StatsFinish(void)
+{
+    if (!s_log) return;
+    if (!s.drawn) SamplePanel(SnesDs_Clock());
+    while (s_panel_row < sizeof kPanelRows) DrawNextRow();
 }
 
 #elif SNESDS_M7_CAPTURE

@@ -8,6 +8,7 @@
 
 #include "snesds_shared.h"
 #include "hw_trace.h"
+#include "touch_menu.h"
 #include "snes/apu.h"
 #include "snesrecomp/platform_hooks.h"
 #include "snesrecomp/spc_upload.h"
@@ -52,6 +53,30 @@ uint32_t g_snesds_apu7_proven_reads;   // subset: an echo of this very write, wi
 
 static SnesDsShared *Sh(void) { return (SnesDsShared *)SNESDS_SHARED_ARM9; }
 
+#if SNESDS_DSP_MIX_GUARD
+static uint8_t s_volume = kSnesDsVolumeMost;
+
+// A squared curve gives finer control at low volumes.
+static unsigned VolumeCut(void)
+{
+    const unsigned whole = kSnesDsVolumeMost * kSnesDsVolumeMost;
+    return kSnesDsMixerGain - (kSnesDsMixerGain * s_volume * s_volume + whole / 2u) / whole;
+}
+
+int SnesDs_Volume(void) { return s_volume; }
+void SnesDs_SetVolume(int step)
+{
+    s_volume = (uint8_t)(step < 0 ? 0 : step > kSnesDsVolumeMost ? kSnesDsVolumeMost : step);
+    if (!s_on) return;  // Publish the initial setting with the rest of the header.
+    SnesDsShared *sh = Sh();
+    sh->volume_cut = VolumeCut();
+    DC_FlushRange(sh, 32);
+}
+#else
+int SnesDs_Volume(void) { return kSnesDsVolumeMost; }
+void SnesDs_SetVolume(int step) { (void)step; }
+#endif
+
 void SnesDs_Apu7Init(bool live_ports)
 {
 #if SNESDS_ARM7_PCM_VRAM
@@ -69,6 +94,9 @@ void SnesDs_Apu7Init(bool live_ports)
     SnesDsShared *sh = Sh();
     memset(sh, 0, sizeof *sh);
     sh->spc_live_ports = live_ports;
+#if SNESDS_DSP_MIX_GUARD
+    sh->volume_cut = VolumeCut();
+#endif
     sh->magic = SNESDS_SHARED_MAGIC;
     DC_FlushRange(sh, sizeof *sh);
     s_on = true;
