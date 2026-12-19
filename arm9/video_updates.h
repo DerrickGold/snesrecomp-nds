@@ -440,6 +440,8 @@ static inline bool UseSpareTextPage(bool front_spare, bool available, bool valid
     return true;
 }
 
+#endif // SNESDS_VIDEO_SPARSE_UPDATES
+
 // The DS shows a background from the second line after its DISPCNT bit is set and sprites
 // from the next line, but hides them at once. SNES layers that start on a line (a raster
 // split, the end of forced blank) would lose their first rows. Set their bits that much
@@ -457,5 +459,3 @@ static inline void EnableLayersEarly(uint32_t *display, unsigned lines)
         before1 = display[k];
     }
 }
-
-#endif

@@ -296,18 +296,7 @@ static inline int DsLine(int row)
     return k >= 0 && k < kLines ? k : -1;
 }
 
-// The PPU registers that configure a whole frame, sampled on the first DS line. Field
-// names match struct Ppu so the PPU_* accessor macros work on it.
-typedef struct {
-    uint8_t inidisp, obsel, bgmode, m7sel, setini, mosaic;
-    uint8_t bgXsc[4];
-    uint16_t bgTileAdr;
-    uint8_t screenEnabled[2], screenWindowed[2];
-    uint8_t cgwsel, cgadsub;  // colour math (see SnesDs_Blend)
-    uint16_t fixedColor;
-    uint32_t window_h;  // DS window ranges for the SNES colour window
-    uint32_t layer_window_select, layer_window_bounds;
-} FrameRegs;
+#include "video_plane.h"
 
 // A line shows a layer converted from another line only at the same depth.
 static inline bool SameLayerDepth(int mode, const FrameRegs *src, int layer)
@@ -330,7 +319,7 @@ typedef struct {
     bool split_add;
 #endif
     uint32_t window_dma[kLines + 1]; // window coordinates, or fixed-colour palette entries 240–241
-    uint32_t bright[kLines + 1];     // MASTER_BRIGHT, when some lines of a visible frame are blanked
+    uint16_t bright[kRasterRows];    // MASTER_BRIGHT, including a repeat for a deferred VBlank
     int8_t bright_ch;                // the HBlank DMA channel that is free for it, or -1
     FrameRegs regs[kLines];          // per-line frame registers, resolved in Prepare
     uint8_t src[kLines];             // line whose regs/scroll line k repeats (k = its own)
@@ -1003,23 +992,7 @@ static bool SetAffineLineStep(LineTables *t)
 }
 #endif
 
-static void FlushRasterTable(void *table, size_t row_bytes, bool repeat_frame)
-{
-    uint8_t *rows = table;
-    const size_t frame_bytes = kLines * row_bytes;
-    if (repeat_frame) {
-        // HBlank 191 installs row 0 before the next frame begins. The
-        // remaining rows follow if the VBlank IRQ fails to restart DMA.
-        for (unsigned i = 1; i < SNESDS_MODE7_RASTER_COPIES; ++i)
-            memcpy(rows + i * frame_bytes, rows, frame_bytes);
-        const size_t total_bytes = SNESDS_MODE7_RASTER_COPIES * frame_bytes;
-        memcpy(rows + total_bytes, rows, row_bytes);
-        DC_FlushRange(rows, total_bytes + row_bytes);
-    } else {
-        memcpy(rows + frame_bytes, rows + frame_bytes - row_bytes, row_bytes);
-        DC_FlushRange(rows, frame_bytes + row_bytes);
-    }
-}
+#include "video_raster.inc"
 
 static void HblankStop(void)
 {
@@ -1262,8 +1235,7 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
     }
     HblankStart(2, t->bgcnt[0], 2, &REG_BG0CNT, !t->raster_bgcnt);
     HblankStart(3, &t->dispcnt[0], 1, &REG_DISPCNT, !t->raster_dispcnt);
-    if (t->bright_ch >= 0)
-        HblankStart(t->bright_ch, t->bright, 1, &REG_MASTER_BRIGHT, false);
+    StartBlankLines(t);
     return true;
 }
 
@@ -2210,21 +2182,7 @@ static int PrepareMode0(const FrameRegs *r, uint8_t bg[kM0Layers])
 // order, opening a new DS level whenever the next item would otherwise draw in front of
 // something already placed. Only present items count: a layer half with no visible tiles,
 // an OBJ priority no sprite uses.
-typedef struct {
-    uint8_t bg[3][2];   // DS priority per SNES layer, [layer][high]
-    uint8_t obj[4];     // DS priority per SNES OBJ priority
-    int8_t low_layer[2];  // SNES layers with low halves on DS BG2 and BG3, -1 = unused
-    int8_t layer3d;     // DS priority of a 3D layer placed in the order, -1 = none
-} Layering;
-
 static Layering s_layering;
-
-static int LowBg(const Layering *layers, int layer)
-{
-    if (layers->low_layer[0] == layer) return 2;
-    if (layers->low_layer[1] == layer) return 3;
-    return -1;
-}
 
 static Layering AssignLayering(bool mode2, bool bg3prio, const bool present[3][2], const bool obj_present[4],
                                bool allow_split, bool allow_two_splits, bool record_stats, bool keep_bg1_low)
@@ -3390,24 +3348,6 @@ static void PrepareMode3Subtract(const LineTables *t, const FrameRegs *r, const 
 }
 #endif
 
-// A fixed addend can act as the DS first target when all visible backgrounds and
-// the backdrop take the same additive math. The DS windows clip the constant plane.
-// In Mode 2 the plane takes a text background that the frame leaves free.
-static inline bool FixedWindowMode(const FrameRegs *r)
-{
-#if SNESDS_VIDEO_MODE2
-    if (PPU_mode(r) == 2) return r->fixedColor != 0;
-#endif
-    return PPU_mode(r) == 1;
-}
-
-static bool FixedWindowLine(const FrameRegs *r)
-{
-    const uint8_t bg = r->screenEnabled[0] & (PPU_mode(r) == 1 ? 7u : 3u);
-    return !PPU_forcedBlank(r) && FixedWindowMode(r) && r->window_h &&
-           (r->cgadsub & 0xe0u) == 0x20u && (r->cgadsub & bg) == bg;
-}
-
 typedef struct {
     int x, y, size;
 } ObjBounds;
@@ -3425,7 +3365,7 @@ static bool WindowHitsObj(const LineTables *t, int lines, ObjBounds obj)
 {
     for (int k = obj.y < 0 ? 0 : obj.y; k < lines && k < obj.y + obj.size; k++) {
         const FrameRegs *r = &t->regs[t->src[k]];
-        if (!FixedWindowLine(r)) continue;
+        if (!FixedWindowLine(r, false)) continue;
         for (uint32_t windows = r->window_h; windows; windows >>= 16) {
             const uint16_t range = (uint16_t)windows;
             if (!range) continue;
@@ -3477,89 +3417,18 @@ static bool PlaceWindowObj(const LineTables *t, int lines)
     return true;
 }
 
-#if SNESDS_VIDEO_MODE2
-// The plane goes between the sprites and every background, at DS priority 1. A Mode 2
-// frame with the 3D layer can use all four levels already, so pack its backgrounds into
-// levels 2 and 3: two of them can share a level if the one in front has the lower DS
-// number. Sprites in front of every background stay in front of the plane. One between
-// two backgrounds that now share a level moves in front of both while the effect lasts.
-static bool PlaceMode2Plane(const LineTables *t, Layering *L, const bool present[3][2], int lines)
-{
-    bool wanted = false;
-    for (int k = 0; k < lines && !wanted; k++)
-        wanted = t->src[k] == k && PPU_mode(&t->regs[k]) == 2 && FixedWindowLine(&t->regs[k]);
-    if (!wanted) return false;
-    struct { uint8_t level, ds; int8_t *layer3d; uint8_t *bg; } at[5];
-    int n = 0;
-    const bool slot3d = L->layer3d >= 0;
-    if (slot3d) {
-        at[n].level = (uint8_t)L->layer3d; at[n].ds = 0; at[n].layer3d = &L->layer3d; at[n++].bg = NULL;
-    }
-    for (int l = 0; l < 2; l++)
-        for (int high = 0; high < 2; high++) {
-            // The 3D picture hides BG1's high half on DS BG0.
-            if (!present[l][high] || (slot3d && l == 0 && high)) continue;
-            const int low = high ? -1 : LowBg(L, l);
-            at[n].level = L->bg[l][high]; at[n].ds = (uint8_t)(low >= 0 ? low : l);
-            at[n].layer3d = NULL; at[n++].bg = &L->bg[l][high];
-        }
-    for (int i = 1; i < n; i++)  // front to back
-        for (int j = i; j > 0 && at[j].level * 4 + at[j].ds < at[j - 1].level * 4 + at[j - 1].ds; j--) {
-            const __typeof__(at[0]) swap = at[j];
-            at[j] = at[j - 1];
-            at[j - 1] = swap;
-        }
-    uint8_t packed[5];
-    for (int i = 0, level = 2; i < n; i++) {
-        if (i && at[i].ds < at[i - 1].ds && ++level > 3) return false;
-        packed[i] = (uint8_t)level;
-    }
-    for (int p = 0; p < 4; p++) {
-        int behind = 0;  // the first background this sprite level covers
-        while (behind < n && at[behind].level < L->obj[p]) behind++;
-        if (behind) L->obj[p] = behind < n ? packed[behind] : 3;
-        else if (L->obj[p] > 1) L->obj[p] = 1;
-    }
-    for (int i = 0; i < n; i++) {
-        if (at[i].bg) *at[i].bg = packed[i];
-        else *at[i].layer3d = (int8_t)packed[i];
-    }
-    return true;
-}
-#endif
-
-static void PrepareFixedWindow(LineTables *t, int lines, int bg, bool placed)
+static void PrepareFixedWindow(LineTables *t, int lines, int bg, FixedPlane plan)
 {
     t->use_fixed_window = false;
     t->window_moves = false;
     t->window_obj_math = false;
-    if (bg < 0) return;
-    const FrameRegs *first = NULL;
-    bool moves = false, changes_colour = false;
-    for (int k = 0; k < lines; k++) {
-        if (t->src[k] != k) continue;
-        const FrameRegs *r = &t->regs[t->src[k]];
-        if (!FixedWindowLine(r)) continue;
-        if (!first) first = r;
-        if ((first->cgadsub ^ r->cgadsub) & 0x10u) return;
-        moves |= first->window_h != r->window_h;
-        changes_colour |= first->fixedColor != r->fixedColor;
-    }
+    const FrameRegs *first = plan.first;
     if (!first) return;
-    // Channel 1 can move the windows or update the palette during HBlank. A frame placed
-    // for the plane keeps its first colour: the game sets the next frame's effect on the
-    // last lines of this one.
-    if (moves && changes_colour && !placed) return;
-    for (int p = 0; p < 4 && !placed; p++)
-        if (s_layering.obj[p] > 1) return;
-    for (int l = 0; l < 3 && !placed; l++)
-        for (int p = 0; p < 2; p++)
-            if (s_layering.bg[l][p] > 1) return;
-    if (!placed && PPU_mode(first) == 2) return;
+    const bool placed = plan.mode2;
     const bool obj_math = !placed && (first->cgadsub & 0x10u) != 0;
     if (obj_math && !PlaceWindowObj(t, lines)) return;
     t->use_fixed_window = true;
-    t->window_moves = moves;
+    t->window_moves = plan.moves;
     t->window_obj_math = obj_math;
     t->window_bg = (uint8_t)bg;
     t->window_h = first->window_h;
@@ -3641,51 +3510,6 @@ static bool DecodeMainLayerWindow(const FrameRegs *r, const Layering *layers,
         out->right = (uint8_t)(r->layer_window_bounds >> (16 * window + 8));
     }
     return true;
-}
-
-// A DS line with no layers shows the backdrop colour; a blanked SNES line is black. When a
-// tiled frame has both visible and blanked lines, one DMA channel whose register group stays
-// constant darkens the blanked ones. With no channel free they keep the backdrop.
-static void PrepareBlankLines(LineTables *t)
-{
-    t->bright_ch = -1;
-    if (s_forced_blank || !t->changes || t->use_affine) return;
-    unsigned blank = 0;
-    for (int k = 0; k < kLines && !blank; k++)
-        blank = t->src[k] == k && PPU_forcedBlank(&t->regs[k]);
-    if (!blank) return;
-    // No layer shows on a blanked line, so its scroll and control words are free: repeat
-    // those of its neighbours, and find which groups still change.
-    int shown = 0;
-    while (shown < kLines && PPU_forcedBlank(&t->regs[t->src[shown]])) ++shown;
-    if (shown == kLines) return;
-    uint32_t scroll_change = 0, bgcnt_change = 0;
-    for (int k = 0; k < kLines; k++) {
-        const int from = !k ? shown : k - 1;
-        if (PPU_forcedBlank(&t->regs[t->src[k]])) {
-            if (t->raster_scroll || !k) memcpy(t->scroll[k], t->scroll[from], sizeof t->scroll[k]);
-            if (t->raster_bgcnt || !k) memcpy(t->bgcnt[k], t->bgcnt[from], sizeof t->bgcnt[k]);
-            continue;
-        }
-        if (t->src[k] != k) continue;  // repeats the line before it
-        for (int bg = 0; bg < 4; bg++)
-            if (t->raster_scroll && (t->dispcnt[k] & DISPLAY_BG0_ACTIVE << bg))
-                scroll_change |= t->scroll[k][bg] ^ t->scroll[0][bg];
-        if (t->raster_bgcnt)
-            bgcnt_change |= (t->bgcnt[k][0] ^ t->bgcnt[0][0]) | (t->bgcnt[k][1] ^ t->bgcnt[0][1]);
-    }
-    t->raster_scroll = scroll_change != 0;
-    t->raster_bgcnt = bgcnt_change != 0;
-    if (!t->raster_scroll) t->bright_ch = 0;
-    else if (!t->use_fixed_window && !t->use_layer_window && !t->use_raster_subtract) t->bright_ch = 1;
-    else if (!t->raster_bgcnt) t->bright_ch = 2;
-    else return;
-    const uint32_t dark = 2u << 14 | 16u;
-    const uint32_t normal = s_brightness < 0 ? 2u << 14 | (uint32_t)-s_brightness : (uint32_t)s_brightness;
-    for (int k = 0; k < kLines; k++)
-        t->bright[k] = t->src[k] != k ? t->bright[k - 1] : PPU_forcedBlank(&t->regs[k]) ? dark : normal;
-    t->bright[kLines] = t->bright[0];  // the last HBlank readies the next frame's first line
-    DC_FlushRange(t->bright, sizeof t->bright);
 }
 
 static void PrepareMainLayerWindow(LineTables *t, const Layering *layers, bool available)
@@ -4081,7 +3905,7 @@ void SnesDs_VideoHwPrepare(void)
         if (!mode2) subscreen_bg3 |= (r->screenEnabled[1] & 4u) != 0;
 #if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
         // BG1 may not borrow the plane's tile, from the first frame that shows the plane.
-        if (FixedWindowLine(r)) fixed_candidate = true;
+        if (FixedWindowLine(r, mode == 2)) fixed_candidate = true;
 #endif
         for (int l = 0; l < (mode2 ? 2 : 3); l++) {
             if (!(r->screenEnabled[0] & (1 << l))) continue;
@@ -4204,8 +4028,6 @@ void SnesDs_VideoHwPrepare(void)
     // low half when AssignLayering placed one, else the requested half's DS level, or
     // the other half's when the requested one has no tiles this frame.
     const int half3d = s_3d_layer >= 0 && !gpu && !m7 ? s_3d_layer : -1;
-    unsigned priority3d = half3d < 0 ? 0u : L->layer3d >= 0 ? (unsigned)L->layer3d
-        : L->bg[0][present[0][half3d] || !present[0][!half3d] ? half3d : !half3d];
     uint32_t fourth_scroll = DISPLAY_BG3_ACTIVE;  // set if DS BG3's own scroll may change by line
     if (half3d >= 0) {
         // BG1's low half keeps BG1's scroll on its own DS background. The 3D output
@@ -4269,15 +4091,6 @@ void SnesDs_VideoHwPrepare(void)
                               split < 0 && L->low_layer[0] != 1 && present[1][0] && !present[1][1]);
     // BG2's blending and windows follow it to DS BG3, as they do for a low half there.
     if (t->use_tilt) s_layering.low_layer[1] = 1;
-#endif
-    bool plane_placed = false;
-#if SNESDS_VIDEO_MODE2
-    plane_placed = modes_seen == 1u << 2 && PlaceMode2Plane(t, &s_layering, present, t->changes ? kLines : 1);
-#if SNESDS_3D_LAYER
-    if (plane_placed && half3d >= 0)
-        priority3d = L->layer3d >= 0 ? (unsigned)L->layer3d
-            : L->bg[0][present[0][half3d] || !present[0][!half3d] ? half3d : !half3d];
-#endif
 #endif
     uint16_t subtract = !m7 && !sub && !sub_bg2 && src[0] && src[1] && split != 2
         ? FindFixedSubtract(t) : 0;
@@ -4471,13 +4284,6 @@ void SnesDs_VideoHwPrepare(void)
         s_bldcnt = BLEND_FADE_WHITE | BLEND_SRC_BG3 | (m7_window->cgadsub & 0x20u ? BLEND_SRC_BACKDROP : 0);
     }
 #endif
-    memset(s_oam_changed, s_front ? 0 : 0xff, sizeof s_oam_changed);
-    PrepareObj(&s_obj_regs);
-#if SNESDS_OBJ_TABLES > 1
-    // A frame that swapped sprite tables part-way down is a split screen: the next one
-    // shows a band of each half, if the game gave the bands.
-    s_bands_next = s_obj_split && (s_split_top || s_split_lower);
-#endif
     int window_bg = -1;
     if (!m7 && !sub && !sub_bg2 && !subtract) {
         if (split < 0) window_bg = 3;
@@ -4485,9 +4291,30 @@ void SnesDs_VideoHwPrepare(void)
     }
 #if SNESDS_VIDEO_MODE2_TILT
     // A tilted BG2 is on DS BG3 and leaves its own text layer free.
-    if (t->use_tilt) window_bg = 1;
+    if (t->use_tilt) window_bg = L->low_layer[0] < 0 ? 2 : 1;
 #endif
-    PrepareFixedWindow(t, lines, window_bg, plane_placed);
+    // Decide the entire plan before sprite attributes use the new priorities.
+    const bool allow_mode2 = SNESDS_VIDEO_MODE2 && modes_seen == (1u << 2);
+    const FixedPlane plane = PlanFixedPlane(t->regs, t->src, lines, window_bg,
+        allow_mode2,
+#if SNESDS_3D_LAYER
+        half3d >= 0,
+#else
+        false,
+#endif
+        &s_layering, present);
+#if SNESDS_3D_LAYER
+    const unsigned priority3d = half3d < 0 ? 0u : L->layer3d >= 0 ? (unsigned)L->layer3d
+        : L->bg[0][present[0][half3d] || !present[0][!half3d] ? half3d : !half3d];
+#endif
+    memset(s_oam_changed, s_front ? 0 : 0xff, sizeof s_oam_changed);
+    PrepareObj(&s_obj_regs);
+#if SNESDS_OBJ_TABLES > 1
+    // A frame that swapped sprite tables part-way down is a split screen: the next one
+    // shows a band of each half, if the game gave the bands.
+    s_bands_next = s_obj_split && (s_split_top || s_split_lower);
+#endif
+    PrepareFixedWindow(t, lines, window_bg, plane);
     if (gpu) {
         s_bldcnt = BLEND_ALPHA | BLEND_SRC_BG2 | BLEND_DST_BG0;
         s_bldalpha = 0x1010;
@@ -4647,10 +4474,10 @@ void SnesDs_VideoHwPrepare(void)
             // Lower-priority sprites cannot come between the blend operands.
             cnt[1] = s_layer_cnt[1] | (cnt[0] & 3u);
         }
-        const bool window_on = t->use_fixed_window && FixedWindowLine(r);
+        const bool window_on = t->use_fixed_window && FixedWindowLine(r, plane.mode2);
         // Mode 2 keeps one control word for every line, so that only the window and
         // the layer enables need HBlank DMA.
-        const bool window_cnt = window_on || (t->use_fixed_window && mode == 2);
+        const bool window_cnt = window_on || (plane.mode2 && mode == 2);
         if (mode == 1 && (window_cnt || t->window_obj_math)) {
             for (int bg = 0; bg < 4; bg++) cnt[bg] += 2;
         }

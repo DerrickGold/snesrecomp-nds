@@ -389,7 +389,11 @@ does not need them compiles the renderer it had.
   priority moves in front of both, and sprites behind the plane take the
   colour too. If the window moves and the colour changes within one frame,
   the first colour is used for all of it. A frame without a free background,
-  or whose backgrounds cannot be packed, does not show the colour.
+  or whose backgrounds cannot be packed, keeps its original priorities.
+  Main-layer masks take precedence over this effect. Mixed Mode 1 and 2
+  frames retain the Mode 1 colour path. The renderer also declines the
+  Mode 2 plane if sprite math changes between affected lines or a 3D
+  replacement has no BG1 tile priorities to follow.
 - `-DSNESDS_VIDEO_MODE3=1` maps Mode 3. BG1's 8 bpp tiles convert into the
   existing 64 KiB BG3 staging buffer and show as a 256-colour text background
   at DS char base 7. BG2 keeps the 4 bpp path. A frame with an 8 bpp BG1
