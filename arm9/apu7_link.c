@@ -73,6 +73,9 @@ void SnesDs_Apu7Flush(void)
     }
     sh->ring_write = w + s_n;
     DC_FlushRange(sh, 32);
+    // Tell a waiting ARM7, which watches this nibble and not main RAM.
+    static unsigned bell;
+    REG_IPC_SYNC = (uint16_t)((REG_IPC_SYNC & 0xf0ffu) | (++bell & 15u) << 8);
     s_n = 0;
     s_last_run = UINT32_MAX;
 }

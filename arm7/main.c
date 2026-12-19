@@ -38,16 +38,22 @@ static void Sample(void)
 }
 #endif
 
-// The live-port mode is fixed at init. Keep idle instruction fetches off the
-// main RAM bus shared with ARM9. Only ARM7 advances ring_read, so a command
-// published during the preceding pump will still wake us on the first poll.
+// The live-port mode is fixed at init. While the queue is empty stay off the
+// main RAM bus shared with ARM9: this loop runs from local memory and watches
+// the nibble ARM9 changes in the IPC register with every published command.
+// Only ARM7 advances ring_read. The nibble is read before the queue, so a
+// command published between the two reads still ends the wait. Sixteen commands
+// during one long interrupt would leave it unchanged, so look at the queue
+// itself again after every 1,024 rounds.
 static __attribute__((section(".iwram_poll"), noipa)) void WaitForAudio(void)
 {
     const SnesDsShared *sh = (const SnesDsShared *)SNESDS_SHARED_ARM7;
     const uint32_t consumed = sh->ring_read;
-    do {
-        swiDelay(16);
-    } while (!s_exit && sh->ring_write == consumed);
+    while (!s_exit) {
+        const unsigned bell = REG_IPC_SYNC & 15u;
+        if (sh->ring_write != consumed) return;
+        for (unsigned n = 1024; n && (REG_IPC_SYNC & 15u) == bell; --n) {}
+    }
 }
 
 int main(void)

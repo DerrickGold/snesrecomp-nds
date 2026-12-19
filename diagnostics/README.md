@@ -311,7 +311,7 @@ sh tools/snesds compare --arm7 /path/to/card/snesds-timing.csv
 | 7 | fifo | Wait for a FIFO notification before servicing a batch |
 
 Modes 3 and 4 preserve the original polling loop as a control. The shared
-live-port game entry now uses the strategy in mode 6. Its wait function runs
+live-port game entry used the strategy in mode 6 until 2026-12-18. Its wait function runs
 from ARM7 local memory and compares the producer index with the last consumed
 index. Non-live games still wait for VBlank. In hardware trace builds, enable
 `-DSNESDS_HW_TRACE=1` in `SNESDS_CFLAGS` for both builds. The ARM7 script forwards
@@ -324,7 +324,9 @@ append `-DSNESRECOMP_BLOCK_TRACE_MODE=SNESRECOMP_BLOCK_TRACE_LATEST` to
 On a physical DS (2026-12-18) mode 6 slowed cold ARM9 instruction streams by
 12 to 19% and uncached main RAM reads by 14% against the timed interpreter,
 which models no contention. Modes 1, 2 and 7 stayed within 5%, and 1 KiB
-of cached reads agreed in every mode.
+of cached reads agreed in every mode. Games therefore no longer
+wait as in mode 6. Their idle loop watches the IPC register and looks at main
+RAM once per 1,024 rounds. The probe has no mode for that yet.
 
 Compare 1 with 2 for an active ARM7 with no shared polling. Compare 3 with
 4 for timer cost, 4 with 5 for the empty pump, and 5 with 6 for instruction

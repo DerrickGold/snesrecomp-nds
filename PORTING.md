@@ -101,6 +101,10 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   interpreter with the same packet transport. Rebuild ARM7 after changing it.
 - The [ARM7 upload options](#arm7-upload-options) enable computed handshakes
   and placement of upload code in VRAM. Each option is off by default.
+- With live ports, an idle ARM7 waits on the IPC register (`REG_IPC_SYNC`),
+  not on main RAM. ARM9 changes its 4-bit output with every published
+  command. A port must not use that output for anything else. The SDK uses
+  it only during FIFO setup and reset.
 - For byte or word packets received by a driver in sound RAM, append
   `-DSNESDS_ARM7_PACKET_BURST=1` to `SNESDS_ARM7_CFLAGS`. This opt-in
   requires packet transport. While port 0 has no matching value or pending
