@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/DerrickGold/snesrecomp-nds/armelf"
@@ -19,6 +20,7 @@ const packedRun = "sr_compact_run"
 const scanout = "run_ppu_scanout"
 
 type packedPlan struct {
+	Ranking     []int  `json:"handler_uses,omitempty"` // kept by the initial plan to check regeneration
 	Reason      string `json:"reason"`
 	Handlers    int    `json:"handlers"`
 	Bytes       int    `json:"executor_bytes"`
@@ -28,6 +30,13 @@ type packedPlan struct {
 	PrimaryUses int64  `json:"primary_uses"`
 	TotalUses   int64  `json:"total_uses"`
 	Placed      bool   `json:"placed"`
+}
+
+// On every retry compare the complete static ranking against the first
+// pass. A new catalogue makes the original cutoff and budget meaningless.
+func (p *packedPlan) matches(r *packedExecutor) bool {
+	return p != nil && p.Primary > 0 && !p.Placed && len(p.Ranking) == p.Handlers &&
+		r != nil && slices.Equal(p.Ranking, r.Uses)
 }
 
 // Only a list-selected driver may give up its slot. A wrapper of the same
@@ -78,7 +87,7 @@ func (p *fastPlan) packed(r *packedExecutor, run helper, slot, check int) packed
 		if !r.Auto || r.Calls || r.Primary != d.Handlers {
 			return reject("compiler layout already specified")
 		}
-	} else if !r.Calls || r.Primary != check || check >= d.Handlers || check > 253 || check < 1 {
+	} else if r.Auto || !r.Calls || r.Primary != check || check >= d.Handlers || check > 253 || check < 1 {
 		return reject("regenerated layout does not match request")
 	}
 	// placeFast may have provisionally displaced helpers to fit the seed.
@@ -97,10 +106,10 @@ func (p *fastPlan) packed(r *packedExecutor, run helper, slot, check int) packed
 		return reject("scanout slot cannot cover seed pressure")
 	}
 	n := check
-	if check == 0 {
-		if run.Size <= d.Budget {
-			return reject("executor does not need splitting")
-		}
+	whole := check == 0 && (run.Size+3)&^3 <= d.Budget
+	if whole {
+		n = d.Handlers
+	} else if check == 0 {
 		unit := (run.Size + d.Handlers - 1) / d.Handlers
 		// Estimate the same candidate from the whole slot even under
 		// pressure. Its actual primary is often smaller than this estimate.
@@ -122,8 +131,9 @@ func (p *fastPlan) packed(r *packedExecutor, run helper, slot, check int) packed
 	if d.PrimaryUses <= d.TotalUses/2 {
 		return reject("primary handlers cover at most half of static uses")
 	}
-	if check == 0 {
+	if check == 0 && !whole {
 		d.Primary = n
+		d.Ranking = r.Uses
 		d.Reason = "try ranked split"
 		return d
 	}
@@ -146,6 +156,9 @@ func (p *fastPlan) packed(r *packedExecutor, run helper, slot, check int) packed
 	d.Primary = n
 	d.Placed = true
 	d.Reason = "measured primary fits"
+	if whole {
+		d.Reason = "whole executor fits"
+	}
 	return d
 }
 

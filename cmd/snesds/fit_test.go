@@ -92,7 +92,7 @@ func TestHelpers(t *testing.T) {
 	image.Relocations = []armelf.Relocation{call(main+2, open), call(main+8, open), call(main+70, executor), call(main+130, executor), call(main+134, irq)}
 	a := routed{Function: "a", Fast: "fast_a", Fallback: "a_ordinary", Inside: 10}
 	a.Runs.MainLoop, a.Runs.Interrupt = 9, 1
-	list, used, _ := helpers([]routed{
+	list, used, _, _ := helpers([]routed{
 		a,
 		{Function: "b", Inside: 50}, // nothing runs it again and again
 	}, image)
@@ -101,12 +101,40 @@ func TestHelpers(t *testing.T) {
 	}
 	// 500 bytes of tables are there as well.
 	image.Sections = []armelf.Section{{Name: ".itcm", Address: fast, Size: 1800}, {Name: ".text", Address: main, Size: 9999}}
-	if _, used, _ := helpers(nil, image); used != 1800 {
+	if _, used, _, _ := helpers(nil, image); used != 1800 {
 		t.Errorf("used %d with the tables", used)
 	}
 	// Two calls from fast code, and one from a way back. Nothing gets to b.
 	if want := []helper{{"sr_open.isra.0", 100, 200}, {"sr_run", 1000, 2}}; !reflect.DeepEqual(list, want) {
 		t.Errorf("got %v, want %v", list, want)
+	}
+}
+
+func TestDirectRouteSpareSpace(t *testing.T) {
+	caller := armelf.Symbol{Name: "caller", Address: mainStart, Kind: 2, Size: 32}
+	row := armelf.Symbol{Name: "sr_call_row", Address: mainStart + 64, Kind: 2, Size: 101}
+	image := armelf.Image{Symbols: []armelf.Symbol{caller, row}, Relocations: []armelf.Relocation{
+		{Offset: mainStart + 4, Kind: 10, Address: row.Address, Target: row},
+	}}
+	r := routed{Function: caller.Name, Inside: 1}
+	r.Runs.MainLoop = 3
+	_, _, _, candidate := helpers([]routed{r}, image)
+	if candidate != (helper{"sr_call_row", 104, 3}) {
+		t.Fatalf("candidate %+v", candidate)
+	}
+	for _, room := range []int{100, 104} {
+		p := fastPlan{Capacity: 4096, Bytes: 4096 - itcmMargin - room}
+		p.fill(nil, image, candidate)
+		if (len(p.Enter) == 1) != (room == 104) || len(p.Leave) > 0 {
+			t.Fatalf("%d free: %+v", room, p)
+		}
+	}
+	if _, _, _, empty := helpers(nil, image); empty.Size > 0 {
+		t.Fatal("selected an inactive helper")
+	}
+	image.Symbols = append(image.Symbols, armelf.Symbol{Name: row.Name, Address: itcmStart, Kind: 2, Size: 100})
+	if _, _, _, dup := helpers([]routed{r}, image); dup.Size > 0 {
+		t.Fatal("selected an ambiguous helper")
 	}
 }
 
@@ -145,7 +173,7 @@ func TestFillFast(t *testing.T) {
 	image := armelf.Image{Symbols: []armelf.Symbol{function("fast_a", mainStart, 400), function("fast_b.lto_priv.1", mainStart+400, 900),
 		function("fast_c", mainStart+1300, 300), function("fast_d", mainStart+1600, 100), function("fast_e", itcmStart, 100)}}
 	plan := fastPlan{Bytes: 1000, Capacity: 2000 + itcmMargin}
-	plan.fill([]routed{busy("a", 5), busy("b", 9), busy("c", 7), busy("d", 0), busy("e", 99)}, image)
+	plan.fill([]routed{busy("a", 5), busy("b", 9), busy("c", 7), busy("d", 0), busy("e", 99)}, image, helper{})
 	// b is worth most and leaves room for nothing but small ones. d never runs
 	// again, and e is there already.
 	if want := []helper{{"fast_b", 900, 9}}; !reflect.DeepEqual(plan.Enter, want) || plan.Bytes != 1900 {

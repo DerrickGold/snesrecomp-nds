@@ -111,7 +111,11 @@ A compact build can ask `fit` to divide the CPU executor between a primary
 switch in ITCM and separate handlers in main memory. Use a recompiler
 that emits `packed_executor` in the program report. No profile, game
 addresses or manual cutoff are inputs. Older reports keep their ordinary
-layout. This works independently of state promotion.
+layout. This works independently of state promotion. Packed flow,
+narrow operands, literals and grouped address families can participate
+when the compiler reports `auto_split: true`. Keep all generation flags
+constant across retries. Explicit placement and manual cutoffs remain
+under the caller's control.
 
 Source the wrapper after configuring the environment and building ARM7.
 Supply a command or shell function that **regenerates the CPU code and
@@ -146,11 +150,15 @@ With no `SNESDS_FIT_REPORT` it builds and links the core once.
 2. Divide the estimated space by the mean bytes per handler rounded up. At most
    253 handlers can use direct IDs. Try a split only when this prefix
    covers more than half of static uses and the unsplit executor exceeds
-   the budget. Static frequency estimates do not predict frame time.
+   the budget. If the aligned whole executor fits the measured budget,
+   place it directly without regeneration. Static frequency estimates
+   do not predict frame time.
 3. The wrapper forwards `--experimental-packed-fast-count=N` and
    `--experimental-packed-secondary-calls` to the build function. A new
-   trial link checks the actual layout, uses and primary size before
-   changing the ITCM list.
+   trial link checks the layout and primary size. The driver passes
+   `--packed-reference` with the saved initial plan on every retry.
+   Any change to the ranked `handler_uses` counts rejects the split
+   and returns to ordinary generation.
 4. When only the measured size exceeds the budget, suggest a smaller
    prefix. A miss of no more than the mean aligned bytes per handler
    drops one handler. A larger miss scales the count by the budget
@@ -164,12 +172,16 @@ With no `SNESDS_FIT_REPORT` it builds and links the core once.
    Compiler and linker errors propagate. The final link enforces the
    usual memory limits.
 
+For list-based placement, `fit` also considers `sr_call_row` for
+remaining space when active generated calls target a unique copy in
+main RAM. It never displaces another selected helper to insert it.
+
 The initial decision survives a retry in `$SNESDS_FIT_REPORT.fit.json`.
 A rejected first split leaves `$SNESDS_FIT_REPORT.check.json`. The last
 rejected smaller split is in `$SNESDS_FIT_REPORT.retry.json`.
 `build/game/fit.json` describes the winning plan. Its `free_heap` comes
 from the trial map and can change during placement. For actual usage,
-read `build/game/fit-final.json` on a planned link or run
+read `build/game/fit-final.json` after the final stock link or run
 `sh "$SNESDS_ROOT/tools/snesds" fit --final-map build/game/game.map --elf build/game/game.elf`.
 With the ELF, the check also fails a stock-RAM image that cannot start
 (see [Boot heap](#boot-heap)).
@@ -202,7 +214,17 @@ the planning step, `--elf` also supplies the need as the default for
 `--heap`. The 32 MB layout publishes nothing, because its heap does not
 follow the link.
 
-A port that allocates in `boot()` declares that storage at file scope with
+`tools/build_arm9.sh` automatically checks every final 4 MiB link,
+including fixed lists, builds without ITCM, rejected splits and held
+layouts. The driver passes `--require-boot-heap` to catch missing stock
+declarations. Diagnostic `--allow-unresolved` and intermediate sizing
+links are exempt. Scope `SNESDS_ARM9_PROVISIONAL=1` to a single invocation of
+`build_arm9.sh` when a port measures its own provisional layout. Before
+packaging, run the normal link with the variable unset or check
+the final files with `snesds fit --final-map MAP --elf ELF --require-boot-heap`.
+
+A port that allocates in `boot()` declares that storage at file scope under
+`#if SNESDS_STOCK_RAM` with
 `SNESDS_BOOT_HEAP(tag, SNESDS_HEAP_CHUNK(bytes));` from `snesds.h`.
 The need is a floor. Allocations after boot need their own margin.
 
@@ -216,9 +238,14 @@ platform's. On a Super FX port in December 2026 every chunk matched one
 part, and their 256,688 bytes were exactly the walk's total in use.
 
 Custom list drivers can use `fit --packed-plan FILE` with the ordinary
-trial inputs below. A positive decimal count requests regeneration.
-Pass the new report, ELF and map with `--packed-plan FILE --packed-check N`
-to verify that split. An empty file rejects that split. Optionally supply
+trial inputs below. Save the first JSON result as `initial.json`.
+A positive decimal count requests regeneration. An empty file on the
+first pass means the original executor stays intact. Check
+`packed_executor.placed` to see if the whole executor moved to ITCM.
+Pass the new report, ELF and map with
+`--packed-plan FILE --packed-check N --packed-reference initial.json`
+to verify the split and the original handler counts. An empty file on
+this check rejects that split. Optionally supply
 `--packed-retry OTHER_FILE` with the check to receive a smaller trial
 count or an empty file. A retry always needs a fresh generation and
 verification, and its check can suggest another smaller count. Drivers

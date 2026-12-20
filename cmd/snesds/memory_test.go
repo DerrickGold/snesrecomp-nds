@@ -128,7 +128,7 @@ case " $* " in
   *" placed.o "*" -Wl,--section-ordering-file=build/game/hold.ld "*) echo held >> trace; exit "${FAIL_HELD:-0}" ;;
   *" placed.o "*) echo final >> trace; : > build/game/game.map; exit "${FAIL_LINK:-0}" ;;
   *" seed.o "*) echo legacy >> trace ;;
-  *) exit 4 ;;
+  *) if [ "$SNESDS_NO_ITCM" = 1 ]; then echo plain >> trace; else exit 4; fi ;;
 esac
 `)
 	write("tool", `#!/bin/sh
@@ -141,7 +141,12 @@ case "$1:$2" in
     echo '[]'
     exit "${FAIL_HOLD:-0}" ;;
   fit:--final-map)
-    [ "$#" -eq 5 ] && [ "$3" = build/game/game.map ] && [ "$4:$5" = --elf:build/game/game.elf ] || exit 5
+    if [ "$SNESDS_STOCK_RAM" = 1 ]; then
+      [ "$#" -eq 6 ] && [ "$6" = --require-boot-heap ] || exit 5
+    else
+      [ "$#" -eq 5 ] || exit 5
+    fi
+    [ "$3" = build/game/game.map ] && [ "$4:$5" = --elf:build/game/game.elf ] || exit 5
     echo final-map >> trace
     echo '{"measured":true}'
     exit "${FAIL_MAP:-0}" ;;
@@ -154,6 +159,7 @@ case "$1:$2" in
         --packed-plan) plan=$2 ;;
         --packed-check) check=$2 ;;
         --packed-retry) retry=$2 ;;
+        --packed-reference) reference=$2 ;;
       esac
       shift 2
     done
@@ -164,12 +170,14 @@ case "$1:$2" in
     fi
     [ "$plan" = build/game/packed-count ] || exit 5
     if [ -z "$check" ]; then
+      [ -z "$reference" ] || exit 5
       echo plan >> trace
       echo initial
       result=$PLAN
       rc=${FAIL_PLAN:-0}
     else
       [ "$retry" = "$plan.retry" ] || exit 5
+      [ "$reference" = "$SNESDS_FIT_REPORT.fit.json" ] && [ "$(cat "$reference")" = initial ] || exit 5
       echo "check $check" >> trace
       if [ "$check" = 64 ]; then
         echo checked
@@ -214,8 +222,15 @@ func TestBuildArm9Fit(t *testing.T) {
 		ok                        bool
 		args                      []string
 	}{
-		{"lists only", "", "", "legacy\n", true, nil},
-		{"planned", "program.json", "", "trial\nfit\nfinal\n", true, nil},
+		{"lists only", "", "", "legacy\nfinal-map\n", true, nil},
+		{"no ITCM", "", "SNESDS_NO_ITCM=1", "plain\nfinal-map\n", true, nil},
+		{"legacy short heap", "", "FAIL_MAP=1", "legacy\nfinal-map\n", false, nil},
+		{"planned", "program.json", "", "trial\nfit\nfinal\nfinal-map\n", true, nil},
+		{"held", "program.json", "SNESDS_LAYOUT_REFERENCE=x", "trial\nfit\nfinal\nhold\nheld\nfinal-map\n", true, nil},
+		{"expanded", "", "SNESDS_STOCK_RAM=0", "legacy\n", true, nil},
+		{"provisional", "", "SNESDS_ARM9_PROVISIONAL=1", "legacy\n", true, nil},
+		{"invalid stage", "", "SNESDS_ARM9_PROVISIONAL=typo", "", false, nil},
+		{"provisional split", "program.json", "SNESDS_ARM9_PROVISIONAL=1", "", false, []string{"--fit-packed-plan"}},
 		{"allow unresolved", "program.json", "", "trial\nfit\nunresolved\n", true, []string{"--allow-unresolved"}},
 		{"planner failure", "program.json", "FAIL_FIT=1", "trial\nfit\n", false, nil},
 		{"link failure", "program.json", "FAIL_LINK=1", "trial\nfit\nfinal\n", false, nil},
@@ -264,14 +279,16 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 	const check = plan + "split\ntrial\ncheck 64\n"
 	const retry = check + "retry\ntrial\ncheck 32\n"
 	const step = retry + "retry\ntrial\ncheck 31\n"
-	const unsplit = "core\ntrial\nfit\nfinal\n"
+	const unsplit = "core\ntrial\nfit\nfinal\nfinal-map\n"
 	const fallback = check + unsplit
 	const measured = "final\nfinal-map\n"
 	for _, tc := range []struct {
 		name, extra, want string
 		ok                bool
 	}{
-		{"no report", "SNESDS_FIT_REPORT=", "core\nlegacy\n", true},
+		{"no report", "SNESDS_FIT_REPORT=", "core\nlegacy\nfinal-map\n", true},
+		{"expanded split", "SNESDS_STOCK_RAM=0", check + measured, true},
+		{"fallback short heap", "CHECK= FAIL_MAP=1", fallback, false},
 		{"no action", "PLAN=", plan + measured, true},
 		{"accepted", "", check + measured, true},
 		{"rejected", "CHECK=", fallback, true},

@@ -11,6 +11,8 @@
 #   SNESDS_ITCM_LIST  optional: functions to copy into ITCM (snesds itcm-objects format)
 #   SNESDS_FIT_REPORT optional: --program-report from this build, outside build/game.
 #                     Plan ITCM from a trial link using SNESDS_ITCM_LIST as the seed.
+# SNESDS_ARM9_PROVISIONAL=1 is for sizing and relocation passes only. Run a normal
+# build or fit --final-map MAP --elf ELF --require-boot-heap before packaging.
 # fit_arm9.sh uses --fit-packed-plan and --fit-packed-check=N to stop
 # before publication only when it needs to regenerate the core.
 # SNESDS_LAYOUT_REFERENCE optional: map of an earlier final link. Relink so that
@@ -31,6 +33,12 @@ packed_count() {
        END { if (!NR) exit 1 }'
 }
 UNRES=""
+# Scope this to one invocation. Older drivers simply ignore it.
+provisional=${SNESDS_ARM9_PROVISIONAL:-0}
+case "$provisional" in
+  0|1) ;;
+  *) echo "SNESDS_ARM9_PROVISIONAL must be 0 or 1" >&2; exit 2 ;;
+esac
 packed_plan=""
 packed_check=""
 if [ "$#" -ne 0 ]; then
@@ -43,6 +51,10 @@ if [ "$#" -ne 0 ]; then
       packed_check=$(printf '%s\n' "${1#*=}" | packed_count) || usage ;;
     *) usage ;;
   esac
+fi
+if [ -n "$packed_plan" ] && [ "$provisional" = 1 ]; then
+  echo "Automatic packed placement must finish with a checked link" >&2
+  exit 2
 fi
 if [ -n "$packed_plan" ] && [ -z "${SNESDS_FIT_REPORT:-}" ]; then
   echo "Packed placement requires SNESDS_FIT_REPORT" >&2
@@ -132,7 +144,10 @@ if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
     set --
     if [ -n "$packed_plan" ]; then
       set -- --packed-plan "$packed_plan"
-      if [ -n "$packed_check" ]; then set -- "$@" --packed-check "$packed_check" --packed-retry "$packed_plan.retry"; fi
+      if [ -n "$packed_check" ]; then
+        set -- "$@" --packed-check "$packed_check" --packed-retry "$packed_plan.retry" \
+          --packed-reference "$SNESDS_FIT_REPORT.fit.json"
+      fi
     fi
     sh "$S/tools/snesds" fit --report "$SNESDS_FIT_REPORT" --lib "$trial/game.elf" \
       --map "$trial/game.map" --elf "$trial/game.elf" --output "$trial/pages.json" \
@@ -173,9 +188,13 @@ fi
 grep -oE "undefined reference to \`[^']+'" build/game/link.log | sed "s/undefined reference to \`//;s/'$//" | sort -u > build/game/unresolved.txt
 echo "link rc=$rc, unresolved symbols: $(wc -l < build/game/unresolved.txt)"
 [ -f build/game/game.elf ] && arm-none-eabi-size build/game/game.elf
-if [ "$rc" -eq 0 ] && [ -n "$packed_plan" ]; then
-  # Also fails for a stock-RAM image without the heap the runtime needs to start.
-  sh "$S/tools/snesds" fit --final-map build/game/game.map --elf build/game/game.elf >build/game/fit-final.json
-  cat build/game/fit-final.json
+# Validate the actual final ELF, including a held layout or a fallback
+# after fit rejected a split. Expanded builds have a separate fixed heap.
+if [ "$rc" -eq 0 ] && [ -z "$UNRES" ] && [ "$provisional" = 0 ] &&
+   { [ "$SNESDS_STOCK_RAM" = 1 ] || [ -n "$packed_plan" ]; }; then
+  set -- --final-map build/game/game.map --elf build/game/game.elf
+  if [ "$SNESDS_STOCK_RAM" = 1 ]; then set -- "$@" --require-boot-heap; fi
+  sh "$S/tools/snesds" fit "$@" >build/game/fit-final.json
+  if [ -n "$packed_plan" ]; then cat build/game/fit-final.json; fi
 fi
 exit $rc

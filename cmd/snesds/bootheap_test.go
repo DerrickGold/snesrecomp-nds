@@ -94,12 +94,19 @@ func TestFitFinalMapBootHeap(t *testing.T) {
 	if h, err := readBootHeap(object("fits", 324708)); err != nil || h == nil || h.Free != 324708 || h.Need != 324708 {
 		t.Fatalf("read %+v: %v", h, err)
 	}
-	if err := fit([]string{"--final-map", mapPath, "--elf", object("fits", 324708)}); err != nil {
+	if err := fit([]string{"--final-map", mapPath, "--elf", object("fits", 324708), "--require-boot-heap"}); err != nil {
 		t.Errorf("exact fit: %v", err)
 	}
 	if err := fit([]string{"--final-map", mapPath, "--elf", object("short", 324709)}); err == nil ||
 		!strings.Contains(err.Error(), "It would stop at boot") {
 		t.Errorf("one byte short: %v", err)
+	}
+	if err := fit([]string{"--final-map", mapPath, "--elf", object("empty", 0), "--require-boot-heap"}); err == nil ||
+		!strings.Contains(err.Error(), "missing stock boot heap") {
+		t.Errorf("empty runtime declaration: %v", err)
+	}
+	if err := fit([]string{"--final-map", mapPath, "--require-boot-heap"}); err == nil {
+		t.Error("stock check accepted a missing ELF")
 	}
 	if err := fit([]string{"--final-map", mapPath, "--heap", "1"}); err == nil {
 		t.Error("allowed planning options with the final check")

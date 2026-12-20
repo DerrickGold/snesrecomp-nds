@@ -806,9 +806,10 @@ reason to publish, which saves a conversion. `deferred` counts them.
   the platform's fixed cache and audio reservations. Start with compact
   generation and streamed ROM data. Consider packed instructions or native
   overlays for cold code, based on measured hot paths.
-- Declare heap the port's `boot()` allocates with `SNESDS_BOOT_HEAP`, so
-  that `fit` rejects a 4 MiB image that would stop at boot
-  ([Boot heap](TOOLS.md#boot-heap)).
+- Declare the heap the port's `boot()` allocates with `SNESDS_BOOT_HEAP`
+  under `#if SNESDS_STOCK_RAM`. Every final 4 MiB link checks the
+  [declared allocations](TOOLS.md#boot-heap). Keep a separate margin
+  for streams, saves and other allocations made later.
 - Check every packed page against the real slot capacity after linking.
   Measure peak pinned slots, loads, and evictions during gameplay and
   transitions. Include indirectly entered and resumable code in the plan.

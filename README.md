@@ -115,9 +115,14 @@ can retry with fewer handlers, one at a time for a near miss, while the
 measured split is too large.
 Source `tools/fit_arm9.sh` and pass
 `snesds_fit_arm9` the port's CPU generation and core build function.
-The compiler supplies handler counts. `fit` chooses a prefix, verifies the
-linked size and writes `build/game/fit-final.json` after a successful planned
-link. Ports can keep the single-pass driver while adopting this support.
+The compiler supplies handler counts. `fit` checks that regeneration
+preserves the counts and measures each proposed prefix before placing
+it. This also works with grouped address families on compilers that
+report `auto_split` for them.
+
+Every final stock link through `tools/build_arm9.sh` checks the
+[declared startup heap](TOOLS.md#boot-heap) and writes
+`build/game/fit-final.json`, even when placement planning is off.
 
 Guest `-O2` and `-O3` enable promotion. Optional `-fdrop-unreached` is a
 separate size trade-off. Check computed transfers and host entry points

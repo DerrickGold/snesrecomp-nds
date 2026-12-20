@@ -50,8 +50,8 @@ func plainName(name string) string { return suffixRE.ReplaceAllString(name, "") 
 
 // helpers finds the functions in fast memory that generated code calls, and
 // estimates how often, from the weights in the recompiler's report. It also
-// returns the occupied bytes and the demand for the resident executor.
-func helpers(routines []routed, image armelf.Image) ([]helper, int, helper) {
+// returns the occupied bytes and demand for two optional resident helpers.
+func helpers(routines []routed, image armelf.Image) ([]helper, int, helper, helper) {
 	weight := map[string]float64{}
 	for _, r := range routines {
 		if r.Fast == "" {
@@ -95,7 +95,7 @@ func helpers(routines []routed, image armelf.Image) ([]helper, int, helper) {
 			continue
 		}
 		from, to := at(r.Offset), at(r.Address)
-		if from == nil || to == nil || (!fast(to.Address) && to.Name != packedRun) {
+		if from == nil || to == nil || (!fast(to.Address) && to.Name != packedRun && to.Name != "sr_call_row") {
 			continue
 		}
 		if w := weight[plainName(from.Name)]; w > 0 {
@@ -103,13 +103,21 @@ func helpers(routines []routed, image armelf.Image) ([]helper, int, helper) {
 		}
 	}
 	var out []helper
-	var executor helper
-	count := 0
+	var executor, row helper
+	count, rows := 0, 0
 	for _, s := range code {
 		if s.Name == packedRun {
 			count++
 			if s.Address >= mainStart {
 				executor = helper{s.Name, int(s.Size), calls[s.Name]}
+			}
+		}
+		// Direct routes can call this helper instead of sr_call_site.
+		// A port that already selected it owns its original ITCM slot.
+		if s.Name == "sr_call_row" {
+			rows++
+			if s.Address >= mainStart && calls[s.Name] > 0 {
+				row = helper{s.Name, (int(s.Size) + 3) &^ 3, calls[s.Name]}
 			}
 		}
 		if use := calls[s.Name]; use > 0 && fast(s.Address) {
@@ -119,7 +127,10 @@ func helpers(routines []routed, image armelf.Image) ([]helper, int, helper) {
 	if count != 1 {
 		executor = helper{}
 	}
-	return out, used, executor
+	if rows != 1 {
+		row = helper{}
+	}
+	return out, used, executor, row
 }
 
 // placeFast lets the helpers leave that are worth least, until the rest fits.
@@ -153,7 +164,7 @@ func placeFast(list []helper, used, capacity int) fastPlan {
 // fill gives the room that is left to the fast bodies whose code runs most,
 // for each byte of it. A body runs about all of its code, so its weight is
 // what worth is for a helper.
-func (p *fastPlan) fill(routines []routed, image armelf.Image) {
+func (p *fastPlan) fill(routines []routed, image armelf.Image, row helper) {
 	sizes := map[string]int{}
 	for _, s := range image.Symbols {
 		if s.Kind == 2 && s.Address >= mainStart {
@@ -161,6 +172,9 @@ func (p *fastPlan) fill(routines []routed, image armelf.Image) {
 		}
 	}
 	var list []helper
+	if row.Size > 0 {
+		list = append(list, row)
+	}
 	for _, r := range routines {
 		if n := sizes[r.Fast]; n > 0 && r.weight() > 0 {
 			list = append(list, helper{r.Fast, (n + 3) &^ 3, r.weight()})

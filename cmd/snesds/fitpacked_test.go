@@ -179,6 +179,38 @@ func TestPackedRetryRequiresSeparateCheckOutput(t *testing.T) {
 	}
 }
 
+func TestPackedKeepRanking(t *testing.T) {
+	p := fastPlan{Capacity: 4096, Bytes: 3700}
+	r := packedExecutor{Uses: []int{7, 2, 1, 1}, Primary: 4, Auto: true}
+	d := p.packed(&r, helper{packedRun, 2048, 10}, 512, 0)
+	r.Primary, r.Auto, r.Calls = 1, false, true
+	if !d.matches(&r) || d.matches(nil) {
+		t.Fatalf("initial plan %+v", d)
+	}
+	// Same total, length and prefix coverage, but different counts.
+	r.Uses = []int{7, 2, 2, 0}
+	if d.matches(&r) {
+		t.Fatal("accepted a different ranking")
+	}
+}
+
+func TestPackedWholeFits(t *testing.T) {
+	for _, tc := range []struct {
+		used, slot int
+		swap       bool
+	}{
+		{3328, 0, false}, {3800, 512, true},
+	} {
+		p := fastPlan{Capacity: 4096, Bytes: tc.used}
+		r := packedExecutor{Uses: []int{7, 2, 1, 1}, Primary: 4, Auto: true}
+		d := p.packed(&r, helper{packedRun, 509, 10}, tc.slot, 0)
+		if !d.Placed || d.Primary != 4 || d.Retry != 0 || d.PrimaryUses != d.TotalUses ||
+			len(p.Enter) != 1 || p.Enter[0].Size != 512 || (len(p.Leave) > 0) != tc.swap || p.Bytes > 4096-itcmMargin {
+			t.Fatalf("unexpected whole placement %+v in %+v", d, p)
+		}
+	}
+}
+
 func TestPackedFitFallbacks(t *testing.T) {
 	p := fastPlan{Capacity: 4096, Bytes: 3700}
 	run := helper{packedRun, 2048, 10}

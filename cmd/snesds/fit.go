@@ -79,6 +79,7 @@ func fit(args []string) error {
 	})
 	linkMap := f.String("map", "", "map of a trial link, also of one that did not fit")
 	final := f.String("final-map", "", "report the actual memory layout of a strict final link and exit")
+	stock := f.Bool("require-boot-heap", false, "require the stock boot heap declarations on a final map and ELF")
 	seed := f.String("partition", "", "the port's own page plan (JSON), if it has one")
 	out := f.String("output", "", "page plan to write (JSON), for code-pages split")
 	capacity := f.Int("capacity", 26624, "bytes of one page slot")
@@ -89,14 +90,26 @@ func fit(args []string) error {
 	lists := f.String("itcm-lists", "", "ITCM lists of the port, separated by commas")
 	thin := f.String("itcm-output", "", "list to write in place of --itcm-lists")
 	packedFile := f.String("packed-plan", "", "write recommended primary handler count, empty for no split (list builds)")
+	reference := f.String("packed-reference", "", "initial fit plan to verify static handler counts on regeneration")
 	retryFile := f.String("packed-retry", "", "write smaller unverified count after a measured oversize split, otherwise empty")
 	check := f.Int("packed-check", 0, "verify and place a regenerated split with this many primary handlers")
 	if err := parse(f, args, 0); err != nil {
 		return err
 	}
+	if *stock && (*final == "" || *program == "") {
+		return fmt.Errorf("--require-boot-heap needs --final-map and --elf")
+	}
 	if *final != "" {
-		if f.NFlag() != 1 && (f.NFlag() != 2 || *program == "") {
-			return fmt.Errorf("--final-map is a standalone check, optionally with --elf")
+		var bad string
+		f.Visit(func(opt *flag.Flag) {
+			switch opt.Name {
+			case "final-map", "elf", "require-boot-heap":
+			default:
+				bad = opt.Name
+			}
+		})
+		if bad != "" {
+			return fmt.Errorf("--final-map cannot be combined with --%s", bad)
 		}
 		text, err := read(*final)
 		if err != nil {
@@ -110,6 +123,9 @@ func fit(args []string) error {
 			if m.BootHeap, err = readBootHeap(*program); err != nil {
 				return err
 			}
+		}
+		if *stock && (m.BootHeap == nil || m.BootHeap.Parts["runtime"] <= 0) {
+			return fmt.Errorf("%s: missing stock boot heap declarations, link arm9/boot_heap.c with SNESDS_STOCK_RAM=1", *program)
 		}
 		if err := json.NewEncoder(os.Stdout).Encode(m); err != nil || m.BootHeap == nil {
 			return err
@@ -127,6 +143,9 @@ func fit(args []string) error {
 	}
 	if *retryFile != "" && (*check == 0 || *retryFile == *packedFile) {
 		return fmt.Errorf("--packed-retry requires --packed-check and a separate output file")
+	}
+	if *reference != "" && *check == 0 {
+		return fmt.Errorf("--packed-reference requires --packed-check")
 	}
 	if len(libs) == 0 {
 		return fmt.Errorf("fit needs --lib")
@@ -176,7 +195,7 @@ func fit(args []string) error {
 		if err != nil {
 			return err
 		}
-		list, used, executor := helpers(routines, image)
+		list, used, executor, row := helpers(routines, image)
 		fast := placeFast(list, used, *itcm)
 		if *packedFile != "" {
 			seedText, err := fast.thinLists(strings.Split(*lists, ","))
@@ -184,7 +203,22 @@ func fit(args []string) error {
 				return err
 			}
 			slot := scanoutSlot(seedText, image)
-			decision := fast.packed(described.Packed, executor, slot, *check)
+			var decision packedPlan
+			if *reference != "" {
+				var initial fitPlan
+				if err := loadJSON(*reference, &initial); err != nil {
+					return err
+				}
+				if !initial.Packed.matches(described.Packed) {
+					decision.Reason = "packed handler counts changed during regeneration"
+				}
+			}
+			if decision.Reason == "" {
+				decision = fast.packed(described.Packed, executor, slot, *check)
+			}
+			if decision.Primary == 0 && decision.Retry == 0 && executor.Size > 0 && executor.Use > 0 {
+				fmt.Fprintf(os.Stderr, "fit: keeping packed executor in main RAM (%s)\n", decision.Reason)
+			}
 			plan.Packed = &decision
 			if *retryFile != "" {
 				retry := ""
@@ -196,14 +230,19 @@ func fit(args []string) error {
 				}
 			}
 			count := ""
-			if decision.Primary > 0 {
+			if decision.Primary > 0 && (!decision.Placed || *check != 0) {
 				count = strconv.Itoa(decision.Primary) + "\n"
 			}
 			if err := writeText(*packedFile, count); err != nil {
 				return err
 			}
 		}
-		fast.fill(routines, image)
+		// Only ITCM lists can move a runtime helper into fast memory.
+		// A header can demote it, but cannot promote it like a fast body.
+		if *thin == "" || *header != "" {
+			row = helper{}
+		}
+		fast.fill(routines, image, row)
 		plan.Fast = &fast
 		if *header != "" {
 			if err := writeText(*header, fast.coldHeader()); err != nil {
