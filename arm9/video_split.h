@@ -50,7 +50,7 @@ static inline unsigned ViewTextEnd(SnesDsView v, unsigned y, unsigned field)
 
 // Each cached entry describes exactly the text rows last written to this
 // back buffer. Changing interval boundaries must invalidate the entry too.
-enum { kViewTextRuns = 6 };
+enum { kViewTextRuns = 10 };
 typedef struct {
     uint32_t first, end, mask, header[4];
 } ViewTextRun;

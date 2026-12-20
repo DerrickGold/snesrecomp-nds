@@ -9,7 +9,8 @@ enum {
 };
 _Static_assert(kSubMap + 8192 == kMapM7 && kMapM7 + kMode7PlaneBytes == kFillMap &&
                kFillMap + 256 <= 21 * 2048 && 22 * 2048 <= kConsoleMap &&
-               kConsoleMap + 2048 <= kConsoleFont &&
+               kConsoleMap + 2048 <= kConsolePaletteBlock * 2048 &&
+               kConsolePaletteBlock * 2048 + kConsolePaletteBytes <= kConsoleFont &&
                kConsoleFont + 16384 <= kSubChars && kSubChars + 65536 == 131072,
                "sub BG ranges must fit bank C");
 
@@ -239,20 +240,24 @@ static void BuildView(LineTables *t, unsigned engine, SnesDsView v, const uint8_
                     while (end < v.top + v.rows && t->src[v.first + end - v.top] == src)
                         ++end;
                 }
-                i = end - 1;
             }
             unsigned mask = obj;
             if (layers && PPU_mode(r) == 0)
                 for (int l = 0; l < count; ++l)
                     if (enabled & (1u << bg[l])) mask |= 1u << l;
-            const uint32_t windows[] = {0, kLines | kLines << 16, mask << 16};
             const unsigned shift = offset < -(int)v.lead ? v.overlay_y : v.top;
             const unsigned scroll_y = (v.extend ? v.first - shift : k - y) << 16;
             uint32_t header[] = {cnt, t->scroll[src][0] + scroll_y,
                                  t->scroll[src][1] + scroll_y, t->scroll[src][2] + scroll_y};
+            if (t->effect && v.extend && first && PPU_mode(r) == 0 && !PPU_forcedBlank(r)) {
+                const unsigned next = t->effect->run(t->effect_key, engine, y, end, header, &mask);
+                if (next > y && next < end) end = next;
+            }
+            if (v.extend) i = end - 1;
+            const uint32_t windows[] = {0, kLines | kLines << 16, mask << 16};
             if (v.extend && reuse && lcd->runs < kViewTextRuns) {
                 const unsigned n = lcd->runs++;
-                const ViewTextRun run = {y, end, mask, {cnt, header[1], header[2], header[3]}};
+                const ViewTextRun run = {y, end, mask, {header[0], header[1], header[2], header[3]}};
                 if (ViewSameText(&lcd->text[n], &run, n < cached)) continue;
             }
             for (; y < end; ++y, dst += words) {
@@ -295,6 +300,11 @@ static void PrepareViews(LineTables *t, const uint8_t *bg, int count)
     static const uint8_t first[2] = {0, 1};
     ViewObjects(s_oam_stage, s_views.main, s_oam_snap, s_high_snap, &s_obj_regs, first);
     ViewObjects(s_sub_oam, s_views.sub, s_oam_snap2, s_high_snap2, &s_obj_regs2, first);
+    if (t->effect) {
+        bool reset = !s_front || !s_front->paired || s_front->effect != t->effect ||
+                     s_front->effect_key != t->effect_key;
+        t->effect_changes = t->effect->prepare(t->effect_key, reset, s_map_stage[0], s_bg3_tile_stage);
+    }
     BuildView(t, 0, s_views.main, bg, count);
     BuildView(t, 1, s_views.sub, bg, count);
     // Both full streams and their row-zero guards exceed the 4 KiB
@@ -313,6 +323,45 @@ static void PrepareViews(LineTables *t, const uint8_t *bg, int count)
         s_map_key[3] = 0;
         s_fill_map_ready = true;
     }
+}
+
+static bool ViewChanged(const WordUpdates *plan, unsigned first, unsigned end)
+{
+    for (unsigned i = 0; i < plan->count; ++i) {
+        UploadSpan span = plan->spans[i];
+        if (span.first < end && first < span.end) return true;
+    }
+    return false;
+}
+
+bool SnesDs_TextMapChanged(unsigned start, unsigned count)
+{
+    for (unsigned i = 0; i < 3; ++i)
+        if (ViewChanged(&s_map_upload[i], start / 2, (start + count + 1) / 2)) return true;
+    return false;
+}
+
+bool SnesDs_TextTilesChanged(unsigned start, unsigned count)
+{
+    return ViewChanged(&s_bg3_upload, start * 16, (start + count) * 16);
+}
+
+static void UploadViewEffect(const LineTables *t)
+{
+    vramSetBankF(VRAM_F_LCD);
+    vramSetBankH(VRAM_H_LCD);
+    const SnesDsTextTarget main = {
+        BG_MAP_RAM(4), BG_MAP_RAM(8), BG_MAP_RAM(20), VRAM_F + 4096, VRAM_F,
+        (volatile uint32_t *)BG_TILE_RAM(7)
+    };
+    const SnesDsTextTarget sub = {
+        BG_MAP_RAM_SUB(8), BG_MAP_RAM_SUB(8), BG_MAP_RAM_SUB(20), VRAM_H + 4096, VRAM_H + 8192,
+        (volatile uint32_t *)BG_TILE_RAM_SUB(4)
+    };
+    t->effect->upload(t->effect_changes, &main);
+    t->effect->upload(t->effect_changes, &sub);
+    vramSetBankH(VRAM_H_SUB_BG_EXT_PALETTE);
+    vramSetBankF(VRAM_F_BG_EXT_PALETTE_SLOT23);
 }
 
 // Both engines address the two name tables locally as slots 0 and 1.
@@ -363,7 +412,8 @@ static void UploadSubDisplay(int channel, bool fresh)
     CopyVideoWords(channel, s_sub_oam, OAM_SUB, 1024);
     // The panel borrows the normal palette. Continue mirroring dirty
     // graphics behind it and restore every colour on the first frame back.
-    if (!s_tables[s_back].panel && (fresh || s_front->panel || s_sub_palette_dirty)) {
+    if (!s_tables[s_back].panel && !s_tables[s_back].system_panel &&
+        (fresh || s_front->panel || s_front->system_panel || s_sub_palette_dirty)) {
         CopyVideoWords(channel, s_sub_cgram, BG_PALETTE_SUB, 512);
         CopyVideoWords(channel, s_sub_cgram + 128, SPRITE_PALETTE_SUB, 256);
         vramSetBankH(VRAM_H_LCD);
@@ -382,7 +432,7 @@ static void UploadSubDisplay(int channel, bool fresh)
 static void StartViews(const LineTables *t)
 {
     const RasterTable *p = &s_raster[t == &s_tables[1]];
-    for (unsigned i = 0; i < (t->panel ? 1u : 2u); ++i) {
+    for (unsigned i = 0; i < (t->panel || t->system_panel ? 1u : 2u); ++i) {
         const LcdRaster *v = &t->lcd[i];
         volatile uint32_t *io = i ? &REG_DISPCNT_SUB : &REG_DISPCNT;
         const uint32_t *display = i ? t->sub_display : t->dispcnt;
@@ -398,15 +448,22 @@ static void StartViews(const LineTables *t)
     }
 }
 
-void SnesDs_VideoHalt(void)
+static void RestoreSubConsole(void)
 {
-    if (s_halted) return;
-    s_halted = true;
-    HblankStop();
     REG_BG0CNT_SUB = s_console_control;
     REG_BG0HOFS_SUB = REG_BG0VOFS_SUB = 0;
     REG_BLDCNT_SUB = 0;
-    memcpy(BG_PALETTE_SUB, s_console_colors, sizeof s_console_colors);
+    memcpy(BG_PALETTE_SUB, BG_MAP_RAM_SUB(kConsolePaletteBlock), kConsolePaletteBytes);
     videoSetModeSub(MODE_0_2D | DISPLAY_BG0_ACTIVE);
     setBrightness(2, 0);
+}
+
+bool SnesDs_VideoHalt(void)
+{
+    if (s_halted) return false;
+    s_halted = true;
+    HblankStop();
+    if (s_system_panel == kSnesDsSubOff) powerOn(PM_BACKLIGHT_BOTTOM);
+    RestoreSubConsole();
+    return true;
 }

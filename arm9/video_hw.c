@@ -163,6 +163,10 @@
 #error Split LCDs require two OBJ tables, indexed Mode 0/7 video, absolute origins, windows and tile-zero fill
 #endif
 #include "video_split.h"
+#include "stats.h"
+#include "rom_shadow.h"
+static uint8_t s_system_panel;
+static void RestoreSubConsole(void);
 static SnesDsViews s_views;
 static bool s_capture_views;
 typedef struct {
@@ -364,7 +368,7 @@ typedef struct {
     };
 #if SNESDS_VIDEO_SPLIT_LCD
     bool paired;
-    uint8_t panel_key;
+    uint8_t panel_key, system_panel;
     SnesDsPanelDraw panel;
     LcdRaster lcd[2];
 #endif
@@ -377,7 +381,13 @@ typedef struct {
     uint32_t window_dma[kLines + 1]; // window coordinates, or fixed-colour palette entries 240–241
     uint16_t bright[kRasterRows];    // MASTER_BRIGHT, including a repeat for a deferred VBlank
     int8_t bright_ch;                // the HBlank DMA channel that is free for it, or -1
-    FrameRegs regs[kCaptureRows];          // per-line frame registers, resolved in Prepare
+#if SNESDS_VIDEO_SPLIT_LCD
+    FrameRegs *regs;
+    const SnesDsTextEffect *effect;
+    unsigned effect_key, effect_changes;
+#else
+    FrameRegs regs[kCaptureRows];
+#endif
     uint8_t src[kCaptureRows];             // line whose regs/scroll line k repeats (k = its own)
     uint16_t changes;                // lines k > 0 with src[k] == k: 0 = uniform frame
     bool use_affine, use_fixed_window, use_raster_subtract;
@@ -412,6 +422,12 @@ typedef struct {
 #endif
 } LineTables;
 
+#if SNESDS_VIDEO_SPLIT_LCD
+// Register snapshots are consumed entirely during capture and Prepare.
+// Published DMA streams never read them. Only the back table owns these
+// rows, even if the front display repeats while the CPU builds a frame.
+static FrameRegs s_capture_regs[kCaptureRows];
+#endif
 static LineTables s_tables[2] __attribute__((aligned(32)));
 #if SNESDS_VIDEO_M7_STEP_DMA
 // Either layout contains all active HBlank streams with their repeat
@@ -600,7 +616,9 @@ static uint16_t s_main_cgram[256], s_sub_cgram[256] __attribute__((aligned(32)))
 static uint32_t s_main_gen, s_sub_gen;
 static bool s_sub_palette_dirty;
 static uint8_t s_sub_layers[3], s_sub_count;
-static uint16_t s_console_colors[256], s_console_control;
+// The spare sub BG block between the console map and font holds its palette.
+enum { kConsolePaletteBlock = 23, kConsolePaletteBytes = 512 };
+static uint16_t s_console_control;
 static volatile bool s_halted;
 static bool SharedTextSource(const FrameRegs *, const uint8_t *, int);
 static void PrepareViews(LineTables *, const uint8_t *, int);
@@ -1238,8 +1256,17 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
     }
 #if SNESDS_VIDEO_SPLIT_LCD
     // No old display DMA can overwrite the panel registers here.
-    if (t->panel && (!s_front || s_front->panel != t->panel ||
-                     s_front->panel_key != t->panel_key)) {
+    if (t->system_panel) {
+        if (!s_front || t->system_panel != s_front->system_panel) {
+            if (t->system_panel == kSnesDsSubOff) {
+                videoSetModeSub(MODE_0_2D);
+                setBrightness(2, -16);
+            } else {
+                RestoreSubConsole();
+            }
+        }
+    } else if (t->panel && (!s_front || s_front->system_panel ||
+                            s_front->panel != t->panel || s_front->panel_key != t->panel_key)) {
         t->panel(t->panel_key, BG_MAP_RAM_SUB(21), (volatile uint32_t *)BG_TILE_RAM_SUB(3),
                  BG_PALETTE_SUB);
         REG_BG0CNT_SUB = BG_MAP_BASE(21) | BG_TILE_BASE(3) | BG_32x32 | BG_COLOR_16;
@@ -1255,7 +1282,8 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
         StartViews(t);
         return true;
     }
-    if (!t->panel && s_front && (s_front->paired || s_front->panel)) {
+    if (!t->system_panel && !t->panel && s_front &&
+        (s_front->paired || s_front->panel || s_front->system_panel)) {
         videoSetModeSub(MODE_0_2D);
         setBrightness(2, -16);
     }
@@ -2268,6 +2296,15 @@ static int PrepareMode0(const FrameRegs *r, uint8_t bg[kM0Layers])
     // A new permutation must also relocate cells untouched by the guest.
 #if SNESDS_VIDEO_SPLIT_LCD
     static SnesDsTextIndex installed;
+    LineTables *pending = &s_tables[s_back];
+    if (pending->effect && (count != kM0Layers || (r->bgXsc[bg[0]] & 3) != 3 ||
+                            !SharedTextSource(r, bg, count))) pending->effect = NULL;
+    // Restore any borrowed cells and tiles on exit, including a switch
+    // to ordinary single-screen Mode 0 with the same guest VRAM.
+    if (s_front && s_front->effect && !pending->effect) {
+        s_m0_win[0].bpp = 0;
+        for (int i = 0; i < kM0Layers; ++i) s_map_key[i] = 0;
+    }
     if (installed != s_views.text_index) {
         for (int i = 0; i < kM0Layers; ++i) s_map_key[i] = 0;
         installed = s_views.text_index;
@@ -2758,8 +2795,9 @@ static void Apply3dUploads(void)
 void SnesDs_VideoHwInit(int crop_top)
 {
 #if SNESDS_VIDEO_SPLIT_LCD
+    s_tables[0].regs = s_tables[1].regs = s_capture_regs;
     s_console_control = REG_BG0CNT_SUB;
-    memcpy(s_console_colors, BG_PALETTE_SUB, sizeof s_console_colors);
+    memcpy(BG_MAP_RAM_SUB(kConsolePaletteBlock), BG_PALETTE_SUB, kConsolePaletteBytes);
 #endif
     s_default_crop_top = kCropTop = crop_top;
 #if SNESDS_STOCK_RAM
@@ -3096,6 +3134,20 @@ static bool SkipSpan(const Ppu *ppu, int line, unsigned count, const uint8_t *co
 #endif
 #endif
 
+#if SNESDS_VIDEO_SPLIT_LCD
+bool SnesDs_TryPrefetchRom(uint32_t offset)
+{
+#if SNESDS_ROM_PAGING
+    // Leave 40 visible scanlines (~2.54 ms) before the next VBlank.
+    // Test ownership last in case VBlank intervened.
+    return REG_VCOUNT <= 192 - 40 && s_pending && SnesDs_RomPrefetch(offset);
+#else
+    (void)offset;
+    return false;
+#endif
+}
+#endif
+
 void SnesDs_VideoHwBeginScanout(void)
 {
 #if SNESDS_PRESENT_SKIP_LATE
@@ -3117,6 +3169,13 @@ void SnesDs_VideoHwBeginScanout(void)
 #if SNESDS_VIDEO_SPLIT_LCD
     s_views = (SnesDsViews){0};
     s_capture_views = SnesDs_SplitViews(&s_views) && ValidViews(s_views);
+    // Stats update and backlight IPC belong on the main thread.
+    if (s_system_panel != s_views.system_panel) {
+        if (s_views.system_panel == kSnesDsSubOff) powerOff(PM_BACKLIGHT_BOTTOM);
+        else if (s_system_panel == kSnesDsSubOff) powerOn(PM_BACKLIGHT_BOTTOM);
+        s_system_panel = s_views.system_panel;
+        SnesDs_StatsShow(s_system_panel == kSnesDsSubDebug);
+    }
     s_bands = !s_capture_views && (s_bands_next || s_views.bands);
 #else
     s_bands = s_bands_next;
@@ -4082,6 +4141,7 @@ void SnesDs_VideoHwPrepare(void)
 #if SNESDS_VIDEO_SPLIT_LCD
     t->panel = s_views.panel;
     t->panel_key = s_views.panel_key;
+    t->system_panel = s_views.system_panel;
     t->paired = s_capture_views && s_obj_snapped && s_obj_split;
     const int capture = t->paired ? kCaptureRows : kLines;
 #else
@@ -4276,6 +4336,11 @@ void SnesDs_VideoHwPrepare(void)
         if (src[l]) PrepareBg(src[l], l, LayerBpp(PPU_mode(src[l]), l), &geom[l], map_changed[l],
                               LowBg(L, l), (sub || gpu) && l == 2, common_tiles);
 #if SNESDS_VIDEO_MODE0
+#if SNESDS_VIDEO_SPLIT_LCD
+    t->effect = t->paired && m7 && m0 && s_views.main.extend ? s_views.effect : NULL;
+    t->effect_changes = 0;
+    t->effect_key = s_views.effect_key;
+#endif
     if (m0) {
         m0_count = PrepareMode0(m0, m0_bg);
         // Sprites against the layer groups: OBJ3 in front of everything, OBJ2 in front of
@@ -5083,6 +5148,9 @@ static void UploadVideo(int channel)
 #endif
         vramSetBankF(VRAM_F_BG_EXT_PALETTE_SLOT23);
     }
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (paired && s_tables[s_back].effect_changes) UploadViewEffect(&s_tables[s_back]);
+#endif
 }
 
 static bool Commit(bool keep_raster)

@@ -167,6 +167,15 @@ __attribute__((constructor(101))) static void SnesDs_HeapInit(void)
 #endif
 }
 
+#if SNESDS_VIDEO_SPLIT_LCD
+static VoidFn s_register_dump;
+static void SplitException(void)
+{
+    SnesDs_VideoHalt();
+    s_register_dump();
+}
+#endif
+
 // exit()/abort() would power the console off and lose the message. Halt instead, with the
 // caller recorded for --dump and addr2line. Linked with -Wl,--wrap=exit,--wrap=abort.
 __attribute__((noreturn)) static void SnesDs_Halt(u32 code, void *caller)
@@ -174,7 +183,11 @@ __attribute__((noreturn)) static void SnesDs_Halt(u32 code, void *caller)
     g_snesds_debug.exit_code = code;
     g_snesds_debug.exit_caller = (u32)caller;
 #if SNESDS_VIDEO_SPLIT_LCD
-    SnesDs_VideoHalt();
+    // A port may already have replaced the panel with a full crash report.
+    if (SnesDs_VideoHalt() && g_snesds_debug.magic) {
+        SnesDs_StatsShow(true);
+        SnesDs_StatsFinish();
+    }
 #endif
     SnesDs_MenuClose();  // the message is on the console
     fflush(stdout);
@@ -367,6 +380,10 @@ int SnesDs_Run(const SnesDsGame *game)
 #endif
     SnesDs_Apu7Init(game->spc_live_ports);  // before the runtime resets the APU: the ARM7 replays from here
     defaultExceptionHandler();  // red register dump on data/prefetch aborts
+#if SNESDS_VIDEO_SPLIT_LCD
+    s_register_dump = exceptionC;
+    setExceptionHandler(SplitException);
+#endif
 #if SNESDS_VIDEO_SW
     SnesDs_VideoInit(game->sw_frame, game->crop_top);
 #else
@@ -489,6 +506,9 @@ int SnesDs_Run(const SnesDsGame *game)
     g_snes->apu->diagnosticCountersEnabled = true;
 #endif
 
+#if SNESDS_VIDEO_SPLIT_LCD
+    SnesDs_StatsShow(false);
+#endif
     SnesDs_MenuOpen(game->menu);
     while (1)
     {
@@ -591,6 +611,9 @@ int SnesDs_Run(const SnesDsGame *game)
     }
 
 halt:
+#if SNESDS_VIDEO_SPLIT_LCD
+    SnesDs_VideoHalt();
+#endif
 #if SNESDS_HW_TRACE
     while (1) {
         swiWaitForVBlank();

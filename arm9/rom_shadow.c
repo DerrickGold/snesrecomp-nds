@@ -10,6 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef SNESDS_ROM_RRIP
+#define SNESDS_ROM_RRIP 0
+#endif
+#if SNESDS_ROM_RRIP && !SNESDS_DTCM_ROM_INDEX
+#error ROM RRIP requires the split DTCM page index
+#endif
+
 #ifndef SNESDS_ROM_PAGE_BYTES
 #if SNESDS_STOCK_RESIDENT_IR || SNESDS_STOCK_HYBRID_IR
 #define SNESDS_ROM_PAGE_BYTES (4u * 1024u)
@@ -44,10 +51,12 @@ typedef struct RomPatch {
 
 typedef struct RomSlot {
     uint32_t page;
+#if !SNESDS_ROM_RRIP
     uint64_t last_access;
+#endif
 } RomSlot;
 
-_Static_assert(kPageSize && !(kPageSize & (kPageSize - 1u)),
+_Static_assert(kPageSize > 0 && !(kPageSize & (kPageSize - 1u)),
                "ROM cache pages must be a power of two");
 _Static_assert(kCacheSlots > 0 && kCacheSlots < kUncached, "ROM cache slots must fit the page table");
 #if SNESDS_STOCK_RAM
@@ -78,7 +87,9 @@ static struct {
     size_t patch_count;
     uint8_t *bytes;
     RomSlot slots[kCacheSlots];
+#if !SNESDS_ROM_RRIP
     uint64_t access;
+#endif
     uint8_t last_slot;
     uint32_t last_frame_loads;
 } s;
@@ -89,18 +100,39 @@ SnesDsRomShadowStats g_snesds_rom_shadow_stats;
 #if !SNESDS_SPLIT_ROM_HITS || !SNESDS_ROM_PAGING || SNESDS_ROM_SHADOW
 #error The small ROM index requires the split paging path
 #endif
-/* Each Page call records its order since the last flush. Fold it
- * into the 64-bit timestamps only when eviction needs the full order, or
- * before a 16-bit rank would wrap. All positions are relative to s.access.
- * Larger ROMs can still use a dynamically sized page table. */
+/* Larger ROMs can still use a dynamically sized page table. */
 static SNESRECOMP_HOT_DISPATCH_BSS struct {
     uint8_t *map;
     uint32_t count;
+#if SNESDS_ROM_RRIP
+    uint8_t priority[kCacheSlots];
+#else
     uint32_t ticks;
     uint16_t order[kCacheSlots];
+#endif
     uint8_t pages[SNESDS_DTCM_ROM_INDEX];
 } rom_index;
 
+#if SNESDS_ROM_RRIP
+/* Three re-reference priorities. A newly inserted page gets one chance,
+ * a hit gets two. Age only on a full-cache miss with no zero-priority
+ * victim. Ties go to the first slot, including when all slots are hot. */
+static __attribute__((noinline)) uint8_t VictimSlot(void)
+{
+    uint8_t victim = 0;
+    for (unsigned i = 0; i < s.slot_count; ++i) {
+        if (!rom_index.priority[i]) return (uint8_t)i;
+        if (rom_index.priority[i] < rom_index.priority[victim])
+            victim = (uint8_t)i;
+    }
+    const uint8_t age = rom_index.priority[victim];
+    for (unsigned i = 0; i < s.slot_count; ++i)
+        rom_index.priority[i] -= age;
+    return victim;
+}
+#else
+/* Fold the order since the last flush into 64-bit timestamps only when
+ * eviction needs the full order, or before a 16-bit rank would wrap. */
 static __attribute__((noinline)) void FlushAccessOrder(void)
 {
     for (size_t i = 0; i < s.slot_count; ++i) {
@@ -112,6 +144,7 @@ static __attribute__((noinline)) void FlushAccessOrder(void)
     s.access += rom_index.ticks;
     rom_index.ticks = 0;
 }
+#endif
 #endif
 
 static
@@ -251,7 +284,7 @@ bool SnesDs_RomPagedInit(FILE *file, SrRomInfo *info)
 
 // Keep the regular pager intact unless the port requests a separate
 // cold path. In split mode only an uncached or invalid page reaches
-// LoadSlot. Both modes use the same eviction, patch and LRU logic.
+// LoadSlot. Both modes share the same fill and patch logic.
 #if SNESDS_SPLIT_ROM_HITS
 static __attribute__((noinline)) uint8_t LoadSlot(uint32_t page)
 #else
@@ -277,6 +310,9 @@ static const uint8_t *Page(uint32_t page)
         if (g_snesds_rom_shadow_stats.populated_slots < s.slot_count) {
             slot = g_snesds_rom_shadow_stats.populated_slots++;
         } else {
+#if SNESDS_ROM_RRIP
+            slot = VictimSlot();
+#else
 #if SNESDS_DTCM_ROM_INDEX
             FlushAccessOrder();
 #endif
@@ -285,6 +321,7 @@ static const uint8_t *Page(uint32_t page)
                 if (s.slots[i].last_access < s.slots[slot].last_access)
                     slot = i;
             }
+#endif
             s.page_slots[s.slots[slot].page] = kUncached;
             if (s.last_slot == slot) s.last_slot = kUncached;
 #if SNESDS_ROM_PAGING
@@ -328,9 +365,18 @@ static const uint8_t *Page(uint32_t page)
 {
 #if SNESDS_DTCM_ROM_INDEX
     uint8_t slot = page < rom_index.count ? rom_index.map[page] : kUncached;
+#if SNESDS_ROM_RRIP
+    if (slot == kUncached) {
+        slot = LoadSlot(page);
+        rom_index.priority[slot] = 1;
+    } else {
+        rom_index.priority[slot] = 2;
+    }
+#else
     if (slot == kUncached) slot = LoadSlot(page);
     rom_index.order[slot] = (uint16_t)++rom_index.ticks;
     if (rom_index.ticks == UINT16_MAX) FlushAccessOrder();
+#endif
 #else
     uint8_t slot = page < s.page_count ? s.page_slots[page] : kUncached;
     if (slot == kUncached) slot = LoadSlot(page);
@@ -370,6 +416,16 @@ void sr_platform_rom_shadow_check_span(uint32_t offset, uint32_t length)
 #endif
 
 #if SNESDS_ROM_PAGING
+bool SnesDs_RomPrefetch(uint32_t offset)
+{
+    uint32_t page = offset / kPageSize;
+    if (!s.file || page >= s.page_count) return false;
+    // Reuse normal eviction and patch handling. A redundant hint must
+    // neither promote a resident slot nor change the last demand read.
+    if (s.page_slots[page] == kUncached) (void)Page(page);
+    return true;
+}
+
 #if SNESDS_FAST_RESIDENT
 #define ROM_HIT __attribute__((optimize("O2"), target("arm"), section(".itcm.romhit")))
 #else

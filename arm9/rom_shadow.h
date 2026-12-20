@@ -23,6 +23,7 @@ extern SnesDsRomShadowStats g_snesds_rom_shadow_stats;
 #include "snes/rom.h"
 /* Takes ownership of file, including on failure. */
 bool SnesDs_RomPagedInit(FILE *file, SrRomInfo *info);
+bool SnesDs_RomPrefetch(uint32_t offset);
 #endif
 #if SNESDS_ROM_SHADOW
 /* raw is the file as loaded at boot. reference is the cart's normalized ROM

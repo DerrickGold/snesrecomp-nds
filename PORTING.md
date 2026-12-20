@@ -246,6 +246,16 @@ with ordinary cartridges build the base manifest.
   the exact headerless ROM digest. Build with `SNESDS_ROM_PAGING=1`,
   `SNESDS_ROM_SHADOW=0`, and `SNESRECOMP_ROM_PAGING=1` in the runtime
   compilation so cartridge reads use the filesystem page cache.
+- The default replacement policy is least recently used (LRU). Ports
+  using `SNESDS_SPLIT_ROM_HITS=1` and a positive `SNESDS_DTCM_ROM_INDEX`
+  can opt into re-reference interval prediction with `SNESDS_ROM_RRIP=1`.
+  The DTCM index stores one priority byte per slot. A fill starts at one
+  and a hit in the page index raises it to two. On eviction the first
+  lowest-priority slot loses its page. Subtract the minimum priority
+  from all slots when it is positive. The last-page shortcut still
+  bypasses the index, and speculative peeks never affect replacement.
+  Compare full input replays before selecting this policy for a port.
+  The page size and number of slots stay the same.
 - Package the default `.nds` without a ROM file in NitroFS. Inspect the
   packaged file table. Use `SnesDs_ResolveLaunchPath` on `argv[0]` and pass
   the result in `launch_path` when available. Test the ROM beside the `.nds`
@@ -1036,6 +1046,21 @@ source coordinates. Remap text cells only within each 32-cell row.
 The permutation must be stable for a given function pointer. Changing
 the pointer invalidates the converted maps, including unchanged cells.
 
+A native paired view may set `effect` and `effect_key` for text runs
+with three shared 64×64 Mode 0 maps. Use a static `SnesDsTextEffect`.
+On the preparation thread, derive any supplemental data from the
+read-only staged map and 8bpp characters. Check source and destination
+ranges with `SnesDs_TextMapChanged` and `SnesDs_TextTilesChanged`.
+Return zero to skip uploads, or flags for the VBlank callback. Refresh
+all resources on reset. Keep the prepared data stable until publication.
+The VBlank callback receives separate main and sub targets. The sub
+target aliases the two maps. Only write unused paired cells, characters,
+extended palette entries and the free part of screen block 20 (bytes
+256–2047). The run callback can shorten a text span, change the low
+half of its BG2/BG3 control word, update scrolls and mask layers.
+The scanout caches the resulting spans and writes both DMA repeats.
+Ordinary screen layouts and entirely affine views skip run processing.
+
 A port can replace the sub display on either layout with a static
 `panel`. The renderer calls it at publication during VBlank on entry
 and on changes of `panel_key`. Keep the drawing routine short and use
@@ -1043,6 +1068,23 @@ only its captured key. It gets a 32×24 map at block 21, tile base 3
 and the standard sub BG palette. Preserve tiles 0–127 for the console.
 During paired output, graphics updates continue behind the panel.
 Returning to the sub view restores its palette and scanline streams.
+
+Set `system_panel` to `kSnesDsSubDebug` to expose the system console or
+`kSnesDsSubOff` to blank the bottom screen and turn off its backlight.
+Both override the port's panel and leave the main viewport active. Return
+to `kSnesDsSubNormal` on a new touch. Leave statistics enabled for the live
+debug display. On halt the platform restores the console and backlight.
+Call `SnesDs_VideoHalt()` before writing a custom fatal report to preserve
+that report through a subsequent abort.
+
+Ports using a paged cartridge can call `SnesDs_TryPrefetchRom(offset)`
+once from `SnesDs_SplitViews` to hint a normalized cartridge byte offset.
+The call uses the existing page cache. It skips the read if the page is
+resident, the previous picture has already committed, or there are fewer
+than 40 visible scanlines left. A cold read is synchronous, so measure
+storage latency and check both total misses and missed refreshes.
+Keep prediction, offsets and rate limiting in the port.
+
 Poll touch input in the port after the regular host scan. Keep camera,
 input and object policy in the port. No callback may modify guest state.
 
