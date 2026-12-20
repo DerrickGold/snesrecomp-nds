@@ -19,6 +19,9 @@ static unsigned computed;
 #define SPC7_IPL_COMPUTED(n) (computed += (n))
 #endif
 #include "snesds_shared.h"
+#if SNESDS_APU_RECEIPTS
+#include "snesds_apu_receipts.h"
+#endif
 #include "snesrecomp/apu_packets.h"
 #undef SNESDS_SHARED_ARM7
 static struct {
@@ -26,6 +29,10 @@ static struct {
     SrApuPacketRequest request;
     uint8_t gap[SNESDS_PACKET_REPLY_OFFSET - SNESDS_PACKET_REQUEST_OFFSET - sizeof(SrApuPacketRequest)];
     SrApuPacketReply reply;
+#if SNESDS_APU_RECEIPTS
+    uint8_t reserve[SNESDS_RECEIPTS_OFFSET - SNESDS_PACKET_REPLY_OFFSET - sizeof(SrApuPacketReply)];
+    SnesDsApuReceipts receipts;
+#endif
 } shared;
 #define SNESDS_SHARED_ARM7 ((uintptr_t)&shared)
 #define SPC7_H
@@ -182,8 +189,23 @@ static void boot(void)
         result.elapsed_cycles = clock.elapsed;
         save(&expected);
         restore(&before);
+#if SNESDS_APU_RECEIPTS && SNESDS_ARM7_IPL_HANDSHAKE == 2
+        // Switching from scalar writes to computed IPL transfers must
+        // retire the tickets without fabricating driver read times.
+        if (packet == 1) {
+            CHECK(s_qt - s_qh == 2);
+            s_q[s_qh & (PORTQ - 1u)].ticket = 1;
+            s_q[(s_qh + 1u) & (PORTQ - 1u)].ticket = 2;
+        }
+#endif
         TransferPackets();
 #if SNESDS_ARM7_IPL_HANDSHAKE == 2
+#if SNESDS_APU_RECEIPTS
+        if (packet == 1) {
+            CHECK(shared.receipts.replies[0].flags == SNESDS_RECEIPT_COMPUTED);
+            CHECK(shared.receipts.replies[1].flags == SNESDS_RECEIPT_COMPUTED);
+        }
+#endif
         // Only pending writes are observable. The computed run skips materializing
         // writes that were consumed before the end of the packet.
         CHECK(s_qt == expected.s_qt && s_qh == expected.s_qh && s_qt - s_qh <= PORTQ);
@@ -224,8 +246,9 @@ static void boundaries(void)
         const uint64_t when = s_now + (i >> 4) % 257;
         s_qh = UINT32_MAX - (i & (PORTQ - 1));
         s_qt = s_qh + 2;
-        s_q[s_qh & (PORTQ - 1)] = (PortWrite7){when,1,i & 2 ? s_in[1] : (uint8_t)rnd(), 0};
-        s_q[(s_qh + 1) & (PORTQ - 1)] = (PortWrite7){when,0,token, 0};
+        s_q[s_qh & (PORTQ - 1)] = (PortWrite7){.visible_after = when, .port = 1,
+            .val = i & 2 ? s_in[1] : (uint8_t)rnd()};
+        s_q[(s_qh + 1) & (PORTQ - 1)] = (PortWrite7){.visible_after = when, .port = 0, .val = token};
         SrApuPacketRequest request = { .sample_clock = s_now >> 5, .dsp_slot = i & 31u,
             .port_clock = (s_now >> 5) + i % 8, .valid_mask = 7, .last_values = rnd(),
             .minimum_dwell = 128, .maximum_lead = 16384 };
@@ -298,8 +321,8 @@ static void guards(void)
     s_next_op = s_now + 1;
     s_qh = 0;
     s_qt = 2;
-    s_q[0] = (PortWrite7){s_now+8, 1, 0xab, 0};
-    s_q[1] = (PortWrite7){s_now+8, 0, token, 0};
+    s_q[0] = (PortWrite7){.visible_after = s_now+8, .port = 1, .val = 0xab};
+    s_q[1] = (PortWrite7){.visible_after = s_now+8, .port = 0, .val = token};
     PacketClock clock = new_clock(0);
     SrApuPacketRequest request = {0};
     SrApuPacketTiming timing = {0};

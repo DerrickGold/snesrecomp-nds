@@ -15,7 +15,7 @@ cd "$work"
 sh "$SNESDS_ROOT/tools/snesds" fixtures
 # Leave the stock stack guard intact. Keep the interpreter at -O2 and save
 # local RAM in the wrappers. The ordinary game build keeps its own settings.
-export SNESDS_STOCK_RAM=1 SPC7_OPT="-O2 -fno-inline-small-functions"
+export SNESDS_STOCK_RAM=1 SPC7_OPT="-O2 -fno-inline-small-functions -fno-guess-branch-probability"
 export SNESDS_ARM7_LOCAL_IRQ=1
 export SNESDS_ARM7_CFLAGS="-DSNESDS_STOCK_PACKED_IR=1 -DSNESDS_IRQ_PROBE=1 -Os -Werror"
 # Link a second copy of the same SDK dispatch routine for the main-RAM

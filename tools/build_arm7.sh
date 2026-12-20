@@ -38,20 +38,25 @@ case " ${SNESDS_CFLAGS:-} " in
     *" -DSNESDS_ARM7_PCM_STATS=1 "*|*" -DSNESDS_ARM7_PCM_STATS "*)
         SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS -DSNESDS_ARM7_PCM_STATS=1" ;;
 esac
-# Early sound replies: the ARM7 proves which port write an output latch echoes.
+# Both sides must agree on echo numbers and receipt tickets. Frame
+# windows and port filters are applied only by the ARM9 producer.
 for flag in ${SNESDS_CFLAGS:-}; do
-    case $flag in -DSNESDS_EARLY_ECHO_MASK=*) SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS $flag" ;; esac
+    case $flag in
+      -DSNESDS_EARLY_ECHO_MASK=*|-DSNESDS_APU_RECEIPTS|-DSNESDS_APU_RECEIPTS=*)
+        SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS $flag" ;;
+    esac
 done
 mkdir -p $O
 sdk_lib=$BLOCKSDS/libs/libnds/lib
 lib=$sdk_lib
+# Keep the hot loop small enough to leave space for the user stack.
+# Only spc7.c gets this option. An explicit SPC7_OPT, even empty, wins.
+SPC7_OPT=${SPC7_OPT--fno-guess-branch-probability}
 case "${SNESDS_ARM7_LOCAL_IRQ:-0}" in
   0) ;;
   1)
     # Keep the SDK dispatcher, thread notification and rescheduling path
     # local. Use a private archive, leaving the installed SDK intact.
-    # Reduce duplication in the ARM SPC loop without moving data or stacks.
-    SPC7_OPT="${SPC7_OPT:-} -fno-guess-branch-probability"
     lib=$O/local-irq
     mkdir -p "$lib"
     arm-none-eabi-objcopy \

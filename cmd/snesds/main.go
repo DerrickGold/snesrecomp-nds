@@ -33,6 +33,7 @@ var commands = []command{
 	{"fix-arm7", "CARTRIDGE", fixARM7},
 	{"fixtures", "", fixtures},
 	{"compare", "[--summary | --arm7 | --video | --scan] REFERENCE [DEVICE]", compare},
+	{"apu-receipts", "FILE", apuReceipts},
 	{"m7-report", "[--rows] [--images NEW_DIR] FILE", m7Report},
 	{"coverage-report", "[--core-lib ARCHIVE]... ELF MAP GEN_DIR NAME=FILE.cov...", coverageReport},
 	{"profile-report", "ELF DUMP [N]", profileReport},

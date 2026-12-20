@@ -53,6 +53,55 @@ uint32_t g_snesds_apu7_proven_reads;   // subset: an echo of this very write, wi
 
 static SnesDsShared *Sh(void) { return (SnesDsShared *)SNESDS_SHARED_ARM9; }
 
+#if SNESDS_APU_RECEIPTS
+#include "snesds_apu_receipts.h"
+#ifndef SNESDS_APU_RECEIPTS_FROM
+#define SNESDS_APU_RECEIPTS_FROM 0u
+#endif
+#ifndef SNESDS_APU_RECEIPTS_TO
+#define SNESDS_APU_RECEIPTS_TO UINT32_MAX
+#endif
+#ifndef SNESDS_APU_RECEIPTS_MASK
+#define SNESDS_APU_RECEIPTS_MASK 15u
+#endif
+_Static_assert(SNESDS_APU_RECEIPTS_FROM <= SNESDS_APU_RECEIPTS_TO &&
+               SNESDS_APU_RECEIPTS_MASK > 0 && SNESDS_APU_RECEIPTS_MASK <= 15,
+               "invalid audio trace window or port mask");
+extern uint32_t g_snesds_apu_trace_frame;
+uint32_t SnesDs_Clock(void);
+
+static SnesDsApuReceipts *ReceiptPage9(void)
+{
+    return (SnesDsApuReceipts *)(SNESDS_SHARED_ARM9 + SNESDS_RECEIPTS_OFFSET);
+}
+
+// The slot travels with the write, independently of any port echo number.
+// Packet requests have no individual ARM9 port writes. Count them separately.
+static void TraceCommand(uint32_t *message, bool packet)
+{
+    SnesDsApuReceipts *page = ReceiptPage9();
+    const uint32_t frame = g_snesds_apu_trace_frame;
+    if (frame < page->from || frame > page->to) return;
+    if (packet) {
+        ++page->packets;
+    } else {
+        const unsigned port = (*message >> 8) & 3u;
+        if (!(page->mask & (1u << port))) return;
+        ++page->scalar;
+        if (page->count == SNESDS_RECEIPTS_MAX) {
+            ++page->dropped;
+        } else {
+            SnesDsApuWrite *write = &page->writes[page->count];
+            *write = (SnesDsApuWrite){Sh()->ring_write + s_n, *message & 0x3ffu, frame,
+                SnesDs_Clock(), message[1], message[2], page->scalar, 0};
+            DC_FlushRange(write, sizeof *write);
+            *message |= (++page->count) << 10;
+        }
+    }
+    DC_FlushRange(page, 32);
+}
+#endif
+
 #if SNESDS_DSP_MIX_GUARD
 static uint8_t s_volume = kSnesDsVolumeMost;
 
@@ -93,6 +142,15 @@ void SnesDs_Apu7Init(bool live_ports)
 #endif
     SnesDsShared *sh = Sh();
     memset(sh, 0, sizeof *sh);
+#if SNESDS_APU_RECEIPTS
+    SnesDsApuReceipts *page = ReceiptPage9();
+    memset(page, 0, sizeof *page);
+    page->magic = SNESDS_RECEIPTS_MAGIC;
+    page->mask = SNESDS_APU_RECEIPTS_MASK;
+    page->from = SNESDS_APU_RECEIPTS_FROM;
+    page->to = SNESDS_APU_RECEIPTS_TO;
+    DC_FlushRange(page, sizeof *page); // before ARM7 takes ownership of its half
+#endif
     sh->spc_live_ports = live_ports;
 #if SNESDS_DSP_MIX_GUARD
     sh->volume_cut = VolumeCut();
@@ -170,6 +228,9 @@ static void SnesDs_Apu7Port(uint8_t port, uint8_t value, uint64_t target_sample)
     p[0] = (uint32_t)SNESDS_MSG_PORT << 28 | (uint32_t)(port & 3u) << 8 | value;
     p[1] = (uint32_t)target_sample;
     p[2] = (uint32_t)(target_sample >> 32);
+#if SNESDS_APU_RECEIPTS
+    TraceCommand(p, false);
+#endif
 #if SNESDS_RELAXED_PORTS
     s_port_at[port & 3u] = Sh()->ring_write + s_n;
 #if SNESDS_EARLY_ECHO_MASK
@@ -434,6 +495,9 @@ static void TransferPackets(const SrApuPacketRequest *request, SrApuPacketReply 
     *shared_request = *request;
     DC_FlushRange(shared_request, sizeof(*shared_request));
     *Reserve(1) = (uint32_t)SNESDS_MSG_PACKETS << 28;
+#if SNESDS_APU_RECEIPTS
+    TraceCommand(NULL, true);
+#endif
     Sync();
     PortsChanged();
     DC_InvalidateRange((void *)shared_reply, sizeof(*shared_reply));

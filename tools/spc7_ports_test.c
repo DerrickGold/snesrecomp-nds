@@ -9,7 +9,7 @@
 #include "snesds_shared.h"
 #include "snesrecomp/apu_packets.h"
 
-static uint8_t shared[SNESDS_RING_OFFSET + 4u * SNESDS_RING_WORDS] __attribute__((aligned(64)));
+static uint8_t shared[SNESDS_ARM7_PRIVATE_OFFSET] __attribute__((aligned(64)));
 #undef SNESDS_SHARED_ARM7
 #undef SNESDS_SHARED_ARM9
 #define SNESDS_SHARED_ARM7 ((uintptr_t)shared)
@@ -488,12 +488,94 @@ static void CheckVolume(void)
     assert(sh->ring_write == 10 && sh->ring_read == 9);
 }
 
+#if SNESDS_APU_RECEIPTS
+uint32_t g_snesds_apu_trace_frame;
+uint32_t SnesDs_Clock(void) { return 0x12345678; }
+
+static void CheckReceipts(void)
+{
+    SnesDsApuReceipts *p = ReceiptPage9();
+    assert(p->magic == SNESDS_RECEIPTS_MAGIC && !p->count);
+    p->mask = 8;
+    p->from = 20;
+    p->to = 21;
+    // The first tracked PORT crosses the 32-bit ring counter wrap.
+    Driver(3, 0x42000000);
+    assert(p->ready == SNESDS_RECEIPTS_MAGIC);
+    Sh()->ring_read = Sh()->ring_write = UINT32_MAX - 7u;
+    g_snesds_apu_trace_frame = 19;
+    SnesDs_Apu7Port(3, 0x42, 0);
+    g_snesds_apu_trace_frame = 20;
+    SnesDs_Apu7Port(1, 0x42, 0);
+    assert(!p->count);
+    SnesDs_Apu7Port(3, 0x42, 6);
+    SnesDsApuWrite *w = &p->writes[0];
+    SnesDsApuReceipt *r = &p->replies[0];
+    assert(p->count == 1 && !r->flags && w->frame == 20 && w->tick == 0x12345678);
+    assert(w->target_lo == 6 && w->port_value == 0x342 && w->ring_end == 1);
+    TIMER_DATA(0) = 10;
+    Drain();
+    assert(r->ring_end == w->ring_end && r->port_value == w->port_value);
+    assert(r->flags == SNESDS_RECEIPT_QUEUED && r->queued_tick == 10);
+    SnesDs_Apu7Run(192);
+    Drain();
+    assert(r->flags == SNESDS_RECEIPT_QUEUED); // a stale equal reply proves nothing
+    TIMER_DATA(0) = 47;
+    SnesDs_Apu7Run(128);
+    Drain();
+    unsigned flags = SNESDS_RECEIPT_QUEUED | SNESDS_RECEIPT_APPLIED |
+                     SNESDS_RECEIPT_READ | SNESDS_RECEIPT_MATCH;
+#if SNESDS_EARLY_ECHO_MASK & 8
+    flags |= SNESDS_RECEIPT_PROVEN;
+#endif
+    assert(r->flags == flags && r->applied_cycle > 192 && r->read_tick == 47);
+    assert(r->read_cycle >= r->applied_cycle && r->match_cycle == r->read_cycle + 3);
+    const SnesDsApuReceipt first = *r;
+
+    // Equal commands at one boundary. Only the second can be read.
+    g_snesds_apu_trace_frame = 21;
+    SnesDs_Apu7Port(3, 0x42, 0);
+    SnesDs_Apu7Port(3, 0x42, 0);
+    SnesDs_Apu7Run(128);
+    Drain();
+    assert(r[1].flags == (SNESDS_RECEIPT_QUEUED | SNESDS_RECEIPT_APPLIED | SNESDS_RECEIPT_REPLACED));
+    assert(r[2].flags == flags && r[2].read_cycle > first.read_cycle);
+    assert(r[2].ring_end != r[1].ring_end);
+    SnesDs_Apu7Port(3, 0x43, 100);
+    SnesDs_Apu7Reset();
+    Drain();
+    assert(r[3].flags == (SNESDS_RECEIPT_QUEUED | SNESDS_RECEIPT_CLEARED));
+    // The queue applies its oldest write under pressure. The trace never
+    // reuses a slot, and no missing ticket changes the audio stream.
+    Driver(3, 0);
+    for (unsigned i = 0; i <= PORTQ; ++i) SnesDs_Apu7Port(3, i, 10);
+    Drain();
+    assert(r[4].flags & SNESDS_RECEIPT_FORCED);
+    while (p->count < SNESDS_RECEIPTS_MAX) SnesDs_Apu7Port(3, 0x77, 10);
+    SnesDs_Apu7Port(3, 0x55, 10);
+    SnesDs_Apu7Run(512);
+    Drain();
+    assert(p->dropped == 1 && p->scalar == SNESDS_RECEIPTS_MAX + 1);
+    assert(s_out[3] == 0x55 && !memcmp(r, &first, sizeof first));
+    assert(!(r[SNESDS_RECEIPTS_MAX - 1].flags & SNESDS_RECEIPT_READ));
+    g_snesds_apu_trace_frame = 22;
+    SnesDs_Apu7Port(3, 0x66, 0);
+    Drain();
+    assert(p->dropped == 1);
+    SnesDs_Apu7Reset();
+    Drain();
+}
+#endif
+
 int main(void)
 {
     CheckVolume();
     SnesDs_Apu7Init(true);
     assert(!Sh()->volume_cut);
     SnesDs_Apu7SetLivePorts();
+#if SNESDS_APU_RECEIPTS
+    CheckReceipts();
+#endif
 #if SNESDS_EARLY_ECHO_MASK & 8
     CheckUnwritten();
     CheckDeferredWrite();

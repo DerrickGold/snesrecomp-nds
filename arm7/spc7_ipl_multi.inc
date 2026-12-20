@@ -281,6 +281,14 @@ ARM7_UPLOAD static unsigned IplBytes(SrApuPacketRequest *state,
 
 stop:
     if (!done) return 0;
+#if SNESDS_APU_RECEIPTS
+    // Computed uploads bypass the latch callbacks. Never attribute their
+    // reads to a previous command or invent per-byte timestamps.
+    CloseLatch(0, SNESDS_RECEIPT_COMPUTED);
+    CloseLatch(1, SNESDS_RECEIPT_COMPUTED);
+    if (q0->ticket) Receipt(q0->ticket)->flags |= SNESDS_RECEIPT_COMPUTED;
+    if (q1->ticket) Receipt(q1->ticket)->flags |= SNESDS_RECEIPT_COMPUTED;
+#endif
     s_in[0] = (uint8_t)in0;
     s_in[1] = (uint8_t)in1;
     s_out[0] = (uint8_t)out0;
@@ -316,10 +324,16 @@ stop:
     w->port = 1u;
     w->val = (uint8_t)data;
     w->number = 0;
+#if SNESDS_APU_RECEIPTS
+    w->ticket = 0;
+#endif
     w = &s_q[(s_qt - 1u) & (PORTQ - 1u)];
     w->visible_after = base + (uint32_t)visible;
     w->port = 0u;
     w->val = token;
     w->number = 0;
+#if SNESDS_APU_RECEIPTS
+    w->ticket = 0;
+#endif
     return done;
 }

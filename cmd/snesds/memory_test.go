@@ -51,6 +51,53 @@ func TestBuildMemorySelection(t *testing.T) {
 	}
 }
 
+// Stop at the SPC compile so this policy test needs no SDK or linker.
+func TestBuildArm7Options(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const opt = "-fno-guess-branch-probability"
+	for _, tc := range []struct{ name, setting, want string }{
+		{"default", "", opt}, {"empty", "SPC7_OPT=", ""}, {"custom", "SPC7_OPT=-Os", "-Os"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const gcc = `#!/bin/sh
+case " $* " in
+  *" -DSNESDS_APU_RECEIPTS=1 "*) ;;
+  *) exit 5 ;;
+esac
+case " $* " in
+  *" -DSNESDS_APU_RECEIPTS_FROM="*) exit 6 ;;
+  *" -marm "*"spc7.c "*) echo " $* "; exit 7 ;;
+  *" -fno-guess-branch-probability "*|*" -Os "*) exit 8 ;;
+esac
+exit 0
+`
+			if err := os.WriteFile(filepath.Join(dir, "arm-none-eabi-gcc"), []byte(gcc), 0755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("sh", filepath.Join(root, "tools/build_arm7.sh"))
+			cmd.Dir = dir
+			cmd.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH"), "SNESDS_RUNTIME=runtime", "WONDERFUL_TOOLCHAIN=" + dir,
+				"SNESDS_CFLAGS=-DSNESDS_APU_RECEIPTS=1 -DSNESDS_APU_RECEIPTS_FROM=42"}
+			if tc.setting != "" {
+				cmd.Env = append(cmd.Env, tc.setting)
+			}
+			out, err := cmd.CombinedOutput()
+			if err == nil || cmd.ProcessState.ExitCode() != 7 {
+				t.Fatalf("unexpected compile: %v: %s", err, out)
+			}
+			for _, flag := range []string{opt, "-Os"} {
+				if strings.Contains(string(out), " "+flag+" ") != (tc.want == flag) {
+					t.Errorf("wanted %q for SPC, got %s", tc.want, out)
+				}
+			}
+		})
+	}
+}
+
 // Exercise trial placement and the strict final link without a cross toolchain.
 // The fake compiler records the selected object and rejects a permissive final link.
 func arm9TestCommand(t *testing.T, report string, args ...string) *exec.Cmd {

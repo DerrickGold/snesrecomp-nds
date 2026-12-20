@@ -50,14 +50,21 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   transfers retain their deadlines. For comparison, add
   `-DSNESRECOMP_COALESCE_EXTERNAL_APU=0` to the runtime definitions.
   This setting is independent of `SNESDS_SPC_BATCHING`.
+- The ARM7 driver defaults to `-fno-guess-branch-probability` for
+  `spc7.c` in both RAM layouts. This reduces code duplication in the
+  hot loop. The linker still requires at least 1 KiB for the user stack.
+  Inspect `__sp_usr - __end__` in `arm7.map` after changing flags.
+  Setting `SPC7_OPT` replaces this default, including an empty value.
+- To investigate replay differences near port writes, capture a short
+  [ARM7 receipt trace](diagnostics/APU_RECEIPTS.md). Leave it off for
+  performance measurements.
 - For games with per-line DMA, try exporting `SNESDS_ARM7_LOCAL_IRQ=1`
   before sourcing `tools/env.sh`. Rebuild ARM7 and repack the cartridge.
   This opt-in keeps the BlocksDS interrupt dispatcher, four scheduler
   helpers and frequently used voice updates in ARM7 local RAM. The 1 kHz
   audio timer still runs. ARM7 publishes its cumulative timer cost once
   per VBlank. Input sampling stays at VBlank.
-  The build uses a private copy of the SDK archive and disables GCC's
-  branch probability guesses for the SPC file to fit the local code.
+  The build uses a private copy of the SDK archive.
   It checks the linked symbols and keeps the existing stack guard.
   If your SDK uses different sections, check `arm7.map` before adapting
   the placement rules. Compare [scanout and input](diagnostics/README.md#interrupts-and-input)

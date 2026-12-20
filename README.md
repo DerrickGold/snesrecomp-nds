@@ -60,7 +60,9 @@ The Go tests use only the standard library. The video tests check colour plane p
 
 The live port test runs the ARM9 queue and ARM7 interpreter together on
 the host. It checks synchronized reads, [optional early echo replies](PORTING.md#optional-live-port-timing),
-upload boundaries and the delay between sound commands.
+upload boundaries and the delay between sound commands. To trace when a
+game writes a byte, when ARM7 accepts it and when the SPC700 first reads
+it, use the opt-in [sound command trace](diagnostics/APU_RECEIPTS.md).
 
 During hardware Mode 7 scanout the renderer gives ARM9 main RAM priority.
 On leaving the affine scene it restores the previous priority. See the

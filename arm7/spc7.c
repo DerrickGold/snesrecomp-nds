@@ -59,7 +59,13 @@ static bool s_live_ports;
 // read acknowledges the participating latches. New input revokes old evidence.
 static uint8_t s_port_reads, s_port_ack, s_port_transactions[4], s_port_echoes[4];
 
-typedef struct { uint64_t visible_after; uint8_t port, val, number; } PortWrite7;
+typedef struct {
+    uint64_t visible_after;
+    uint8_t port, val, number;
+#if SNESDS_APU_RECEIPTS
+    uint8_t ticket;
+#endif
+} PortWrite7;
 #define PORTQ 32u  // apu.c has 128; games keep a few pending; tunable: an overflow applies the oldest
 static PortWrite7 s_q[PORTQ];
 static uint32_t s_qh, s_qt;
@@ -130,6 +136,10 @@ static uint64_t s_now;               // cycles run so far (all cycles < s_now ar
 static bool s_sample_data_pending;
 static uint64_t s_next_op;           // cycle of the next opcode
 
+#if SNESDS_APU_RECEIPTS
+#include "spc7_receipts.inc"
+#endif
+
 // Boot ROM: copied from apu.c k_recomp_boot_rom (original firmware, not a Nintendo dump).
 static const uint8_t k_boot[0x40] = {
     0xcd,0xef,0xbd,0x20,0xe8,0x00,0xc6,0x1d,0xd0,0xfc,0xc6,0x8f,0xaa,0xf4,0x8f,0xbb,
@@ -186,6 +196,9 @@ static inline __attribute__((always_inline)) void DrainPorts(uint64_t t)
 {
     while (s_qh != s_qt && s_q[s_qh & (PORTQ - 1u)].visible_after < t) {
         ApplyPort(&s_q[s_qh & (PORTQ - 1u)]);
+#if SNESDS_APU_RECEIPTS
+        TraceApplied(&s_q[s_qh & (PORTQ - 1u)], (uint32_t)t, 0);
+#endif
         ++s_qh;
     }
 }
@@ -196,6 +209,10 @@ static uint8_t IoRead(uint16_t a)
     case 0xf2: return s_dsp_adr;
     case 0xf3: return Dsp7_Read((uint8_t)(s_dsp_adr & 0x7fu));
     case 0xf4: case 0xf5: case 0xf6: case 0xf7:
+#if SNESDS_APU_RECEIPTS
+        // Only tickets 1..63 are unread. A read sets the high bit.
+        if (s_latch_ticket[a - 0xf4u] - 1u < SNESDS_RECEIPTS_MAX) TraceRead(a - 0xf4u);
+#endif
         if (s_live_ports) {
             const uint8_t bit = (uint8_t)(1u << (a - 0xf4u));
             s_port_reads |= bit;
@@ -237,6 +254,10 @@ static void WriteControl(uint8_t v)
     }
     if (v & 0x10u) {
         s_in[0] = 0; s_in[1] = 0;
+#if SNESDS_APU_RECEIPTS
+        CloseLatch(0, SNESDS_RECEIPT_CLEARED);
+        CloseLatch(1, SNESDS_RECEIPT_CLEARED);
+#endif
         if (s_live_ports) { ForgetPort(0); ForgetPort(1); }
 #if SNESDS_EARLY_ECHO_MASK
         ForgetProof(0); ForgetProof(1);
@@ -244,6 +265,10 @@ static void WriteControl(uint8_t v)
     }
     if (v & 0x20u) {
         s_in[2] = 0; s_in[3] = 0;
+#if SNESDS_APU_RECEIPTS
+        CloseLatch(2, SNESDS_RECEIPT_CLEARED);
+        CloseLatch(3, SNESDS_RECEIPT_CLEARED);
+#endif
         if (s_live_ports) { ForgetPort(2); ForgetPort(3); }
 #if SNESDS_EARLY_ECHO_MASK
         ForgetProof(2); ForgetProof(3);
@@ -277,6 +302,9 @@ static void IoWrite(uint16_t a, uint8_t v)
             if (port == s_echo_port) s_echo_number = 0;
 #endif
         }
+#if SNESDS_APU_RECEIPTS
+        if ((s_latch_ticket[port] & RECEIPT_READ_BIT) && s_in[port] == v) TraceMatch(port);
+#endif
         break;
     }
     case 0xf8: case 0xf9: s_in[a - 0xf4u] = v; break;
@@ -375,6 +403,11 @@ static struct { bool on; uint16_t low, high, repl, addr; uint8_t n, bytes[16]; }
 #if defined(__arm__) && !defined(SNESDS_TEST_IPL_PACKETS)
 __attribute__((target("thumb"), optimize("Os"), noinline))
 #endif
+#if SNESDS_APU_RECEIPTS
+// Trace callbacks already run in main RAM. Keep this infrequent PC
+// check there too so the extra call sites leave the full ARM7 stack.
+ARM7_COLD
+#endif
 static void TrySwap(void)
 {
     if (s_cpu.pc < s_swap.low || s_cpu.pc > s_swap.high) return;
@@ -417,6 +450,9 @@ ARM7_COLD static void Reset(void)
     memset(s_timer, 0, sizeof s_timer);
     s_timer_sync = s_now = s_t = 0;
     s_next_op = 7;  // apu_reset: cpuCyclesLeft = 7
+#if SNESDS_APU_RECEIPTS
+    ClearReceipts();
+#endif
     s_qh = s_qt = 0;
     s_swap.on = false;
     s_sample_data_pending = false;
@@ -433,7 +469,13 @@ ARM7_UPLOAD
 #endif
 static void PushNumberedPort(uint8_t port, uint8_t val, uint8_t number, uint64_t target)
 {
-    if (s_qt - s_qh >= PORTQ) { ApplyPort(&s_q[s_qh & (PORTQ - 1u)]); ++s_qh; }
+    if (s_qt - s_qh >= PORTQ) {
+        ApplyPort(&s_q[s_qh & (PORTQ - 1u)]);
+#if SNESDS_APU_RECEIPTS
+        TraceApplied(&s_q[s_qh & (PORTQ - 1u)], (uint32_t)s_now, SNESDS_RECEIPT_FORCED);
+#endif
+        ++s_qh;
+    }
     // Drained by the first sample boundary at or after both the target sample and now.
     uint64_t at = target << 5;
     const uint64_t now_slot = (s_now + 31u) & ~(uint64_t)31u;
@@ -443,6 +485,9 @@ static void PushNumberedPort(uint8_t port, uint8_t val, uint8_t number, uint64_t
     w->port = port;
     w->val = val;
     w->number = number;
+#if SNESDS_APU_RECEIPTS
+    w->ticket = 0;
+#endif
     ++s_qt;
 }
 
@@ -455,6 +500,9 @@ static inline __attribute__((always_inline)) void PushPort(uint8_t port, uint8_t
 ARM7_COLD static void Upload(uint32_t entry, uint32_t requested_pc, uint32_t max_cycles,
                              uint32_t control, const uint32_t *stops, unsigned nstops)
 {
+#if SNESDS_APU_RECEIPTS
+    ClearReceipts();
+#endif
     s_qh = s_qt = 0;
     memset(s_in, 0, sizeof s_in);
     memset(s_out, 0, sizeof s_out);
@@ -800,6 +848,9 @@ ARM7_COLD void Spc7_Pump(void)
         s_vram7_code = true;
     }
 #endif
+#if SNESDS_APU_RECEIPTS
+    if (!sh->arm7_ready) ReceiptPage7()->ready = SNESDS_RECEIPTS_MAGIC;
+#endif
     sh->arm7_ready = 1;
     s_live_ports = sh->spc_live_ports;
     const volatile uint32_t *ring = (const volatile uint32_t *)(SNESDS_SHARED_ARM7 + SNESDS_RING_OFFSET);
@@ -814,6 +865,9 @@ ARM7_COLD void Spc7_Pump(void)
         case SNESDS_MSG_PORT:
             PushNumberedPort((uint8_t)((m >> 8) & 3u), (uint8_t)m, (uint8_t)(m >> 16),
                              RingWord(ring, r + 1) | (uint64_t)RingWord(ring, r + 2) << 32);
+#if SNESDS_APU_RECEIPTS
+            if ((m >> 10) & SNESDS_RECEIPTS_MAX) TraceQueued(m, r + 3u);
+#endif
             r += 3;
             break;
         case SNESDS_MSG_RESET: Reset(); r += 1; break;
