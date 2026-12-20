@@ -129,6 +129,10 @@ void SnesDs_SetVolume(int step) { (void)step; }
 void SnesDs_Apu7Init(bool live_ports)
 {
 #if SNESDS_ARM7_PCM_VRAM
+#if SNESDS_ARM7_PCM_BANK_D
+    // The ARM7 copies its upload code as soon as the header is published.
+    vramSetBankD(VRAM_D_ARM7_0x06000000);
+#else
     // The ARM7's sample cache: VRAM C at 0x06000000 and D at 0x06020000 on its bus.
     // Lend C before publishing the header: the ARM7 then copies its upload code there.
     vramSetBankC(VRAM_C_ARM7_0x06000000);
@@ -138,6 +142,7 @@ void SnesDs_Apu7Init(bool live_ports)
     // Bank D is the 3D texture slot (SnesDs_VideoHwInit); the cache keeps C only.
 #else
     vramSetBankD(VRAM_D_ARM7_0x06020000);
+#endif
 #endif
 #endif
     SnesDsShared *sh = Sh();

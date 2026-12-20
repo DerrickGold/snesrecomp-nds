@@ -17,6 +17,16 @@
 #error SNESDS_STOCK_RAM must be 1 (retail) or 0 (expanded emulator)
 #endif
 
+#ifndef SNESDS_ARM7_PCM_BANK_D
+#define SNESDS_ARM7_PCM_BANK_D 0
+#endif
+#if SNESDS_ARM7_PCM_BANK_D && (!SNESDS_STOCK_RAM || SNESDS_TOUCH_MENU || SNESDS_VIDEO_SW)
+#error Bank D audio requires stock tiled video and exclusive sub engine ownership
+#endif
+#if SNESDS_VIDEO_SPLIT_LCD && !SNESDS_ARM7_PCM_BANK_D
+#error Split LCD scanout needs bank C available for sub backgrounds
+#endif
+
 /* Reuse the end of the primary ROM cache for the two HBlank DMA tables.
  * Packed instruction images and native overlays already own that region. */
 #ifndef SNESDS_STOCK_RASTER_RESERVE
@@ -49,11 +59,16 @@
  * leaves unused. Main RAM keeps the pitch table, DSP events and echo lines. */
 #define SNESDS_ARM7_PCM_VRAM 1
 #define SNESDS_ARM7_PCM_VRAM_ADDR 0x06000000u
+/* Free C for the sub engine without moving the ARM7 index, executable
+ * upload window or sample base. Bank D replaces C in ARM7 slot zero. */
+#if SNESDS_ARM7_PCM_BANK_D && (SNESDS_M7_CAPTURE || SNESDS_3D_TEXTURES || SNESDS_VIDEO_DUAL_SCREEN)
+#error ARM7 bank D must be exclusively owned by the sample cache
+#endif
 /* A port that gives the 3D engine a texture bank (SNESDS_3D_TEXTURES) and
  * the diagnostic Mode 7 capture (SNESDS_M7_CAPTURE) take bank D back: the
  * cache then has bank C only. build_arm7.sh forwards both switches, so the
  * two processors agree. */
-#if SNESDS_M7_CAPTURE || SNESDS_3D_TEXTURES
+#if SNESDS_M7_CAPTURE || SNESDS_3D_TEXTURES || SNESDS_ARM7_PCM_BANK_D
 #define SNESDS_ARM7_PCM_VRAM_SIZE 0x20000u
 #else
 #define SNESDS_ARM7_PCM_VRAM_SIZE 0x40000u

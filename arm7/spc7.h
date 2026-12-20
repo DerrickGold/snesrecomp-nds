@@ -10,7 +10,7 @@
 // Code that loads and stores a lot during sound uploads runs from the VRAM lent to the ARM7,
 // where a nonsequential word access, such as the fetch after a load, store or branch, takes
 // 2 cycles instead of main RAM's 9 (melonDS timings). Without that VRAM it stays in main RAM.
-// Every ARM9 that publishes the shared header must lend VRAM C first (snesds/arm9/apu7_link.c).
+// Every ARM9 that publishes the shared header must map ARM7 slot zero first (snesds/arm9/apu7_link.c).
 #ifndef SNESDS_ARM7_UPLOAD_VRAM
 #define SNESDS_ARM7_UPLOAD_VRAM 0
 #endif

@@ -44,6 +44,8 @@ cc -std=c11 -O2 tools/video_plane_test.c -o /tmp/snesds-plane-test
 /tmp/snesds-plane-test
 cc -std=c11 -O2 tools/video_blank_test.c -o /tmp/snesds-blank-test
 /tmp/snesds-blank-test
+cc -std=c11 -O2 -Iinclude tools/video_split_test.c -o /tmp/snesds-split-test
+/tmp/snesds-split-test
 cc -std=c11 -O2 tools/video_refresh_test.c -o /tmp/snesds-refresh-test
 /tmp/snesds-refresh-test
 cc -std=c11 -O2 -Iinclude tools/touch_menu_test.c -o /tmp/snesds-menu-test

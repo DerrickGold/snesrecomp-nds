@@ -156,6 +156,24 @@
 #define SNESDS_VIDEO_M7_WINDOW 0
 #endif
 
+#if SNESDS_VIDEO_SPLIT_LCD
+#if SNESDS_OBJ_TABLES != 2 || !SNESDS_VIDEO_MODE0 || !SNESDS_VIDEO_M7_WINDOW || !SNESDS_VIDEO_M7_TILE0 || \
+    !SNESDS_RASTER_ROW_INDEX || !SNESDS_VIDEO_SPARSE_UPDATES || SNESDS_VIDEO_M7_SPLIT_ADD || \
+    SNESDS_PRESENT_ON_CHANGE || SNESDS_3D_LAYER || SNESDS_VIDEO_MODE2_TILT
+#error Split LCDs require two OBJ tables, indexed Mode 0/7 video, absolute origins, windows and tile-zero fill
+#endif
+#include "video_split.h"
+static SnesDsViews s_views;
+static bool s_capture_views;
+typedef struct {
+    uint32_t bg01, bg23, layout, affine_key;
+    uint16_t blend, level;
+    int8_t brightness;
+    uint8_t words, runs;
+    ViewTextRun text[kViewTextRuns];
+} LcdRaster;
+#endif
+
 extern Snes *g_snes;
 
 static SNESRECOMP_HOT_DISPATCH_BSS uint32_t s_line_gen, s_capture_gen, s_cgram_gen;
@@ -251,6 +269,11 @@ static void (*s_3d_refresh)(bool scene);
 
 enum {
     kBgCount = 3, kLines = 192, kRasterPaletteWords = 64,
+#if SNESDS_VIDEO_SPLIT_LCD
+    kCaptureRows = kSourceRows,
+#else
+    kCaptureRows = kLines,
+#endif
     kRasterRows = SNESDS_MODE7_RASTER_COPIES * kLines + 1,
     // Leave most of VBlank for the VRAM uploads, and a few lines for the
     // register writes that publish the completed frame.
@@ -292,6 +315,9 @@ static inline int LayerBpp(int mode, int layer)
 static inline int RowOffset(int k)
 {
 #if SNESDS_OBJ_TABLES > 1
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (s_capture_views) return 0;
+#endif
     if (s_bands) return k < kBandLines ? s_split_top : s_split_lower - kBandLines;
 #endif
     (void)k;
@@ -302,6 +328,9 @@ static inline int RowOffset(int k)
 static inline int DsLine(int row)
 {
 #if SNESDS_OBJ_TABLES > 1
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (s_capture_views) return (unsigned)row < kCaptureRows ? row : -1;
+#endif
     if (s_bands) {
         if (row >= s_split_top && row < s_split_top + kBandLines) return row - s_split_top;
         if (row >= s_split_lower && row < s_split_lower + kBandLines) return row - s_split_lower + kBandLines;
@@ -327,7 +356,18 @@ typedef struct {
     // Keep BG3 capture compact even when the exterior fill is enabled.
     // Only frames that need BG2 expand into the spare raster palette buffer.
     uint32_t affine[kRasterRows][kAffineWords];
-    uint32_t bgcnt[kRasterRows][2];    // BG0CNT|BG1CNT<<16, BG2CNT|BG3CNT<<16
+    union {
+        uint32_t bgcnt[kRasterRows][2];  // BG0CNT|BG1CNT<<16, BG2CNT|BG3CNT<<16
+#if SNESDS_VIDEO_SPLIT_LCD
+        uint32_t sub_display[kRasterRows];
+#endif
+    };
+#if SNESDS_VIDEO_SPLIT_LCD
+    bool paired;
+    uint8_t panel_key;
+    SnesDsPanelDraw panel;
+    LcdRaster lcd[2];
+#endif
     uint32_t dispcnt[kRasterRows];
 #if SNESDS_VIDEO_M7_SPLIT_ADD
     uint32_t backdrop[kRasterRows];
@@ -337,8 +377,8 @@ typedef struct {
     uint32_t window_dma[kLines + 1]; // window coordinates, or fixed-colour palette entries 240–241
     uint16_t bright[kRasterRows];    // MASTER_BRIGHT, including a repeat for a deferred VBlank
     int8_t bright_ch;                // the HBlank DMA channel that is free for it, or -1
-    FrameRegs regs[kLines];          // per-line frame registers, resolved in Prepare
-    uint8_t src[kLines];             // line whose regs/scroll line k repeats (k = its own)
+    FrameRegs regs[kCaptureRows];          // per-line frame registers, resolved in Prepare
+    uint8_t src[kCaptureRows];             // line whose regs/scroll line k repeats (k = its own)
     uint16_t changes;                // lines k > 0 with src[k] == k: 0 = uniform frame
     bool use_affine, use_fixed_window, use_raster_subtract;
 #if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
@@ -390,6 +430,11 @@ _Static_assert(sizeof(SplitRaster) <= 16384 && sizeof(FixedRaster) <= 16384,
 // Only non-affine frames use raster palette subtraction.
 typedef union {
     uint32_t palette[kLines + 1][kRasterPaletteWords];
+#if SNESDS_VIDEO_SPLIT_LCD
+    uint32_t lcd[2][kRasterRows * 16];
+    _Static_assert(2 * kRasterRows * 16 <= (kLines + 1) * kRasterPaletteWords,
+                   "split LCD streams must fit the existing raster scratch");
+#endif
 #if SNESDS_VIDEO_M7_TILE0
     uint32_t fill[kRasterRows * kFullFillWords];
 #endif
@@ -549,6 +594,19 @@ static inline void RestoreFixedTile(void)
     for (int row = 0; row < 8; row++) dst[row] = 0x11111111u;
 }
 
+#if SNESDS_VIDEO_SPLIT_LCD
+static uint16_t s_sub_oam[512] __attribute__((aligned(32)));
+static uint16_t s_main_cgram[256], s_sub_cgram[256] __attribute__((aligned(32)));
+static uint32_t s_main_gen, s_sub_gen;
+static bool s_sub_palette_dirty;
+static uint8_t s_sub_layers[3], s_sub_count;
+static uint16_t s_console_colors[256], s_console_control;
+static volatile bool s_halted;
+static bool SharedTextSource(const FrameRegs *, const uint8_t *, int);
+static void PrepareViews(LineTables *, const uint8_t *, int);
+static void StartViews(const LineTables *);
+static void SeedSubDisplay(void);
+#endif
 static volatile bool s_pending;  // a prepared frame waits for the next vblank
 static void VblankHandler(void);
 
@@ -957,6 +1015,12 @@ static bool ScanoutSpan(const Ppu *ppu, int line, unsigned count, const uint8_t 
     if (s_bg2_fixed || s_bg3_hud_rows) return false;
     const int end = line + (int)count;
 #if SNESDS_OBJ_TABLES > 1
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (s_capture_views) {
+        CaptureBand(ppu, line, end, m, 0, kCaptureRows);
+        return true;
+    }
+#endif
     if (s_bands) {
         if (s_split_top + kBandLines > s_split_lower) return false;
         CaptureBand(ppu, line, end, m, s_split_top, kBandLines);
@@ -1172,6 +1236,30 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
             if (!t->use_fixed_window) BG_PALETTE[241] = s_bg_pal_stage[241];
         }
     }
+#if SNESDS_VIDEO_SPLIT_LCD
+    // No old display DMA can overwrite the panel registers here.
+    if (t->panel && (!s_front || s_front->panel != t->panel ||
+                     s_front->panel_key != t->panel_key)) {
+        t->panel(t->panel_key, BG_MAP_RAM_SUB(21), (volatile uint32_t *)BG_TILE_RAM_SUB(3),
+                 BG_PALETTE_SUB);
+        REG_BG0CNT_SUB = BG_MAP_BASE(21) | BG_TILE_BASE(3) | BG_32x32 | BG_COLOR_16;
+        REG_BG0HOFS_SUB = REG_BG0VOFS_SUB = 0;
+        REG_BLDCNT_SUB = 0;
+        videoSetModeSub(MODE_0_2D | DISPLAY_BG0_ACTIVE);
+        setBrightness(2, 0);
+    }
+    if (t->paired) {
+#if SNESDS_VIDEO_M7_VRAM_G
+        s_staged_affine = NULL;
+#endif
+        StartViews(t);
+        return true;
+    }
+    if (!t->panel && s_front && (s_front->paired || s_front->panel)) {
+        videoSetModeSub(MODE_0_2D);
+        setBrightness(2, -16);
+    }
+#endif
     const bool uniform = t->changes == 0;  // every line repeats line 0's registers
     if (t->use_affine) {
         volatile void *affine = &REG_BG3PA;
@@ -2177,6 +2265,14 @@ static int PrepareMode0(const FrameRegs *r, uint8_t bg[kM0Layers])
         if (count == kM0Layers) { g_snesds_video_hw_stats.layer_conflicts++; break; }
         bg[count++] = (uint8_t)l;
     }
+    // A new permutation must also relocate cells untouched by the guest.
+#if SNESDS_VIDEO_SPLIT_LCD
+    static SnesDsTextIndex installed;
+    if (installed != s_views.text_index) {
+        for (int i = 0; i < kM0Layers; ++i) s_map_key[i] = 0;
+        installed = s_views.text_index;
+    }
+#endif
     // One tile area per distinct tile address.
     uint32_t area_base[kM0Layers];
     int areas = 0, area_of[kM0Layers];
@@ -2224,7 +2320,22 @@ static int PrepareMode0(const FrameRegs *r, uint8_t bg[kM0Layers])
                 for (int j = i; j < i + 8; j++) {
                     const uint16_t e = vram[(g.map_word + j) & 0x7fffu];
                     const uint16_t ds = (uint16_t)((e & 0xff) | hi[e >> 8] << 8 | palette);
-                    StageMapEntry(&s_map_upload[slot], dst, j, ds, rebuild);
+                    unsigned cell = j;
+#if SNESDS_VIDEO_SPLIT_LCD
+                    if (s_views.text_index) {
+                        unsigned dest = s_views.text_index(bg[slot], j);
+                        if ((dest >> 5) == (cell >> 5)) cell = dest;
+                        // Sparse spans must be submitted in ascending order.
+                        // A permutation can reverse cells, never whole rows.
+                        if (!rebuild && dst[cell] != ds) {
+                            const unsigned start = ((unsigned)j >> 5) * 16;
+                            MarkWords(&s_map_upload[slot], start, start + 16);
+                            dst[cell] = ds;
+                        }
+                        if (!rebuild) continue;
+                    }
+#endif
+                    StageMapEntry(&s_map_upload[slot], dst, cell, ds, rebuild);
                 }
             }
             s_map_key[slot] = key;
@@ -2371,6 +2482,12 @@ static void SnapObj(const Ppu *ppu, const FrameRegs *r)
     s_obj_live = 3;
     memcpy(s_oam_snap, ppu->oam, sizeof s_oam_snap);
     memcpy(s_high_snap, ppu->highOam, sizeof s_high_snap);
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (s_capture_views) {
+        memcpy(s_main_cgram, ppu->cgram, sizeof s_main_cgram);
+        s_main_gen = g_sr_ppu_cgram_gen;
+    }
+#endif
     s_obj_regs = *r;
     s_obj_snapped = true;
 #if SNESDS_PRESENT_ON_CHANGE
@@ -2402,6 +2519,16 @@ static void SnapObjLower(const Ppu *ppu, const FrameRegs *r, int k)
     }
     memcpy(s_oam_snap2, ppu->oam, sizeof s_oam_snap2);
     memcpy(s_high_snap2, ppu->highOam, sizeof s_high_snap2);
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (s_capture_views) {
+        s_sub_palette_dirty = !s_front || !s_front->paired || s_sub_gen != g_sr_ppu_cgram_gen;
+        if (s_sub_palette_dirty) {
+            memcpy(s_sub_cgram, ppu->cgram, sizeof s_sub_cgram);
+            s_sub_gen = g_sr_ppu_cgram_gen;
+            DC_FlushRange(s_sub_cgram, sizeof s_sub_cgram);
+        }
+    }
+#endif
     s_obj_regs2 = *r;
     s_obj_split = k;
 }
@@ -2426,6 +2553,9 @@ static int EmitObj(const uint16_t *oam, const uint8_t *high, const FrameRegs *r,
         if (x >= 256) x -= 512;
         int y = w0 >> 8;
         if (y + size > 256) y -= 256;
+#if SNESDS_VIDEO_SPLIT_LCD
+        if (!top && s_views.object_x) x = s_views.object_x(i, x, size, w1);
+#endif
         y -= RowOffset(top);
         if ((size != 8 && size != 16 && size != 32 && size != 64) || y >= bottom || y + size <= top || x + size <= 0)
             continue;
@@ -2627,6 +2757,10 @@ static void Apply3dUploads(void)
 
 void SnesDs_VideoHwInit(int crop_top)
 {
+#if SNESDS_VIDEO_SPLIT_LCD
+    s_console_control = REG_BG0CNT_SUB;
+    memcpy(s_console_colors, BG_PALETTE_SUB, sizeof s_console_colors);
+#endif
     s_default_crop_top = kCropTop = crop_top;
 #if SNESDS_STOCK_RAM
     memset(s_map_stage, 0, sizeof s_map_stage);
@@ -2980,7 +3114,13 @@ void SnesDs_VideoHwBeginScanout(void)
     }
 #endif
 #if SNESDS_OBJ_TABLES > 1
+#if SNESDS_VIDEO_SPLIT_LCD
+    s_views = (SnesDsViews){0};
+    s_capture_views = SnesDs_SplitViews(&s_views) && ValidViews(s_views);
+    s_bands = !s_capture_views && (s_bands_next || s_views.bands);
+#else
     s_bands = s_bands_next;
+#endif
 #endif
     // The staging buffers and back line table belong to the vblank handler until the
     // previous frame is shown.
@@ -3648,7 +3788,7 @@ static void ProjectScreenBg2(LineTables *t)
 // Prepare is single-threaded. The interrupt reads only the published tables.
 // Include an end sentinel, even if every row has different registers.
 _Static_assert(kLines <= UINT8_MAX, "source row index must hold the end sentinel");
-static uint8_t s_register_rows[kLines + 1];
+static uint8_t s_register_rows[kCaptureRows + 1];
 #endif
 
 #if SNESDS_SPARSE_AFFINE
@@ -3939,7 +4079,15 @@ void SnesDs_VideoHwPrepare(void)
 #if SNESDS_RASTER_ROW_INDEX
     int row_count = 0;
 #endif
-    const int register_lines = t->changes ? kLines : 1;
+#if SNESDS_VIDEO_SPLIT_LCD
+    t->panel = s_views.panel;
+    t->panel_key = s_views.panel_key;
+    t->paired = s_capture_views && s_obj_snapped && s_obj_split;
+    const int capture = t->paired ? kCaptureRows : kLines;
+#else
+    const int capture = kLines;
+#endif
+    const int register_lines = t->changes ? capture : 1;
     for (int k = 0; k < register_lines; k++) {
         if (t->src[k] != k) continue;  // repeats an earlier line
 #if SNESDS_RASTER_ROW_INDEX
@@ -3972,7 +4120,7 @@ void SnesDs_VideoHwPrepare(void)
         }
     }
 #if SNESDS_RASTER_ROW_INDEX
-    s_register_rows[row_count] = kLines;
+    s_register_rows[row_count] = capture;
 #endif
     for (int m = 0; m < 8; m++)
         if (modes_seen & (1u << m)) st->mode_frames[m]++;
@@ -4161,20 +4309,42 @@ void SnesDs_VideoHwPrepare(void)
 #if SNESDS_VIDEO_MODE0
     // A layer remap changes the source, but the physical palettes
     // remain valid for comparison. Only new slots need full writes.
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (t->paired && (!m7 || !SharedTextSource(m0, m0_bg, m0_count))) {
+        // Unsupported layouts retain the ordinary main-engine path.
+        t->paired = false;
+        for (row_count = 0; s_register_rows[row_count] < kLines; ++row_count) {}
+        s_register_rows[row_count] = kLines;
+    }
+    const uint16_t *colors = t->paired ? s_main_cgram : ppu->cgram;
+    const uint32_t color_gen = t->paired ? s_main_gen : g_sr_ppu_cgram_gen;
+    if (t->paired) {
+        s_sub_palette_dirty |= s_m0_pal_key != m0_pal_key;
+        memcpy(s_sub_layers, m0_bg, sizeof s_sub_layers);
+        s_sub_count = m0_count;
+    } else {
+        t->lcd[0].layout = t->lcd[1].layout = 0;
+        t->lcd[0].affine_key = t->lcd[1].affine_key = 0;
+    }
+#endif
     const bool remapped = s_m0_pal_key != m0_pal_key;
     if (!s_cgram_valid) s_m0_slots_initialized = 0;
     s_m0_pal_key = m0_pal_key;
 #else
     const bool remapped = false;
 #endif
-    if (!s_cgram_valid || remapped || g_sr_ppu_cgram_gen != s_cgram_gen ||
+#if !SNESDS_VIDEO_SPLIT_LCD
+    const uint16_t *colors = ppu->cgram;
+    const uint32_t color_gen = g_sr_ppu_cgram_gen;
+#endif
+    if (!s_cgram_valid || remapped || color_gen != s_cgram_gen ||
         s_subscreen_fallback != fallback || s_subtract_color != subtract ||
         s_bg2_backdrop != bg2_backdrop || s_fixed_add != fixed_add) {
         s_subtract_color = subtract;
         s_subscreen_fallback = fallback;
         s_bg2_backdrop = bg2_backdrop;
         s_fixed_add = fixed_add;
-        s_cgram_gen = g_sr_ppu_cgram_gen;
+        s_cgram_gen = color_gen;
         const bool force = !s_cgram_valid;
         s_cgram_valid = true;
 #ifdef SNESDS_FRAMETIME
@@ -4184,7 +4354,7 @@ void SnesDs_VideoHwPrepare(void)
         // repeats, and one change can affect several different DS palettes.
         const unsigned targets = fixed_add >> 16;
         const uint16_t add = (uint16_t)fixed_add;
-        const uint16_t *bg = ppu->cgram;
+        const uint16_t *bg = colors;
         if (subtract || (targets & 0x23u) || sub_bg2) {
             for (int i = 0; i < 256; i++) s_adjusted[i] = bg[i] & 0x7fff;
             if (subtract)
@@ -4198,20 +4368,20 @@ void SnesDs_VideoHwPrepare(void)
             bg = s_adjusted;
         }
         StageColors(&s_bg_colors, s_bg_pal_stage, bg, 256, force);
-        const uint16_t *obj_colors = ppu->cgram + 128;
+        const uint16_t *obj_colors = colors + 128;
         if (targets & 0x10u) {
             for (int i = 0; i < 128; ++i) s_adjusted[i] = obj_colors[i] & 0x7fff;
             for (int i = 64; i < 128; ++i) s_adjusted[i] = AddColor(s_adjusted[i], add);
             obj_colors = s_adjusted;
         }
         StageColors(&s_obj_colors, s_obj_pal_stage, obj_colors, 128, force);
-        const uint16_t *ext = ppu->cgram;
+        const uint16_t *ext = colors;
         bool add_ext = (targets & 4u) != 0;
 #if SNESDS_VIDEO_MODE0
         if (m0_count) { ext += m0_bg[0] * 32; add_ext = false; }
         for (int slot = 1; slot < m0_count; ++slot)
             StageColors(&s_m0_colors[slot - 1], s_m0_ext_stage[slot - 1],
-                        ppu->cgram + m0_bg[slot] * 32, 32, slot >= s_m0_slots_initialized);
+                        colors + m0_bg[slot] * 32, 32, slot >= s_m0_slots_initialized);
         if (m0_count > s_m0_slots_initialized) s_m0_slots_initialized = m0_count;
 #endif
         s_ext_colors.count = force ? kPaletteFull : 0;
@@ -4260,7 +4430,11 @@ void SnesDs_VideoHwPrepare(void)
     if (m7 && !t->changes) t->changes = 1;
 #endif
     const bool uniform = t->changes == 0;
+#if SNESDS_VIDEO_SPLIT_LCD
+    const int lines = uniform ? 1 : t->paired ? kCaptureRows : kLines;
+#else
     const int lines = uniform ? 1 : kLines;
+#endif
 #if SNESDS_VIDEO_MODE0
     if (m0)
         for (int k = 0; k < lines; k++) {
@@ -4300,6 +4474,14 @@ void SnesDs_VideoHwPrepare(void)
     // The first affine frame after tiled BG1 must flush both full planes,
     // even if the SNES did not touch VRAM while the DS page was borrowed.
     if (m7) PrepareMode7(m7, !s_m7_valid);
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (t->paired) {
+        t->use_affine = true;
+        s_bands_next = false;
+        PrepareViews(t, m0_bg, m0_count);
+        goto finish_picture;
+    }
+#endif
     SnesDs_Blend(mode1, L, m7 != NULL);
 #if SNESDS_VIDEO_M7_WINDOW
     // A fixed colour added to the floor inside the colour window, on some Mode 7 line.
@@ -4388,6 +4570,9 @@ void SnesDs_VideoHwPrepare(void)
 #if SNESDS_VIDEO_MODE3
     if (!m7 && !gpu) PrepareMode3Subtract(t, mode1, L, ppu);
 #endif
+#if SNESDS_VIDEO_SPLIT_LCD
+finish_picture:
+#endif
     s_obj_snapped = false;
     // Dirty bits are cleared once per frame, so anything not converted this frame may
     // now be stale: reconvert it in full the next time it is shown.
@@ -4427,6 +4612,12 @@ void SnesDs_VideoHwPrepare(void)
     // Subtract maps and the Mode 7 snapshot share storage between frames.
     s_m7_valid = m7 != NULL;
 
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (t->paired) {
+        if (!s_front || !s_front->paired) SeedSubDisplay();
+        goto flush_picture;
+    }
+#endif
     // Per-line DISPCNT and BGxCNT.
     t->use_affine = m7 != NULL;
 #if SNESDS_VIDEO_M7_SPLIT_ADD
@@ -4692,6 +4883,9 @@ void SnesDs_VideoHwPrepare(void)
     }
     if (!uniform && (t->use_fixed_window || t->use_layer_window))
         DC_FlushRange(t->window_dma, sizeof t->window_dma);
+#if SNESDS_VIDEO_SPLIT_LCD
+flush_picture:
+#endif
     FlushUpdates(&s_bg3_upload, s_bg3_tile_stage);
     for (int l = 0; l < 4; l++)
         FlushUpdates(&s_map_upload[l], s_map_stage[l]);
@@ -4800,6 +4994,10 @@ static void CopyUpdates(int channel, const WordUpdates *plan, const void *src, v
     }
 }
 
+#if SNESDS_VIDEO_SPLIT_LCD
+#include "video_split.inc"
+#endif
+
 static void UploadVideo(int channel)
 {
 #ifdef SNESDS_GPU_COMPOSITE
@@ -4812,6 +5010,11 @@ static void UploadVideo(int channel)
         }
     }
 #endif
+#if SNESDS_VIDEO_SPLIT_LCD
+    const bool paired = s_tables[s_back].paired;
+    const bool fresh = !s_front || !s_front->paired;
+    if (paired) UploadSubDisplay(channel, fresh);
+#endif
     CopyUpdates(channel, &s_bg3_upload, s_bg3_tile_stage, (uint8_t *)BG_GFX + kTileBase[2]);
 #if SNESDS_VIDEO_SPARSE_UPDATES
     const unsigned planes = Mode7NeedsTextPage(&s_tables[s_back]) ? 1 : 2;
@@ -4822,6 +5025,11 @@ static void UploadVideo(int channel)
         for (unsigned i = 0; i < p->count; ++i) {
             const unsigned first = p->ranges[i].first, size = p->ranges[i].end - first;
             CopyVideoWords(size >= kSmallUpload ? channel : -1, stage + first, dest + first, size);
+#if SNESDS_VIDEO_SPLIT_LCD
+            if (paired && !fresh)
+                CopyVideoWords(size >= kSmallUpload ? channel : -1, stage + first,
+                               (uint8_t *)BG_GFX_SUB + (plane ? kSubTiles7 : kMapM7) + first, size);
+#endif
         }
     }
 #else
@@ -4844,7 +5052,11 @@ static void UploadVideo(int channel)
                     (uint8_t *)SPRITE_GFX + half * sizeof s_obj_tile_stage[0]);
     if (s_bg2_band_bytes)
         CopyVideoWords(channel, s_bg2_band_map, (uint8_t *)BG_GFX + kMapM7, s_bg2_band_bytes);
-    WriteSpriteWords((volatile uint32_t *)OAM, s_oam_stage, s_oam_changed);
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (paired) CopyVideoWords(channel, s_oam_stage, OAM, 1024);
+    else
+#endif
+        WriteSpriteWords((volatile uint32_t *)OAM, s_oam_stage, s_oam_changed);
     if (s_bg_colors.count == kPaletteFull)
         CopyVideoWords(channel, s_bg_pal_stage, BG_PALETTE, sizeof s_bg_pal_stage);
     else if (s_bg_colors.count)
@@ -4969,6 +5181,17 @@ uint16_t SnesDs_VideoHwSampleRaster(void)
     const uint32_t bg01 = REG_BG0CNT | ((uint32_t)REG_BG1CNT << 16);
     const uint32_t bg23 = REG_BG2CNT | ((uint32_t)REG_BG3CNT << 16);
     if ((REG_DISPSTAT & DISP_IN_HBLANK) || line != REG_VCOUNT) return 0xffff;
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (t->paired) {
+        const LcdRaster *lcd = t->lcd;
+        const bool text = lcd->words == 16;
+        const uint32_t expected = text ? s_raster[t == &s_tables[1]].lcd[0][line * 16] : lcd->bg23;
+        unsigned mismatch = ((display ^ t->dispcnt[text ? line : 0]) & 0xff07u) != 0;
+        if (bg01 != lcd->bg01) mismatch |= 2;
+        if (bg23 != expected) mismatch |= 4;
+        return (uint16_t)(line | (mismatch << 8));
+    }
+#endif
     const unsigned bg = t->raster_bgcnt ? line : 0;
     const unsigned ds = t->raster_dispcnt ? line : 0;
     unsigned mismatch = 0;
@@ -5026,6 +5249,9 @@ static void VblankHandler(void)
 {
     extern u32 g_snesds_vblanks;
     g_snesds_vblanks++;
+#if SNESDS_VIDEO_SPLIT_LCD
+    if (s_halted) return;
+#endif
 #if SNESDS_3D_TEXTURES
     // First: these few words must land before the 3D engine starts at line 215.
     Apply3dUploads();

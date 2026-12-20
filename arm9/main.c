@@ -12,6 +12,9 @@
 #include "snesrecomp/game/bootstrap.h"
 #include "snesrecomp/game/runtime.h"
 #include "snesds_shared.h"
+#if SNESDS_VIDEO_SPLIT_LCD
+#include "snesds_split.h"
+#endif
 #ifdef SNESDS_ARM7_BENCH  // test builds: hand the ARM7 an ARAM image (build/spc/aram.bin) to benchmark
 __asm__(".section .rodata\n.balign 4\n.global g_snesds_bench_aram\ng_snesds_bench_aram: .incbin \"build/spc/aram.bin\"\n.text");
 extern const uint8_t g_snesds_bench_aram[0x10000];
@@ -170,6 +173,9 @@ __attribute__((noreturn)) static void SnesDs_Halt(u32 code, void *caller)
 {
     g_snesds_debug.exit_code = code;
     g_snesds_debug.exit_caller = (u32)caller;
+#if SNESDS_VIDEO_SPLIT_LCD
+    SnesDs_VideoHalt();
+#endif
     SnesDs_MenuClose();  // the message is on the console
     fflush(stdout);
     fflush(stderr);
@@ -344,12 +350,21 @@ int SnesDs_Run(const SnesDsGame *game)
 #ifdef SNESDS_APU_TRACE  // test builds: CPU port writes and uploads into the APU trace ring
     { extern void SnesDs_ApuTrace(unsigned kind, unsigned value); g_sr_apu_trace = SnesDs_ApuTrace; }
 #endif
-    // The text console uses VRAM H: stock-RAM builds give banks C and D to the ARM7.
     videoSetModeSub(MODE_0_2D);
+#if SNESDS_ARM7_PCM_BANK_D
+    // C owns sub BG. Keep the console map and font in reserved blocks so
+    // a log or a halt can never write over a live picture.
+    vramSetBankH(VRAM_H_LCD);
+    vramSetBankC(VRAM_C_SUB_BG);
+    vramSetBankI(VRAM_I_SUB_SPRITE);
+    PrintConsole *console = consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256,
+                                        22, 3, false, true);
+#else
     vramSetBankH(VRAM_H_SUB_BG);
     // The touch menu takes the room above the console's font and map.
     PrintConsole *console = consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, SNESDS_TOUCH_MENU ? 4 : 15, 0,
                                         false, true);
+#endif
     SnesDs_Apu7Init(game->spc_live_ports);  // before the runtime resets the APU: the ARM7 replays from here
     defaultExceptionHandler();  // red register dump on data/prefetch aborts
 #if SNESDS_VIDEO_SW

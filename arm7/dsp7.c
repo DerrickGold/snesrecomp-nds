@@ -48,7 +48,7 @@ extern char __vram7_end[];  // the ARM7's code in VRAM comes first (snesds/arm7/
 #define PCM_BASE ((int16_t *)(PCM_REGION + 0x400u))
 #endif
 #if SNESDS_ARM7_PCM_VRAM
-// Bank C alone when the ARM9 keeps bank D (snesds_shared.h).
+// The platform selects a contiguous one- or two-bank window (snesds_shared.h).
 #define PCM_END ((int16_t *)(PCM_REGION + SNESDS_ARM7_PCM_VRAM_SIZE))
 #else
 #define PCM_END ((int16_t *)(PCM_REGION + 0x40000u))
@@ -613,11 +613,10 @@ static void Tick(void) __attribute__((optimize("Os")));
 #if SNESDS_ARM7_PCM_STATS
 // The highest ARM7 load (replay plus S-DSP tick, like the stats panel) over
 // windows of 1024 S-DSP ticks.
-static void SampleLoad(uint32_t now)
+// Keep the once-per-second diagnostic calculation out of IRQ-local RAM.
+ARM7_COLD static void SampleLoad(uint32_t now)
 {
-    static uint32_t start, busy0, dsp0, ticks;
-    if (++ticks < 1024u) return;
-    ticks = 0;
+    static uint32_t start, busy0, dsp0;
     const SnesDsShared *sh = (const SnesDsShared *)SNESDS_SHARED_ARM7;
 #if SNESDS_ARM7_LOCAL_IRQ
     const uint32_t dsp = s_irq_ticks;
@@ -644,7 +643,8 @@ void Dsp7_Tick(void)
     {
         const uint32_t now = Clock7(), spent = now - t0;
         if (spent > PCM_STAT(dsp_tick_peak)) PCM_STAT(dsp_tick_peak) = spent;
-        SampleLoad(now);
+        static uint32_t ticks;
+        if ((++ticks & 1023u) == 0) SampleLoad(now);
     }
 #endif
 #if SNESDS_ARM7_LOCAL_IRQ

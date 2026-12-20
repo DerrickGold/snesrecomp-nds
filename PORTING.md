@@ -992,3 +992,65 @@ Check audio playback, stack space and upload time on hardware before relying
 on a timing gain. Earlier 4 MiB interpreter trials on the development branch
 reduced a boot ROM upload from 11.7 to 3.5 seconds in one port and from 12.9
 to 3.9 in another. A driver in sound RAM can see different results.
+
+## Split hardware scanout
+
+`SNESDS_ARM7_PCM_BANK_D=1` maps D at ARM7 slot zero before publishing
+the shared header. The 128 KiB window keeps the PCM index and optional
+upload code at their existing addresses. C backs sub backgrounds and
+I backs two interleaved 8 KiB sprite name tables. The console uses map block 22 and tile base 3.
+Measure peak usage with `SNESDS_ARM7_PCM_STATS=1` before adopting this
+layout. It excludes texture bank D, Mode 7 capture and the separate
+`SNESDS_TOUCH_MENU` implementation, which uses banks H and I.
+
+`SNESDS_VIDEO_SPLIT_LCD=1` additionally lets the port implement
+`SnesDs_SplitViews` from `include/snesds_split.h`. Supply two ordered,
+non-overlapping 256-wide viewports within 224 rows, each at least 96
+rows tall, or return false for ordinary scanout. This path targets
+indexed, sparse, absolute Mode 7 capture with tile-zero fill, colour
+windows, two OBJ snapshots and optional Mode 0 text bands. Use
+`SNESDS_STATS=0`. Call `SnesDs_VideoHalt` before a port-specific fatal
+report. The platform also calls it on exit and abort.
+
+By default a view scales its rows to the LCD. To keep native proportions,
+supply an `extend` callback. It receives the captured affine rows and
+space for `192 - top - rows` new rows. Keep the first four words in
+the same PA, PC, X, Y format as the capture. The renderer uses the
+last source row's layer controls for the extension. The colour window
+stays within its source interval, shifted by `window_y`. Set
+`lead` for additional text scenery above the first source row.
+`overlay` pins selected text layers at the LCD offset `overlay_y`. `hide` masks
+unwanted text layers for this view. Both masks use source BG bits.
+A port may also supply `object_y` to position native-size sprites
+independently of background scaling. To admit selected objects into
+the top margin, set `above_count` to the number of eligible leading
+OAM slots and provide an `above` filter. The filter receives the slot,
+raw position, size and tile/attribute word. Matching objects may have
+negative source origins, including when their Y coordinate wraps.
+
+The descriptor is cleared before each call. Set `bands` when returning
+false to use the preconfigured single-screen crops immediately. A port
+can supply a first-field `object_x` function and a Mode 0 `text_index`
+function on either layout. Both object placement functions receive
+source coordinates. Remap text cells only within each 32-cell row.
+The permutation must be stable for a given function pointer. Changing
+the pointer invalidates the converted maps, including unchanged cells.
+
+A port can replace the sub display on either layout with a static
+`panel`. The renderer calls it at publication during VBlank on entry
+and on changes of `panel_key`. Keep the drawing routine short and use
+only its captured key. It gets a 32×24 map at block 21, tile base 3
+and the standard sub BG palette. Preserve tiles 0–127 for the console.
+During paired output, graphics updates continue behind the panel.
+Returning to the sub view restores its palette and scanline streams.
+Poll touch input in the port after the regular host scan. Keep camera,
+input and object policy in the port. No callback may modify guest state.
+
+The two engines share converted maps and tiles. Each has a separate
+palette, OBJ list, window state and affine origins. Mode 0 layers must
+share a character base and map for the sub engine. Sub BG uses KiB 0–16
+for affine characters, 16–24 for a text map, 24–40 for the affine map,
+40–41 for the fill map and 64–128 for text characters. Bank H holds
+extended palettes. The two DMA tables share the raster palette buffer
+with unsplit frames. Each published table includes a repeat and a guard
+row. Verify both screens and audio under load on retail hardware.
