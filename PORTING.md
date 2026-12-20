@@ -98,6 +98,11 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   playback. Steps range from 0 (mute) to 10 (full gain, the default).
   With the guard disabled, the setter has no effect and
   `SnesDs_Volume()` returns 10.
+- During slow synchronous transfers the 1 kHz ARM7 mixer mutes hardware
+  channels when fewer than 1,024 SPC cycles are available beyond the
+  playback reserve. It continues applying due DSP writes and advancing
+  envelopes. A full tick restores the selected volume after processing
+  queued events. This also applies when the mixer guard is disabled.
 - Individual live port accesses are the default. After validating a game
   against that path, set `SNESDS_SPC_BATCHING=polls` before sourcing
   `tools/env.sh` to batch recognized port-compare waits, or set

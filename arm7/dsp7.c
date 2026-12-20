@@ -671,19 +671,19 @@ static void Tick(void)
         s_play = produced - LATENCY;
         s_playing = true;
     }
-    // A looped DS channel keeps playing at real time even when SPC production
-    // stops. Silence the mixer while the timeline is starved.
+    // Hardware channels loop in real time. A synchronous transfer can
+    // feed a few SPC cycles on every IRQ without ever running dry. Keep
+    // consuming those writes and envelope cycles under mute so the loop
+    // cannot ring indefinitely or build a backlog of old notes.
     const int32_t available = (int32_t)(produced - LATENCY / 4u - s_play);
-    if (available <= 0 || (s_starved && available < (int32_t)TICK)) {
+    const bool full_tick = available >= (int32_t)TICK;
+    if (!full_tick) {
         if (!s_starved) {
-#if SNESDS_DSP_MIX_GUARD
-            // The IPL transfer can stall for many frames before the first
-            // DSP event. There is no looping sound to silence at that point.
-            if (s_ev_head) REG_MASTER_VOLUME = 0;
-#else
+#if !SNESDS_DSP_MIX_GUARD
             s_master_volume = REG_MASTER_VOLUME;
-            REG_MASTER_VOLUME = 0;
 #endif
+            // A partial tick can include the very first key-on.
+            REG_MASTER_VOLUME = 0;
             s_starved = true;
 #if SNESDS_HW_TRACE
             ++((SnesDsShared *)SNESDS_SHARED_ARM7)->dsp_underruns;
@@ -692,9 +692,9 @@ static void Tick(void)
             ++PCM_STAT(dsp_starved);
 #endif
         }
-        return;
+        if (available <= 0) return;
     }
-    const uint32_t elapsed = available < (int32_t)TICK ? (uint32_t)available : TICK;
+    const uint32_t elapsed = full_tick ? TICK : (uint32_t)available;
     s_play += elapsed;
     if ((int32_t)(produced - s_play) > (int32_t)(4u * LATENCY)) s_play = produced - LATENCY;
     s_env_cycles += elapsed;
@@ -722,7 +722,7 @@ static void Tick(void)
         if (step_envelope) Envelope(v, vo);
         if (vo->mode && vo->vol_dirty) Volume(v, vo);
     }
-    if (s_starved) {
+    if (s_starved && full_tick) {
 #if SNESDS_DSP_MIX_GUARD
         REG_MASTER_VOLUME = s_mixer_gain;
 #else
