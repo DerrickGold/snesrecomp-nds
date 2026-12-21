@@ -146,6 +146,29 @@ static void CheckBatchedPoll(void)
     assert(apu.outPorts[3] == 0x43);
 }
 
+static void CheckChangedPoll(void)
+{
+    // Compare the same echo via both stop conditions. Include the high
+    // latch of a word and a non-uniform 2/3-cycle schedule.
+    for (unsigned width = 1; width <= 2; ++width) {
+        unsigned port = 4 - width;
+        uint16_t old = width == 1 ? 0x11 : 0x1155;
+        uint16_t next = width == 1 ? 0x42 : 0x4255;
+        Driver(3, 0x11550000);
+        SnesDs_Apu7Port(3, 0x42, 0);
+        unsigned n = PollChanged(&apu, port, width, old, 0x55555555u);
+        assert(n > 1 && n < 32);
+        assert(Spc7_Now() == 2 * n + (n + 1) / 2);
+        assert(apu.outPorts[3] == 0x42);
+        if (width == 2) assert(apu.outPorts[2] == 0x55);
+        assert(PollChanged(&apu, port, width, old, 0) == 1);
+        assert(PollChanged(&apu, port, width, next, 0) == 32);
+        Driver(3, 0x11550000);
+        SnesDs_Apu7Port(3, 0x42, 0);
+        assert(PollPorts(&apu, port, width, next, 0x55555555u) == n);
+    }
+}
+
 static void CheckDriverChanges(void)
 {
     static const SrSpcUploadContext upload;
@@ -591,6 +614,7 @@ int main(void)
     CheckEcho(RetiredWrite);
     CheckSynchronousReads();
     CheckBatchedPoll();
+    CheckChangedPoll();
     CheckDriverChanges();
 #if SNESDS_EARLY_ECHO_MASK & 8
     CheckProof();

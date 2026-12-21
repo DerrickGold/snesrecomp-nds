@@ -232,9 +232,12 @@ static uint8_t IoRead(uint16_t a)
     }
 }
 
-#if SNESDS_CHUNK_APU_TRANSFERS && SNESDS_ARM7_PACKET_BURST
-// Only the synchronous packet request can arm this stop. Port zero is
-// the only output observed by the host between successive packet beats.
+#if SNESDS_BATCH_APU_POLLS && SNESDS_ARM7_LIVE_BURST
+#define SPC7_LIVE_STOP 1
+static bool s_live_stop;
+#endif
+#if (SNESDS_CHUNK_APU_TRANSFERS && SNESDS_ARM7_PACKET_BURST) || defined(SPC7_LIVE_STOP)
+// Live polls can observe any output. The packet driver observes port zero.
 #define SPC7_POLL_STOP 1
 static enum { POLL_OFF, POLL_ARMED, POLL_WRITE, POLL_SLEEP } s_poll_stop;
 #endif
@@ -289,7 +292,11 @@ static void IoWrite(uint16_t a, uint8_t v)
     case 0xf4: case 0xf5: case 0xf6: case 0xf7: {
         const unsigned port = a - 0xf4u;
 #ifdef SPC7_POLL_STOP
-        if (!port && s_poll_stop == POLL_ARMED) s_poll_stop = POLL_WRITE;
+        if (s_poll_stop == POLL_ARMED && (!port
+#ifdef SPC7_LIVE_STOP
+            || s_live_stop
+#endif
+        )) s_poll_stop = POLL_WRITE;
 #endif
         s_out[port] = v;
         if (s_live_ports) {
@@ -560,11 +567,37 @@ static unsigned PollPorts(uint32_t message, uint32_t long_polls)
     const unsigned mask = (word ? 3u : 1u) << port;
     const uint16_t token = (uint16_t)message;
     for (unsigned count = 1; count <= 32; ++count, long_polls >>= 1) {
+#ifdef SPC7_LIVE_STOP
+        // A scalar first beat consumes any pending echo. Subsequent reads
+        // see the same value and no new echo until the next output write.
+        // Stop before STOP/SLEEP so they charge only their own scalar beat.
+        if (count == 2 && !s_swap.on && !s_cpu.stopped) {
+            const uint64_t start = s_now;
+            const unsigned cycles = 62u + __builtin_popcount(long_polls);
+            s_live_stop = true;
+            s_poll_stop = POLL_ARMED;
+            RunTo(start + cycles);
+            const unsigned reason = s_poll_stop;
+            s_poll_stop = POLL_OFF;
+            s_live_stop = false;
+            if (reason == POLL_ARMED) return 32;
+            // RunTo leaves s_now at start when interrupted. Locate the
+            // first beat ending strictly after the opcode started.
+            const unsigned at = (unsigned)((reason == POLL_WRITE ? s_t : s_next_op) - start);
+            unsigned prefix = 0;
+            while (count < 32 && prefix + 2u + (long_polls & 1u) <= at) {
+                prefix += 2u + (long_polls & 1u);
+                long_polls >>= 1;
+                ++count;
+            }
+            s_now = start + prefix;
+        }
+#endif
         RunTo(s_now + 2u + (long_polls & 1u));
         uint16_t value = s_out[port];
         if (word) value |= (uint16_t)s_out[port + 1u] << 8;
         ObservePorts(mask);
-        if (value == token) return count;
+        if ((value == token) != ((message & (1u << 19)) != 0)) return count;
     }
     return 32;
 }
@@ -614,7 +647,7 @@ static inline __attribute__((always_inline)) void PacketBeat(PacketClock *clock)
         s_now = end;
 }
 
-#if SNESDS_ARM7_NATIVE_IPL || defined(SPC7_POLL_STOP)
+#if SNESDS_ARM7_NATIVE_IPL || SNESDS_ARM7_PACKET_BURST
 // Compose exactly the same fixed-point beats as PacketBeat.
 static inline uint32_t PacketSpan(const PacketClock *clock, unsigned count, uint64_t *phase)
 {
@@ -636,7 +669,7 @@ static inline uint32_t PacketSpan(const PacketClock *clock, unsigned count, uint
 
 #endif
 
-#ifdef SPC7_POLL_STOP
+#if SNESDS_ARM7_PACKET_BURST
 // Until the interpreter writes $F4, an unmatched token remains unmatched
 // and the port-zero echo remains empty. Run the same opcodes, including
 // queued input deadlines, but only observe the first beat that can differ.
@@ -779,7 +812,7 @@ ARM7_UPLOAD static void TransferPackets(void)
 #endif
         unsigned polls = 0;
         do {
-#ifdef SPC7_POLL_STOP
+#if SNESDS_ARM7_PACKET_BURST
             if (!s_rom_readable) {
                 const unsigned span = BurstPolls(&clock, token, 256u - polls);
                 if (span) {

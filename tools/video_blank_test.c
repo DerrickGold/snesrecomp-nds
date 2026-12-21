@@ -69,7 +69,7 @@ static void CheckReplay(void)
     LineTables t;
     Band(&t);
     s_brightness = -5;
-    PrepareBlankLines(&t);
+    PlanBlankLines(&t, NULL);
     assert(t.bright_ch == 0 && !t.raster_scroll && !t.raster_bgcnt);
     assert(t.scroll[0][0] == 23 && t.bgcnt[0][0] == 1u << 16 && flushed == t.bright);
     EnableLayersEarly(t.dispcnt, kLines);
@@ -117,7 +117,7 @@ static void CheckChannels(void)
         // BG2's tile priority changes on a row with no captured register write.
         if (priority)
             for (int k = 24; k < 32; ++k) t.bgcnt[k][0] = 2u << 16;
-        PrepareBlankLines(&t);
+        PlanBlankLines(&t, NULL);
         assert(t.raster_scroll == scroll && t.raster_bgcnt == priority);
         assert(t.bgcnt[24][0] == (priority ? 2u : 1u) << 16);
         REG_VCOUNT = 192;
@@ -129,8 +129,39 @@ static void CheckChannels(void)
     }
 }
 
+static void CheckRuns(void)
+{
+    uint32_t seed = 77;
+    for (int i = 0; i < 1024; ++i) {
+        uint8_t runs[kLines + 1];
+        LineTables a = {0};
+        a.raster_scroll = (i & 1) != 0;
+        a.raster_bgcnt = (i & 2) != 0;
+        a.use_fixed_window = (i & 4) != 0;
+        unsigned count = 0;
+        for (int k = 0; k < kLines; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            if (!k || (seed >> 28) < (unsigned)(1 + i % 16)) {
+                runs[count++] = (uint8_t)k;
+                a.regs[k].inidisp = seed >> 8;
+            }
+            int start = a.src[k] = runs[count-1];
+            a.dispcnt[k] = 0x1f00;
+            a.scroll[k][0] = start;
+            a.bgcnt[k][1] = start;
+        }
+        a.changes = count - 1;
+        runs[count] = kLines;
+        LineTables b = a;
+        PlanBlankLines(&a, NULL);
+        PlanBlankLines(&b, runs);
+        assert(!memcmp(&a, &b, sizeof a));
+    }
+}
+
 int main(void)
 {
+    CheckRuns();
     CheckReplay();
     CheckChannels();
     puts("Blank-line DMA, priority bands and two consecutive scans passed");

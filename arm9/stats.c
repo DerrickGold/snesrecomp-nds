@@ -82,6 +82,9 @@ static struct {
     u32 frame_busy_sum, frame_busy_max, frame_count;
     u32 rate_clock, rate_frames, fps_min10, fps_max10;
     u32 heap_peak;
+#if SNESDS_REPEAT_TILED_RASTER && SNESDS_RASTER_ROM_BYTES
+    u32 rom_ticks, late_irq, late_upload;
+#endif
 } s;
 
 // Bytes as "12.34M" (or "123K" below 1 MB), no floating point.
@@ -114,9 +117,12 @@ static struct {
 #endif
     u32 used, memory[9], arena, arena_free;
     u32 rom_capacity, rom_loads, rom_peak;
+#if SNESDS_REPEAT_TILED_RASTER && SNESDS_RASTER_ROM_BYTES
+    u32 io_percent, late_irq, late_upload;
+#endif
 } s_panel;
 static const uint8_t kPanelRows[] = {0,
-#if SNESDS_VIDEO_M7_STEP_DMA
+#if SNESDS_VIDEO_M7_STEP_DMA || (SNESDS_REPEAT_TILED_RASTER && SNESDS_RASTER_ROM_BYTES)
     1,
 #endif
     2, 3, 4, 5,
@@ -157,6 +163,19 @@ static void DrawNextRow(void)
                (unsigned long)(v->raster_late % 1000u));
         break;
     }
+#elif SNESDS_REPEAT_TILED_RASTER && SNESDS_RASTER_ROM_BYTES
+    case 1:
+#if SNESDS_TILED_RASTER_VRAM
+        printf("\x1b[1;0HIO%3lu%% IRQ%3lu DMA%3lu Lost%3lu ",
+               (unsigned long)s_panel.io_percent, (unsigned long)s_panel.late_irq,
+               (unsigned long)s_panel.late_upload,
+               (unsigned long)(g_snesds_video_hw_stats.raster_lost % 1000u));
+#else
+        printf("\x1b[1;0HROM IO %3lu%% IRQ %3lu DMA %3lu   ",
+               (unsigned long)s_panel.io_percent, (unsigned long)s_panel.late_irq,
+               (unsigned long)s_panel.late_upload);
+#endif
+        break;
 #endif
     case 2:
         printf("\x1b[2;0HFPS %2lu.%lu avg  %2lu-%2lu min/max ",
@@ -283,16 +302,32 @@ static void SamplePanel(u32 now)
 #endif
 #if SNESDS_ROM_SHADOW || SNESDS_ROM_PAGING
     const SnesDsRomShadowStats *rom_stats = &g_snesds_rom_shadow_stats;
+#if SNESDS_REPEAT_TILED_RASTER && SNESDS_RASTER_ROM_BYTES
+    const u32 late_irq = g_snesds_video_hw_stats.late_irq;
+    const u32 late_upload = g_snesds_video_hw_stats.late_upload;
+    s_panel.io_percent = Percent(rom_stats->read_ticks - s.rom_ticks, now - s.clock);
+    s_panel.late_irq = late_irq - s.late_irq;
+    s_panel.late_upload = late_upload - s.late_upload;
+    s.rom_ticks = rom_stats->read_ticks;
+    s.late_irq = late_irq;
+    s.late_upload = late_upload;
+#endif
     s_panel.rom_capacity = rom_stats->capacity_bytes;
     s_panel.rom_loads = rom_stats->loads;
     s_panel.rom_peak = rom_stats->worst_frame_loads;
 #if SNESDS_STOCK_RAM
     used += rom_stats->capacity_bytes;
+#if SNESDS_RASTER_ROM_BYTES
+    used -= rom_stats->borrowed_bytes; // already in video BSS
+#endif
 #if SNESDS_STOCK_NATIVE_CODE_CACHE
     used += SNESDS_STOCK_CODE_CACHE_SIZE;
 #endif
 #else
     known += rom_stats->capacity_bytes;
+#if SNESDS_RASTER_ROM_BYTES
+    known -= rom_stats->borrowed_bytes; // already in video BSS
+#endif
 #endif
 #endif
     s_panel.used = used;

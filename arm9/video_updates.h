@@ -42,15 +42,17 @@ static inline void ExpandTextScroll(uint32_t (*rows)[4], unsigned first, unsigne
 // independent values must stay intact whenever it is displayed.
 typedef struct { bool scroll, bgcnt, dispcnt; } TextRaster;
 
-static inline TextRaster StageTextControls(const uint8_t *src, unsigned lines,
+// When supplied, runs lists the source rows in order, from 0 through
+// the exclusive sentinel lines. The dense path also works without an index.
+static inline TextRaster StageTextControls(const uint8_t *src, const uint8_t *runs, unsigned lines,
                                             uint32_t (*scroll)[4], uint32_t (*bg)[2],
                                             uint32_t *display, uint32_t *window,
                                             uint32_t fourth_enable, const int8_t low_layer[2])
 {
     const int bg2 = low_layer[0], bg3 = low_layer[1];
     TextRaster change = {0};
-    for (unsigned k = 0; k < lines; ++k) {
-        if (src[k] != k) continue;
+    for (unsigned row = 0, k = 0; k < lines; k = runs ? runs[++row] : k + 1) {
+        if (!runs && src[k] != k) continue;
         if (bg2 >= 0) scroll[k][2] = scroll[k][bg2];
         if (bg3 >= 0) scroll[k][3] = scroll[k][bg3];
         change.scroll |= (bg3 < 0 && (display[k] & fourth_enable)) ||
@@ -60,8 +62,9 @@ static inline TextRaster StageTextControls(const uint8_t *src, unsigned lines,
         change.dispcnt |= display[k] != display[0];
     }
     if (!change.scroll && !change.bgcnt && !change.dispcnt && !window) return change;
-    for (unsigned k = 0, end; k < lines; k = end) {
-        for (end = k + 1; end < lines && src[end] != end; ++end) {}
+    for (unsigned row = 0, k = 0, end; k < lines; k = end) {
+        if (runs) end = runs[++row];
+        else for (end = k + 1; end < lines && src[end] != end; ++end) {}
         if (change.scroll) {
             if (bg3 < 0) ExpandTextScroll(scroll, k, end);
             else {
@@ -134,6 +137,7 @@ static inline void StageColors(PaletteChanges *updates, uint16_t *staged,
                                const uint16_t *colors, unsigned count, bool force)
 {
     updates->count = force ? kPaletteFull : 0;
+    if (!force && !memcmp(staged, colors, count * sizeof *staged)) return;
     for (unsigned i = 0; i < count; ++i)
         StageColor(updates, staged, i, colors[i] & 0x7fffu);
 }
@@ -431,13 +435,17 @@ static inline bool UseSpareTextPage(bool front_spare, bool available, bool valid
 {
     if (!available || !valid) return false;
     if (base != previous) return !front_spare;
+#if !SNESDS_TILED_RASTER_VRAM
     if (!front_spare) return false;
+#endif
+    // A scene can replace the tiles without moving their base address.
+    // For buffered tiled output either page can be the displayed one.
     for (unsigned g = 0; g < 32; ++g) {
         uint32_t needed = referenced ? referenced[g] : UINT32_MAX;
         if (shared) needed |= shared[g];
-        if (PendingTiles(dirty, base + g * 512u, 4, needed, synced[g])) return false;
+        if (PendingTiles(dirty, base + g * 512u, 4, needed, synced[g])) return !front_spare;
     }
-    return true;
+    return front_spare;
 }
 
 #endif // SNESDS_VIDEO_SPARSE_UPDATES
@@ -457,5 +465,22 @@ static inline void EnableLayersEarly(uint32_t *display, unsigned lines)
         display[k] |= next & ((~before2 & bg) | (~before1 & obj));
         before2 = before1;
         before1 = display[k];
+    }
+}
+
+// Only the last two lines of a constant display run can gain a bit
+// from the following run. Read the already adjusted preceding lines
+// even when two transitions are just one line apart. Never edit row 0.
+static inline void EnableRunsEarly(uint32_t *display, unsigned lines, const uint8_t *runs)
+{
+    const uint32_t bg = 0xf00u, obj = 0x1000u;
+    for (unsigned i = 1; runs[i] < lines; ++i) {
+        unsigned end = runs[i], k = end > 2 ? end - 2 : 1;
+        if (k < runs[i-1]) k = runs[i-1];
+        for (; k < end; ++k) {
+            const uint32_t next = (display[k+1] & (bg | obj)) |
+                                  (k+2 < lines ? display[k+2] & bg : 0u);
+            display[k] |= next & ((~display[k > 1 ? k-2 : 0] & bg) | (~display[k-1] & obj));
+        }
     }
 }

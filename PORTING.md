@@ -24,6 +24,29 @@ Both ARM7 programs load at `0x02380000`. The retail link limits the image to
 64 KiB. Check `build/game/game.map` and the matching ARM7 map before testing a
 flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
 
+### Reserving space alongside the stock ROM pager
+
+For a paged stock build, set `SNESDS_ROM_PRIMARY_BYTES` or
+`SNESDS_ROM_SECONDARY_BYTES` in the ARM9 compile definitions to limit how
+much of each fixed RAM region the pager can use. Each override must fit
+its region in whole pages. At least one page must remain across the two
+regions. Unset values preserve the original capacity. The bases stay fixed.
+The port owns any data it puts after the last usable page. Share the same
+definitions with game code that calculates these addresses and check the
+bounds at compile time. Rebuild the adapter and game together.
+
+### Reporting boot progress
+
+With `SNESDS_HAS_LOADING_CALLBACKS`, a port can set any of three optional
+`SnesDsGame` callbacks. ARM9 calls `loading_begin()` after video and stats
+initialization. During ROM verification, `loading_rom(bytes)` receives the
+cumulative byte count after each block, including a short final block.
+Paths that skip verification have no progress calls. Keep callbacks short
+and throttle redraws in the port. The adapter calls `loading_end(1)` after
+successful boot or `loading_end(0)` on handled startup errors. Keep the
+error message visible when cleaning up. Run `sh tools/rom_options_test.sh`
+to check cache boundaries and ROM verification with and without callbacks.
+
 ## 1. Establish the reference
 
 - Identify the region, revision, mapper, and headerless ROM hash. Save the
@@ -112,6 +135,12 @@ flashcart. The [timing probe](diagnostics/README.md) always builds for retail.
   Set `SNESDS_SPC_BATCHING=upload` to enable the packet transport without
   batching general port polls. This lets an adapter opt in only during a
   verified upload and use individual accesses for all other audio.
+  Use `SNESDS_SPC_BATCHING=upload-polls` for both IPL byte transfers and
+  bounded live polling. With a matching runtime, the compiler recognizes
+  long-address accumulator comparisons against the four hardware latches.
+  The first read is scalar. Each request observes up to 32 more reads,
+  stopping on equality for BNE or a change for BEQ. Rebuild both processors
+  together and check register traces and audio before enabling this in a port.
   The upload mode includes a guarded native slice for the shared SPC700
   boot ROM. Use `SNESDS_ARM7_CFLAGS=-DSNESDS_ARM7_NATIVE_IPL=0` to compare against the
   interpreter with the same packet transport. Rebuild ARM7 after changing it.
@@ -883,6 +912,13 @@ reason to publish, which saves a conversion. `deferred` counts them.
   (snesrecomp-go `docs/PROJECT_INTEGRATION.md`, "Bus specialisation"). Check a
   shipping build's WRAM and pixels against the bring-up build on the desktop
   first: it has no trace to debug with.
+- **ITCM placement for promoted routines.** When `SNESDS_ITCM_LIST` is exactly
+  `$SNESDS_ROOT/itcm_runtime.txt,$SNESDS_ROOT/itcm_compact.txt`, the ARM9
+  build adds [itcm_promoted.txt](itcm_promoted.txt) to the seed. This group
+  used 4,724 bytes before linker veneers in a stock ARM build. A custom
+  list, an empty selection or disabled placement stays under port control.
+  Include the file explicitly in a custom seed if there is room. Check the
+  final map and the boot heap after every change.
 - **ITCM.** `itcm_runtime.txt` lists the runtime functions every game's frame
   runs through: the scanline loop, plain returns, dispatch, the bus (about
   13 KB of the 32 KB). `itcm_compact.txt` adds the entry points only compact
@@ -1101,3 +1137,24 @@ for affine characters, 16–24 for a text map, 24–40 for the affine map,
 extended palettes. The two DMA tables share the raster palette buffer
 with unsplit frames. Each published table includes a repeat and a guard
 row. Verify both screens and audio under load on retail hardware.
+
+### Optional RAM sharing and raster timing
+
+Use these ARM9 definitions in SNESDS_CFLAGS after profiling a port. They are independent of the compiler and off by default.
+
+* `SNESDS_RASTER_ROM_BYTES` adds whole ROM page slots in unused palette raster scratch. The paged reader borrows memory only while the displayed frame permits it. The renderer invalidates borrowed mappings synchronously before preparing palette DMA or clearing scratch. Split LCD, separate stock raster reservations and Mode 7 fill or step DMA are incompatible. Check the final link and count the extra slot metadata in RAM.
+* `SNESDS_REPEAT_TILED_RASTER=1` duplicates tiled line tables so a delayed VBlank can defer an upload and repeat the displayed tables. This needs two raster copies and a single tiled output. Subtractive palette DMA has a single source and is excluded. An upload already in flight can still overrun. Consider sparse tile updates for scenes with frequent small changes.
+* With both options enabled, the stats panel reports the interval percentage spent on ROM page I/O, late IRQ count and late upload count. These counters exclude unrelated file reads.
+* `SNESDS_APU_STAGE_WORDS` sets ARM9 message staging capacity in 32-bit words. The default is 8192. Values down to 4098 must still fit every enabled message. Smaller buffers can trigger earlier publication. Repeat the ARM7 port tests with the chosen flags.
+
+### Tiled scanline tables in main background VRAM
+
+`SNESDS_TILED_RASTER_VRAM=1` is an opt-in ARM9 setting for a single tiled output. It requires `SNESDS_REPEAT_TILED_RASTER=1` with two raster copies. Reserve the last 16 KiB of the 256 KiB main BG space exclusively for this feature. Mode 0, Mode 2 tilt and 3D layers must be disabled. The normal BG2 band ends just below the reservation. No sprite bank or ARM7 space is required.
+
+Each line table owns one 8 KiB page. Simple scenes with changing scroll or layer visibility use DMA1 for scroll and DMA2 for display control. Do not borrow those channels during visible lines. The renderer stages a complete page including a repeated scan and the final row-zero guard before publishing. Windows, affine transforms, changing BG control words, per-line brightness and palette subtraction retain the general path. With sparse updates enabled the primary tiled layer also changes character pages on same-base edits when the spare is available.
+
+With the ROM loan stats panel enabled, Lost counts VBlanks where the raster channel expected for a local page was disabled. The count is cumulative modulo 1000. It does not detect a late transfer on an enabled channel. `tools/video_tiled_test.c` exercises page separation, row order and DMA assignment.
+
+### Grouping live SPC polls
+
+Ports that already batch APU polls can enable `-DSNESDS_ARM7_LIVE_BURST=1` in SNESDS_ARM7_CFLAGS. This leaves the wire format and 32-beat limit unchanged. The first read handles any outstanding echo. If it misses, the interpreter can run across unobservable beats until an output write or STOP/SLEEP. It then finishes the precise scalar beat and checks the remaining reads individually. A pending PC swap or stopped CPU retains the ordinary path. This is separate from packet burst mode. Run the scalar comparisons in `tools/spc7_packets_test.sh` and the live ring suite with the flag enabled before adopting it.

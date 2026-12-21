@@ -32,6 +32,9 @@ static void CheckTextPages(void)
     dirty[0] = 4; // tile 1 is outside the first layer's references
     assert(UseSpareTextPage(true, true, true, 0, 0, dirty, synced, needed, NULL));
     second[0] = 2;
+#if SNESDS_TILED_RASTER_VRAM
+    assert(UseSpareTextPage(false, true, true, 0, 0, dirty, synced, needed, second));
+#endif
     assert(!UseSpareTextPage(true, true, true, 0, 0, dirty, synced, needed, second));
     synced[0] |= 2;
     assert(!UseSpareTextPage(true, true, true, 0, 0, dirty, synced, needed, second));
@@ -131,6 +134,9 @@ static void CheckInactivePage(void)
                 assert(!memcmp(page[spare][n], src, 32));
             }
         }
+#if SNESDS_TILED_RASTER_VRAM
+        if (frame && available && frame % 101 && converted) assert(front != spare);
+#endif
         if (frame < 6) {
             const unsigned expected[] = {1024, 1024, 0, 2, 1, 0};
             assert(converted == expected[frame]);
@@ -272,7 +278,7 @@ static void CheckMode2(void)
     }
 }
 
-static void CheckTextControls(void)
+static void CheckTextControls(bool indexed)
 {
     enum { lines = 192, fourth = 1 << 11 };
     // Alternate frames reuse old back buffers. Compare every effective row
@@ -310,7 +316,12 @@ static void CheckTextControls(void)
         for (unsigned n = 0; n < 2; ++n)
             if (low[n] >= 0)
                 for (unsigned k = 0; k < lines; ++k) expected[k][2 + n] = expected[k][low[n]];
-        TextRaster flags = StageTextControls(src, lines, scroll, bg, disp, window ? win : NULL,
+        uint8_t runs[lines+1];
+        unsigned count = 0;
+        for (unsigned k = 0; k < lines; ++k)
+            if (src[k] == k) runs[count++] = k;
+        runs[count] = lines;
+        TextRaster flags = StageTextControls(src, indexed ? runs : NULL, lines, scroll, bg, disp, window ? win : NULL,
                                              fourth, low);
         const bool moving = move && (frame % 3 != 2 || low[0] < 0);
         assert(flags.scroll == (moving || (bg3 && low[1] < 0)));
@@ -325,6 +336,12 @@ static void CheckTextControls(void)
             assert(disp[flags.dispcnt ? k : 0] == ((show ? s : 0) | (bg3 ? fourth : 0)));
             if (window) assert(win[k] == frame * lines + s);
         }
+        uint32_t early[lines], full[lines];
+        for (unsigned k = 0; k < lines; ++k)
+            full[k] = early[k] = k == src[k] ? sample() : early[src[k]];
+        EnableLayersEarly(full, lines);
+        EnableRunsEarly(early, lines, runs);
+        assert(!memcmp(full, early, sizeof full));
         assert(scroll[lines][0] == UINT32_MAX && bg[lines][0] == UINT32_MAX);
         assert(disp[lines] == UINT32_MAX && win[lines] == UINT32_MAX);
     }
@@ -861,7 +878,8 @@ int main(void)
     CheckSteps();
     CheckPriority();
     CheckScroll();
-    CheckTextControls();
+    CheckTextControls(false);
+    CheckTextControls(true);
     CheckMode7Fill();
     CheckTextPages();
     CheckInactivePage();

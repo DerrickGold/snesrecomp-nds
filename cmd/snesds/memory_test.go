@@ -134,6 +134,9 @@ esac
 	write("tool", `#!/bin/sh
 case "$1:$2" in
   itcm-objects:seed.txt) echo seed.o ;;
+  itcm-objects:"$SNESDS_ROOT/itcm_runtime.txt,$SNESDS_ROOT/itcm_compact.txt,$SNESDS_ROOT/itcm_promoted.txt")
+    echo promoted >> trace
+    echo seed.o ;;
   itcm-objects:build/game/itcm.txt) echo placed.o ;;
   hold-layout:--reference)
     [ "$#" -eq 7 ] && [ "$3:$4:$5:$6:$7" = "$SNESDS_LAYOUT_REFERENCE:--map:build/game/game.map:--output:build/game/hold.ld" ] || exit 5
@@ -368,4 +371,55 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 			}
 		})
 	}
+}
+
+func TestSPCBatchingModes(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		mode                string
+		polls, packets, ipl bool
+	}{
+		{"", false, false, false}, {"off", false, false, false}, {"polls", true, false, false},
+		{"packets", true, true, false}, {"upload", false, true, true}, {"upload-polls", true, true, true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			cmd := exec.Command(sh, "-ec", `
+                . "$SNESDS_ROOT/tools/env.sh"
+                printf '%s\n' "$SNESDS_SPC_DEFS" "$SNESDS_RUNTIME_DEFS"
+            `)
+			cmd.Env = []string{"SNESDS_ROOT=" + root, "SNESDS_SPC_BATCHING=" + tc.mode}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatal(err, string(out))
+			}
+			for _, line := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+				for def, want := range map[string]bool{
+					"SNESDS_BATCH_APU_POLLS":      tc.polls,
+					"SNESDS_CHUNK_APU_TRANSFERS":  tc.packets,
+					"SNESRECOMP_APU_IPL_BYTES":    tc.ipl,
+					"SNESRECOMP_REMOTE_APU_POLLS": tc.polls || tc.packets,
+				} {
+					if strings.Contains(line, "-D"+def+"=1") != want {
+						t.Errorf("%s=%t in %q", def, want, line)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCompactPlacement(t *testing.T) {
+	cmd := arm9TestCommand(t, "", "-c", `
+        SNESDS_ITCM_LIST="$SNESDS_ROOT/itcm_runtime.txt,$SNESDS_ROOT/itcm_compact.txt"
+        export SNESDS_ITCM_LIST
+        exec sh "$SNESDS_ROOT/tools/build_arm9.sh"
+    `)
+	checkArm9Trace(t, cmd, "promoted\nlegacy\nfinal-map\n", true)
 }

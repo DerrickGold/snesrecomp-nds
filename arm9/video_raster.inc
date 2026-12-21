@@ -20,12 +20,12 @@ static void FlushRasterTable(void *table, size_t row_bytes, bool repeat_frame)
 // A DS line with no layers shows the backdrop colour; a blanked SNES line is black. When a
 // tiled frame has both visible and blanked lines, one DMA channel whose register group stays
 // constant darkens the blanked ones. With no channel free they keep the backdrop.
-static void PrepareBlankLines(LineTables *t)
+static void PlanBlankLines(LineTables *t, const uint8_t *runs)
 {
     t->bright_ch = -1;
     if (s_forced_blank || !t->changes || t->use_affine) return;
     unsigned blank = 0;
-    for (int k = 0; k < kLines && !blank; k++)
+    for (int i = 0, k = 0; k < kLines && !blank; k = runs ? runs[++i] : k+1)
         blank = t->src[k] == k && PPU_forcedBlank(&t->regs[k]);
     if (!blank) return;
     // No layer shows on a blanked line, so its scroll and control words are free: repeat
@@ -34,11 +34,17 @@ static void PrepareBlankLines(LineTables *t)
     while (shown < kLines && PPU_forcedBlank(&t->regs[t->src[shown]])) ++shown;
     if (shown == kLines) return;
     uint32_t scroll_change = 0, bgcnt_change = 0;
-    for (int k = 0; k < kLines; k++) {
+    // Only the text path with no priority bands supplies runs.
+    // Visible repeats cannot add changes. Blanked rows still need
+    // their neighbour values for every HBlank transfer.
+    for (int i = 0, k = 0, end; k < kLines; k = end) {
+        end = runs ? runs[++i] : k + 1;
         const int from = !k ? shown : k - 1;
         if (PPU_forcedBlank(&t->regs[t->src[k]])) {
-            if (t->raster_scroll || !k) memcpy(t->scroll[k], t->scroll[from], sizeof t->scroll[k]);
-            if (t->raster_bgcnt || !k) memcpy(t->bgcnt[k], t->bgcnt[from], sizeof t->bgcnt[k]);
+            for (int j = k; j < end; ++j) {
+                if (t->raster_scroll || !j) memcpy(t->scroll[j], t->scroll[from], sizeof t->scroll[j]);
+                if (t->raster_bgcnt || !j) memcpy(t->bgcnt[j], t->bgcnt[from], sizeof t->bgcnt[j]);
+            }
             continue;
         }
         // Priority bands can change BG control even on repeated SNES register rows.
@@ -57,8 +63,11 @@ static void PrepareBlankLines(LineTables *t)
     else return;
     const uint16_t dark = 2u << 14 | 16u;
     const uint16_t normal = s_brightness < 0 ? 2u << 14 | (uint16_t)-s_brightness : (uint16_t)s_brightness;
-    for (int k = 0; k < kLines; k++)
-        t->bright[k] = t->src[k] != k ? t->bright[k - 1] : PPU_forcedBlank(&t->regs[k]) ? dark : normal;
+    for (int i = 0, k = 0, end; k < kLines; k = end) {
+        end = runs ? runs[++i] : k + 1;
+        uint16_t value = PPU_forcedBlank(&t->regs[t->src[k]]) ? dark : normal;
+        for (int j = k; j < end; ++j) t->bright[j] = value;
+    }
     // A transition into Mode 7 can defer publication and leave the tiled
     // front frame's HBlank DMA running for another complete scan.
     FlushRasterTable(t->bright, sizeof t->bright[0], true);

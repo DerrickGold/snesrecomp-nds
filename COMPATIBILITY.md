@@ -66,7 +66,7 @@ To diagnose a mismatch, compare the same frame in a desktop build. Inspect `g_sn
 | Feature | Status | Behavior and limits |
 | --- | --- | --- |
 | SPC700 and live ports | Supported | Set `spc_live_ports` to use the [ARM7 processor](arm7/spc7.c) for actual port replies. The [lockstep test](tools/spc7_lockstep.sh) checks instructions, cycle counts and upload boundaries. |
-| Upload and poll batching | Experimental | Default `SNESDS_SPC_BATCHING=off` preserves individual accesses. `polls`, `packets` and `upload` require driver-specific validation. Start with [the audio checklist](PORTING.md#2-start-with-spc-on-arm7). |
+| Upload and poll batching | Experimental | Default `SNESDS_SPC_BATCHING=off` preserves individual accesses. `polls`, `packets`, `upload` and `upload-polls` require driver-specific validation. Start with [the audio checklist](PORTING.md#2-start-with-spc-on-arm7). |
 | S-DSP playback | Partial | [ARM7 audio](arm7/dsp7.c) maps BRR samples, loops, pitch, envelopes, stereo volume, noise and echo to DS channels. Echo routing and feedback are approximate. |
 | Exact S-DSP output | Unsupported | The DS channel path omits Gaussian interpolation, pitch modulation, echo FIR filtering and exact phase behavior. ENVX, OUTX and ENDX readback can differ. |
 

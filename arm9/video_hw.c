@@ -122,7 +122,7 @@
 // Reuse the source-row boundaries during preparation only. HBlank still
 // consumes a complete row table including every per-line affine origin.
 #ifndef SNESDS_RASTER_ROW_INDEX
-#define SNESDS_RASTER_ROW_INDEX 0
+#define SNESDS_RASTER_ROW_INDEX 1
 #endif
 #ifndef SNESDS_SPARSE_AFFINE
 #define SNESDS_SPARSE_AFFINE 0
@@ -215,6 +215,18 @@ SnesDsVideoHwStats g_snesds_video_hw_stats;
 #define SNESDS_VIDEO_SPARSE_UPDATES 0
 #endif
 
+#if SNESDS_RASTER_ROM_BYTES
+#if !SNESDS_ROM_PAGING || SNESDS_VIDEO_SPLIT_LCD || SNESDS_VIDEO_M7_TILE0 || SNESDS_VIDEO_M7_STEP_DMA || SNESDS_STOCK_RASTER_RESERVE
+#error Raster lending needs paged ROM and exclusive palette scratch
+#endif
+#include "rom_shadow.h"
+#endif
+#ifndef SNESDS_REPEAT_TILED_RASTER
+#define SNESDS_REPEAT_TILED_RASTER 0
+#endif
+#if SNESDS_REPEAT_TILED_RASTER && (SNESDS_MODE7_RASTER_COPIES < 2 || SNESDS_VIDEO_SPLIT_LCD || defined(SNESDS_RASTER_COMPOSITE))
+#error Tiled replay needs two raster copies and a single tiled output
+#endif
 #include "video_updates.h"
 #if SNESDS_VIDEO_M7_TILE0
 #include "video_m7_fill.h"
@@ -378,7 +390,7 @@ typedef struct {
     uint32_t split_scroll[kRasterRows];
     bool split_add;
 #endif
-    uint32_t window_dma[kLines + 1]; // window coordinates, or fixed-colour palette entries 240–241
+    uint32_t window_dma[SNESDS_REPEAT_TILED_RASTER ? kRasterRows : kLines + 1]; // window coordinates, or fixed-colour palette entries 240–241
     uint16_t bright[kRasterRows];    // MASTER_BRIGHT, including a repeat for a deferred VBlank
     int8_t bright_ch;                // the HBlank DMA channel that is free for it, or -1
 #if SNESDS_VIDEO_SPLIT_LCD
@@ -1112,6 +1124,14 @@ static void HblankStart(int ch, const uint32_t *line0, uint32_t words, volatile 
                  DMA_ENABLE | DMA_REPEAT | DMA_START_HBL | DMA_32_BIT | DMA_DST_RESET | words);
 }
 
+#if SNESDS_TILED_RASTER_VRAM
+#if !SNESDS_REPEAT_TILED_RASTER || SNESDS_VIDEO_MODE0 || SNESDS_VIDEO_MODE2_TILT || SNESDS_3D_LAYER || defined(SNESDS_GPU_COMPOSITE)
+#error Tiled VRAM raster needs repeated tables and exclusive ownership of the last 16 KiB of BG VRAM
+#endif
+_Static_assert(kBg2BandTiles + 1024 * 32 <= 240 * 1024, "band tiles overlap raster pages");
+#include "video_tiled.inc"
+#endif
+
 static bool RasterPublishWindow(unsigned line)
 {
     return line >= kLines && line <= kLastRasterPublishLine;
@@ -1286,6 +1306,12 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
         (s_front->paired || s_front->panel || s_front->system_panel)) {
         videoSetModeSub(MODE_0_2D);
         setBrightness(2, -16);
+    }
+#endif
+#if SNESDS_TILED_RASTER_VRAM
+    if (LocalTextRaster(t)) {
+        StartTextRaster(t);
+        return true;
     }
 #endif
     const bool uniform = t->changes == 0;  // every line repeats line 0's registers
@@ -2803,6 +2829,10 @@ void SnesDs_VideoHwInit(int crop_top)
 #if SNESDS_STOCK_RAM
     memset(s_map_stage, 0, sizeof s_map_stage);
 #if SNESDS_STOCK_RASTER_RESERVE
+#if SNESDS_RASTER_ROM_BYTES
+    _Static_assert(sizeof s_raster >= SNESDS_RASTER_ROM_BYTES, "raster loan exceeds video allocation");
+    SnesDs_RomRasterStorage(NULL);
+#endif
     memset(s_raster, 0, sizeof s_raster);
 #endif
 #if SNESDS_STOCK_HYBRID_IR_VIDEO_STAGE
@@ -3193,6 +3223,11 @@ void SnesDs_VideoHwBeginScanout(void)
         while (s_pending) swiIntrWait(INTRWAIT_KEEP_FLAGS, IRQ_VBLANK);
         g_snesds_idle_ticks += SnesDs_Clock() - t0;
     }
+#if SNESDS_RASTER_ROM_BYTES
+    // No pending frame remains. The IRQ can only restart the front.
+    // Never lend a palette table still owned by an HBlank channel.
+    if (!s_front || !s_front->use_raster_subtract) SnesDs_RomRasterStorage(s_raster);
+#endif
     s_regs_valid = false;
     s_bg2_raster = false;
 #ifdef SNESDS_RASTER_COMPOSITE
@@ -3447,6 +3482,9 @@ static void PrepareRasterSubtract(LineTables *t, int lines, bool enable)
             if (!(s_oam_stage[i * 4] & ATTR0_DISABLED) && (s_oam_stage[i * 4 + 2] & 0x4000u))
                 return;
 
+#if SNESDS_RASTER_ROM_BYTES
+    SnesDs_RomRasterStorage(NULL);
+#endif
     uint32_t (*rows)[kRasterPaletteWords] = s_raster[s_back].palette;
     uint8_t shade_row[32];
     memset(shade_row, 0xff, sizeof shade_row);
@@ -3846,7 +3884,7 @@ static void ProjectScreenBg2(LineTables *t)
 #if SNESDS_RASTER_ROW_INDEX
 // Prepare is single-threaded. The interrupt reads only the published tables.
 // Include an end sentinel, even if every row has different registers.
-_Static_assert(kLines <= UINT8_MAX, "source row index must hold the end sentinel");
+_Static_assert(kCaptureRows <= UINT8_MAX, "source row index must hold the end sentinel");
 static uint8_t s_register_rows[kCaptureRows + 1];
 #endif
 
@@ -4692,7 +4730,7 @@ finish_picture:
 #endif
 #endif
 #if SNESDS_RASTER_ROW_INDEX
-    for (int k = 0, row = 0; k < lines; k = sparse ? s_register_rows[++row] : k + 1) {
+    for (int k = 0, row = 0; k < lines; k = (sparse || text_runs) ? s_register_rows[++row] : k + 1) {
 #else
     for (int k = 0; k < lines; k++) {
 #endif
@@ -4844,8 +4882,13 @@ finish_picture:
     s_brightness = s_forced_blank ? -16 : PPU_brightness(brightness) * 16 / 15 - 16;
     // A HUD scroll split can leave all the control registers constant.
     // Use HBlank DMA for a register group only if one of its values changes.
+#if SNESDS_RASTER_ROW_INDEX
+    const uint8_t *runs = text_runs ? s_register_rows : NULL;
+#else
+    const uint8_t *runs = NULL;
+#endif
     if (text_runs) {
-        const TextRaster change = StageTextControls(t->src, lines, t->scroll, t->bgcnt,
+        const TextRaster change = StageTextControls(t->src, runs, lines, t->scroll, t->bgcnt,
             t->dispcnt, t->use_fixed_window || t->use_layer_window ? t->window_dma : NULL,
 #if SNESDS_3D_LAYER
             fourth_scroll, low_scroll);
@@ -4875,8 +4918,11 @@ finish_picture:
         t->raster_bgcnt = bgcnt_change != 0;
         t->raster_dispcnt = dispcnt_change != 0;
     }
-    PrepareBlankLines(t);
-    if (t->raster_dispcnt && !t->use_affine) EnableLayersEarly(t->dispcnt, (unsigned)lines);
+    PlanBlankLines(t, runs);
+    if (t->raster_dispcnt && !t->use_affine) {
+        if (runs) EnableRunsEarly(t->dispcnt, (unsigned)lines, runs);
+        else EnableLayersEarly(t->dispcnt, (unsigned)lines);
+    }
     t->window_dma[kLines] = t->window_dma[kLines - 1];
 #if SNESDS_SPARSE_AFFINE
 #if SNESDS_VIDEO_M7_SPLIT_ADD
@@ -4913,6 +4959,10 @@ finish_picture:
 #if !SNESDS_VIDEO_M7_TILE0 && !SNESDS_VIDEO_M7_WINDOW
     if (t->use_affine) t->raster_affine = !SetAffineLineStep(t);
 #endif
+#if SNESDS_TILED_RASTER_VRAM
+    if (LocalTextRaster(t)) StageTextRaster(t);
+    else
+#endif
 #if SNESDS_VIDEO_M7_STEP_DMA
     if (!t->compact)
 #endif
@@ -4931,7 +4981,7 @@ finish_picture:
         } else
 #endif
 #endif
-        if (t->raster_scroll) FlushRasterTable(t->scroll, sizeof t->scroll[0], t->use_affine);
+        if (t->raster_scroll) FlushRasterTable(t->scroll, sizeof t->scroll[0], t->use_affine || SNESDS_REPEAT_TILED_RASTER);
         if (t->raster_affine) {
 #if SNESDS_VIDEO_M7_VRAM_G
             PlanAffineUpload(t);
@@ -4943,11 +4993,11 @@ finish_picture:
 #endif
                 FlushRasterTable(&t->affine, sizeof t->affine[0], true);
         }
-        if (t->raster_bgcnt) FlushRasterTable(&t->bgcnt, sizeof t->bgcnt[0], t->use_affine);
-        if (t->raster_dispcnt) FlushRasterTable(&t->dispcnt, sizeof t->dispcnt[0], t->use_affine);
+        if (t->raster_bgcnt) FlushRasterTable(&t->bgcnt, sizeof t->bgcnt[0], t->use_affine || SNESDS_REPEAT_TILED_RASTER);
+        if (t->raster_dispcnt) FlushRasterTable(&t->dispcnt, sizeof t->dispcnt[0], t->use_affine || SNESDS_REPEAT_TILED_RASTER);
     }
     if (!uniform && (t->use_fixed_window || t->use_layer_window))
-        DC_FlushRange(t->window_dma, sizeof t->window_dma);
+        FlushRasterTable(t->window_dma, sizeof t->window_dma[0], SNESDS_REPEAT_TILED_RASTER);
 #if SNESDS_VIDEO_SPLIT_LCD
 flush_picture:
 #endif
@@ -5171,7 +5221,12 @@ static bool Commit(bool keep_raster)
     }
     // A VBlank that began on time can still run long. Keep the pending
     // frame and the active DMA stream until we can publish from row zero.
-    if (keep_raster && !RasterPublishWindow(REG_VCOUNT)) return false;
+    if (keep_raster && !RasterPublishWindow(REG_VCOUNT)) {
+#if SNESDS_REPEAT_TILED_RASTER
+        ++g_snesds_video_hw_stats.late_upload;
+#endif
+        return false;
+    }
     // Allow at least 32 lines before the register deadline for the final
     // 16 KiB DMA (about seven lines on hardware). Retry with the same
     // staged bytes on a late VBlank, without exposing them to tiled BG1.
@@ -5328,7 +5383,10 @@ static void VblankHandler(void)
     bool published = false;
 #endif
     const unsigned enter = REG_VCOUNT;
-    const bool keep_raster = (s_front && s_front->use_affine) ||
+    // Palette subtraction has only a single DMA source frame. Other
+    // tiled streams can survive a late VBlank when replay is enabled.
+    const bool keep_raster = (SNESDS_REPEAT_TILED_RASTER && (!s_front || !s_front->use_raster_subtract)) ||
+                             (s_front && s_front->use_affine) ||
                              (s_pending && s_tables[s_back].use_affine);
 #if SNESDS_M7_CAPTURE
     const LineTables *shown = s_front;
@@ -5341,6 +5399,15 @@ static void VblankHandler(void)
 #endif
     unsigned flags = s_pending ? SNESDS_TRACE_VIDEO_PENDING : 0;
     unsigned mode7_bytes = 0;
+#endif
+#if SNESDS_REPEAT_TILED_RASTER
+#if SNESDS_TILED_RASTER_VRAM
+    if (s_front && LocalTextRaster(s_front) &&
+        ((s_front->raster_scroll && !dmaBusy(1)) || (s_front->raster_dispcnt && !dmaBusy(2))))
+        ++g_snesds_video_hw_stats.raster_lost;
+#endif
+    if (!RasterPublishWindow(enter) || (s_pending && !s_uploaded && enter > kLastMode7UploadLine))
+        ++g_snesds_video_hw_stats.late_irq;
 #endif
     if (keep_raster && !RasterPublishWindow(enter)) {
         // The duplicate table can finish an active scan after a missed IRQ.

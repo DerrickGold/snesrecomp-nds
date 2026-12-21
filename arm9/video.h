@@ -25,6 +25,12 @@ void SnesDs_VideoPresent(void);
 
 typedef struct {
     uint32_t frames, tiles_converted, layer_conflicts;
+#if SNESDS_REPEAT_TILED_RASTER
+    uint32_t late_irq, late_upload;
+#if SNESDS_TILED_RASTER_VRAM
+    uint32_t raster_lost;
+#endif
+#endif
     uint32_t mode_frames[8];
     uint8_t last_bgmode, last_main, last_sub;
     uint32_t commits, maps_converted, unsplit_layers, priority_clamps;

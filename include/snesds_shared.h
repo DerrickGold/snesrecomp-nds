@@ -202,7 +202,7 @@ enum {
                           // address << 16, the bytes (padded)
     SNESDS_MSG_OBSERVE = 7, // low 4 bits: output latches read by the CPU
     SNESDS_MSG_PACKETS = 9, // request and reply are in the shared header
-    SNESDS_MSG_POLL = 8,    // token in bits 0–15, port in 16–17, word flag in 18; next word: cycle bitmap
+    SNESDS_MSG_POLL = 8,    // token in bits 0–15, port in 16–17, word flag in 18, stop on change in 19, then cycle bitmap
 };
 
 // The ARM9 writes only the first cache line and the ARM7 only the others, so the ARM9 can

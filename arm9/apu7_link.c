@@ -18,7 +18,12 @@
 
 // 32 KB: a full frame of RUN/PORT traffic is a few hundred words; uploads come in 16 KB
 // chunks (4098 words each) and flush to the ring as the stage fills.
-#define STAGE_WORDS (8u * 1024u)
+#ifndef SNESDS_APU_STAGE_WORDS
+#define SNESDS_APU_STAGE_WORDS (8u * 1024u)
+#endif
+#define STAGE_WORDS SNESDS_APU_STAGE_WORDS
+_Static_assert(STAGE_WORDS >= 2u + 16384u / 4u && STAGE_WORDS >= 3u + SR_SPC_UPLOAD_STOP_PC_MAX &&
+               STAGE_WORDS <= 8192u, "ARM9 stage must hold a complete ARAM transfer");
 static uint32_t s_stage[STAGE_WORDS];
 static uint32_t s_n, s_last_run = UINT32_MAX;
 static bool s_on;
@@ -465,11 +470,11 @@ static bool PortAcknowledged(uint8_t port)
 uint32_t g_snesds_apu7_poll_batches;
 uint32_t g_snesds_apu7_batched_reads;
 
-static unsigned PollPorts(Apu *apu, unsigned port, unsigned width,
-                          uint16_t token, uint32_t long_polls)
+static unsigned PollUntil(Apu *apu, unsigned port, unsigned width,
+                          uint16_t token, uint32_t long_polls, bool changed)
 {
     uint32_t *command = Reserve(2);
-    command[0] = (uint32_t)SNESDS_MSG_POLL << 28 | (width == 2u ? 1u << 18 : 0u) |
+    command[0] = (uint32_t)SNESDS_MSG_POLL << 28 | (changed ? 1u << 19 : 0u) | (width == 2u ? 1u << 18 : 0u) |
                  port << 16 | token;
     command[1] = long_polls;
     const SnesDsShared *sh = Sync();
@@ -484,6 +489,18 @@ static unsigned PollPorts(Apu *apu, unsigned port, unsigned width,
     g_snesds_apu7_batched_reads += sh->spc_poll_count;
     return sh->spc_poll_count;
 }
+
+static unsigned PollPorts(Apu *apu, unsigned port, unsigned width, uint16_t token, uint32_t cycles)
+{
+    return PollUntil(apu, port, width, token, cycles, false);
+}
+
+#ifdef SNESRECOMP_HAS_APU_POLL_CHANGED
+static unsigned PollChanged(Apu *apu, unsigned port, unsigned width, uint16_t token, uint32_t cycles)
+{
+    return PollUntil(apu, port, width, token, cycles, true);
+}
+#endif
 #endif
 
 #if SNESDS_CHUNK_APU_TRANSFERS
@@ -522,6 +539,9 @@ void SnesDs_Apu7SetLivePorts(void)
     s_backend.port_acknowledged = PortAcknowledged;
 #if SNESDS_BATCH_APU_POLLS
     s_backend.poll_ports = PollPorts;
+#ifdef SNESRECOMP_HAS_APU_POLL_CHANGED
+    s_backend.poll_changed = PollChanged;
+#endif
 #endif
 #if SNESDS_CHUNK_APU_TRANSFERS
     s_backend.transfer_packets = TransferPackets;
@@ -535,6 +555,9 @@ void SnesDs_Apu7SetPolicy(void (*policy)(Apu *, uint8_t, uint8_t))
     s_backend.read_ports = NULL;
     s_backend.port_acknowledged = NULL;
     s_backend.poll_ports = NULL;
+#ifdef SNESRECOMP_HAS_APU_POLL_CHANGED
+    s_backend.poll_changed = NULL;
+#endif
     s_backend.transfer_packets = NULL;
     g_sr_apu_backend = policy ? &s_backend : NULL;
 }

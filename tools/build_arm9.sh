@@ -131,6 +131,11 @@ link_arm9() {
 ITCM_OBJS=""
 if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
   lists=$SNESDS_ITCM_LIST
+  # The stock compact pair leaves room for promoted calls. Custom lists
+  # already budget for their own hot code and can opt in explicitly.
+  if [ "$lists" = "$S/itcm_runtime.txt,$S/itcm_compact.txt" ]; then
+    lists="$lists,$S/itcm_promoted.txt"
+  fi
   if [ -n "${SNESDS_FIT_REPORT:-}" ]; then
     trial=build/game/.fit
     mkdir "$trial"

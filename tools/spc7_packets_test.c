@@ -9,6 +9,8 @@
 #define SNESDS_ARM7_PACKET_BURST 1
 #endif
 #define SNESDS_TEST_IPL_PACKETS 1
+#define SNESDS_BATCH_APU_POLLS 1
+#define SNESDS_ARM7_LIVE_BURST 1
 #define SNESDS_CHUNK_APU_TRANSFERS 1
 #define SNESRECOMP_APU_IPL_BYTES 1
 #ifndef SNESDS_ARM7_IPL_HANDSHAKE
@@ -445,6 +447,39 @@ static unsigned individual(PacketClock *clock, uint8_t token, unsigned limit)
     return limit;
 }
 
+// Every live request has exactly 32 possible beat lengths. Compare the
+// complete machine at the first qualifying read or the timeout boundary.
+static void live_inputs(void)
+{
+    static Snapshot initial, expected;
+    unsigned cases = 0;
+    for (driver = 0; driver < DriverCount; ++driver)
+    for (trial = 0; trial < 192; ++trial) {
+        const uint32_t lengths = trial < 32 ? 1u << trial : rnd();
+        const unsigned port = trial % 4;
+        const bool word = (trial & 4) && port < 3;
+        const bool changed = (trial & 8) != 0;
+        driver_start(0x3a);
+        const uint16_t output = s_out[port] | (word ? s_out[port+1] << 8 : 0);
+        const uint16_t token = (trial & 16) ? output : 0x3a;
+        const uint32_t command = port << 16 | word << 18 | changed << 19 | token;
+        save(&initial);
+        for (prefix = 1; prefix <= 32; ++prefix) {
+            RunTo(s_now + 2u + ((lengths >> (prefix - 1u)) & 1u));
+            const uint16_t value = s_out[port] | (word ? s_out[port+1] << 8 : 0);
+            ObservePorts((word ? 3u : 1u) << port);
+            if ((value == token) != changed || prefix == 32) break;
+        }
+        save(&expected);
+        restore(&initial);
+        CHECK(PollPorts(command, lengths) == prefix);
+        CHECK(!s_live_stop && s_poll_stop == POLL_OFF);
+        compare(&expected);
+        ++cases;
+    }
+    printf("Verified %u live byte/word waits against scalar reads\n", cases);
+}
+
 // Restart at the same instruction for every prefix. Check the complete
 // machine at each poll, including the first poll observing a short-lived ACK.
 static void prefixes(PacketClock clock, uint8_t token)
@@ -641,6 +676,7 @@ int main(void)
     guards();
 #if SNESDS_ARM7_PACKET_BURST
     bursts();
+    live_inputs();
 #endif
     unmap_during_packet();
     return 0;

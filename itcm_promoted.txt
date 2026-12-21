@@ -1,0 +1,9 @@
+# Optional promoted entry, return and slow-path helpers for compact builds.
+?sr_promoted_call_open
+?sr_promoted_run
+?sr_promoted_call_index
+?sr_promoted_check
+?sr_promoted_jump
+?sr_promoted_read8
+?sr_promoted_read16
+?call_ended@call_boundary.o

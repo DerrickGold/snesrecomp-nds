@@ -22,7 +22,7 @@ extern const uint8_t g_snesds_bench_aram[0x10000];
 #include "snes/snes.h"
 #include "snes/apu.h"
 #include "rom_shadow.h"
-#include "sha256.h"
+#include "rom_verify.h"
 #if SNESDS_ROM_SHADOW
 #include "snes/rom.h"
 #endif
@@ -198,26 +198,6 @@ __attribute__((noreturn)) static void SnesDs_Halt(u32 code, void *caller)
 void __wrap_exit(int code) { SnesDs_Halt((u32)code, __builtin_return_address(0)); }
 void __wrap_abort(void) { SnesDs_Halt(0xABAB, __builtin_return_address(0)); }
 
-static bool VerifyRom(FILE *file, const char *expected)
-{
-    if (!expected || strlen(expected) != 64) return false;
-    static const char hex[] = "0123456789abcdef";
-    uint8_t bytes[1024], digest[32];
-    Sha256Context hash;
-    sha256_init(&hash);
-    size_t count;
-    while ((count = fread(bytes, 1, sizeof bytes, file)) != 0)
-        sha256_update(&hash, bytes, count);
-    if (ferror(file) || fseek(file, 0, SEEK_SET)) return false;
-    sha256_final(&hash, digest);
-    for (unsigned i = 0; i < sizeof digest; ++i) {
-        if (expected[2 * i] != hex[digest[i] >> 4] ||
-            expected[2 * i + 1] != hex[digest[i] & 15u])
-            return false;
-    }
-    return true;
-}
-
 bool SnesDs_ResolveLaunchPath(const char *argument, char *path, size_t capacity)
 {
     if (!argument) return false;
@@ -259,7 +239,7 @@ static FILE *OpenRom(const SnesDsGame *game, const char **path,
     FILE *file = fopen(*path, "rb");
     if (file) {
 #if SNESRECOMP_SUPERFX
-        if (game->gsu && !VerifyRom(file, expected)) {
+        if (game->gsu && !VerifyRom(file, expected, game->loading_rom)) {
             printf("Super FX ROM mismatch\n");
             fclose(file);
             return NULL;
@@ -293,7 +273,7 @@ static FILE *OpenRom(const SnesDsGame *game, const char **path,
         printf("Cannot open %s\n", *path);
         return NULL;
     }
-    if (!VerifyRom(file, expected)) {
+    if (!VerifyRom(file, expected, game->loading_rom)) {
         printf("ROM mismatch. Use the matching headerless ROM at %s\n", *path);
         fclose(file);
         return NULL;
@@ -390,8 +370,10 @@ int SnesDs_Run(const SnesDsGame *game)
     SnesDs_VideoHwInit(game->crop_top);
     SnesDs_VideoHwSetSplitCrop(game->split_top, game->split_lower);
 #endif
-    printf("%s (%s video)\n", game->title, SNESDS_VIDEO_SW ? "software" : "hardware");
+    if (game->loading_begin) printf("%s\n", game->title);
+    else printf("%s (%s video)\n", game->title, SNESDS_VIDEO_SW ? "software" : "hardware");
     SnesDs_StatsInit(console, game->title);  // after the banner: from here logs use the bottom 2 rows
+    if (game->loading_begin) game->loading_begin();
     g_snesds_debug.stage = 1;
 #if SNESDS_HW_TRACE
     SnesDs_ClockStart();
@@ -477,6 +459,7 @@ int SnesDs_Run(const SnesDsGame *game)
     }
 #endif
     if (!game->boot()) goto halt;
+    if (game->loading_end) game->loading_end(1);
 #if SNESDS_HW_TRACE
     SnesDs_HwTraceBoot(4);
 #endif
@@ -611,6 +594,7 @@ int SnesDs_Run(const SnesDsGame *game)
     }
 
 halt:
+    if (game->loading_end) game->loading_end(0);
 #if SNESDS_VIDEO_SPLIT_LCD
     SnesDs_VideoHalt();
 #endif

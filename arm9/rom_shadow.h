@@ -15,6 +15,9 @@ typedef struct SnesDsRomShadowStats {
     uint32_t populated_slots;
     uint32_t worst_frame_loads;
     uint32_t boot_loads;
+#if SNESDS_RASTER_ROM_BYTES
+    uint32_t borrowed_bytes, read_ticks;
+#endif
 } SnesDsRomShadowStats;
 
 extern SnesDsRomShadowStats g_snesds_rom_shadow_stats;
@@ -24,6 +27,10 @@ extern SnesDsRomShadowStats g_snesds_rom_shadow_stats;
 /* Takes ownership of file, including on failure. */
 bool SnesDs_RomPagedInit(FILE *file, SrRomInfo *info);
 bool SnesDs_RomPrefetch(uint32_t offset);
+#if SNESDS_RASTER_ROM_BYTES
+// Main thread only. Return the entire loan with NULL before staging DMA.
+void SnesDs_RomRasterStorage(void *memory);
+#endif
 #endif
 #if SNESDS_ROM_SHADOW
 /* raw is the file as loaded at boot. reference is the cart's normalized ROM

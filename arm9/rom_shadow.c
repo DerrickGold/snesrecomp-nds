@@ -31,15 +31,39 @@
 #define SNESDS_ROM_CACHE_SLOTS 48
 #endif
 
+// Limit the usable prefix without moving either physical reservation.
+// An adapter can store other data in the unused suffix of each run.
+#if SNESDS_STOCK_RAM
+#ifdef SNESDS_ROM_PRIMARY_BYTES
+_Static_assert(SNESDS_ROM_PRIMARY_BYTES <= SNESDS_STOCK_ROM_CACHE_SIZE &&
+               SNESDS_ROM_PRIMARY_BYTES % SNESDS_ROM_PAGE_BYTES == 0,
+               "primary pager budget must fit its reservation in whole pages");
+#else
+#define SNESDS_ROM_PRIMARY_BYTES SNESDS_STOCK_ROM_CACHE_SIZE
+#endif
+#ifdef SNESDS_ROM_SECONDARY_BYTES
+_Static_assert(SNESDS_ROM_SECONDARY_BYTES <= SNESDS_STOCK_ROM_CACHE2_SIZE &&
+               SNESDS_ROM_SECONDARY_BYTES % SNESDS_ROM_PAGE_BYTES == 0,
+               "secondary pager budget must fit its reservation in whole pages");
+#else
+#define SNESDS_ROM_SECONDARY_BYTES SNESDS_STOCK_ROM_CACHE2_SIZE
+#endif
+#endif
+
 enum {
     kPageSize = SNESDS_ROM_PAGE_BYTES,
 #if SNESDS_STOCK_RAM
     // Two fixed runs of pages (snesds_shared.h): the original reservation, then the
     // main RAM freed by moving the ARM7's sample cache into VRAM.
-    kFirstRunSlots = SNESDS_STOCK_ROM_CACHE_SIZE / kPageSize,
-    kCacheSlots = kFirstRunSlots + SNESDS_STOCK_ROM_CACHE2_SIZE / kPageSize,
+    kFirstRunSlots = SNESDS_ROM_PRIMARY_BYTES / kPageSize,
+    kCacheSlots = kFirstRunSlots + SNESDS_ROM_SECONDARY_BYTES / kPageSize,
 #else
     kCacheSlots = SNESDS_ROM_CACHE_SLOTS,
+#endif
+#if SNESDS_RASTER_ROM_BYTES
+    kMaxSlots = kCacheSlots + SNESDS_RASTER_ROM_BYTES / kPageSize,
+#else
+    kMaxSlots = kCacheSlots,
 #endif
     kUncached = UINT8_MAX,
 };
@@ -58,7 +82,7 @@ typedef struct RomSlot {
 
 _Static_assert(kPageSize > 0 && !(kPageSize & (kPageSize - 1u)),
                "ROM cache pages must be a power of two");
-_Static_assert(kCacheSlots > 0 && kCacheSlots < kUncached, "ROM cache slots must fit the page table");
+_Static_assert(kCacheSlots > 0 && kMaxSlots < kUncached, "ROM cache slots must fit the page table");
 #if SNESDS_STOCK_RAM
 #if SNESDS_STOCK_RASTER_RESERVE
 _Static_assert(SNESDS_STOCK_ROM_CACHE_SIZE % kPageSize == 0,
@@ -86,7 +110,10 @@ static struct {
     RomPatch *patches;
     size_t patch_count;
     uint8_t *bytes;
-    RomSlot slots[kCacheSlots];
+#if SNESDS_RASTER_ROM_BYTES
+    uint8_t *raster;
+#endif
+    RomSlot slots[kMaxSlots];
 #if !SNESDS_ROM_RRIP
     uint64_t access;
 #endif
@@ -105,10 +132,10 @@ static SNESRECOMP_HOT_DISPATCH_BSS struct {
     uint8_t *map;
     uint32_t count;
 #if SNESDS_ROM_RRIP
-    uint8_t priority[kCacheSlots];
+    uint8_t priority[kMaxSlots];
 #else
     uint32_t ticks;
-    uint16_t order[kCacheSlots];
+    uint16_t order[kMaxSlots];
 #endif
     uint8_t pages[SNESDS_DTCM_ROM_INDEX];
 } rom_index;
@@ -153,6 +180,9 @@ inline __attribute__((always_inline))
 #endif
 uint8_t *SlotBytes(unsigned slot)
 {
+#if SNESDS_RASTER_ROM_BYTES
+    if (slot >= kCacheSlots) return s.raster + (slot - kCacheSlots) * kPageSize;
+#endif
 #if SNESDS_STOCK_RAM
     if (slot >= kFirstRunSlots)
         return (uint8_t *)SNESDS_STOCK_ROM_CACHE2_ADDR + (slot - kFirstRunSlots) * kPageSize;
@@ -332,7 +362,8 @@ static const uint8_t *Page(uint32_t page)
 
         uint8_t *bytes = SlotBytes(slot);
         const size_t base = (size_t)page * kPageSize;
-#if SNESDS_HW_TRACE
+#if SNESDS_HW_TRACE || SNESDS_RASTER_ROM_BYTES
+        extern uint32_t SnesDs_Clock(void);
         const uint32_t start = SnesDs_Clock();
 #endif
         if (fseek(s.file, (long)(s.payload_offset + base), SEEK_SET) ||
@@ -342,6 +373,9 @@ static const uint8_t *Page(uint32_t page)
         }
 #if SNESDS_HW_TRACE
         g_snesds_trace_rom_ticks += SnesDs_Clock() - start;
+#endif
+#if SNESDS_RASTER_ROM_BYTES
+        g_snesds_rom_shadow_stats.read_ticks += SnesDs_Clock() - start;
 #endif
         for (size_t i = 0; i < s.patch_count; ++i) {
             const uint32_t position = s.patches[i].offset - base;
@@ -416,6 +450,41 @@ void sr_platform_rom_shadow_check_span(uint32_t offset, uint32_t length)
 #endif
 
 #if SNESDS_ROM_PAGING
+#if SNESDS_RASTER_ROM_BYTES
+_Static_assert(SNESDS_RASTER_ROM_BYTES % kPageSize == 0, "lend whole pages only");
+
+// Only the main thread changes ownership, outside all page accesses.
+// The borrowed slots form a suffix, so returning them never moves a
+// permanent slot. Drop all aliases before the renderer can write a word.
+void SnesDs_RomRasterStorage(void *memory)
+{
+    if (!s.file || s.raster == memory || s.page_count <= kCacheSlots) return;
+    SnesDsRomShadowStats *stats = &g_snesds_rom_shadow_stats;
+    while (stats->populated_slots > kCacheSlots) {
+        const unsigned slot = --stats->populated_slots;
+        const uint32_t page = s.slots[slot].page;
+        s.page_slots[page] = kUncached;
+        if (recent.page == page) {
+            recent.page = UINT32_MAX;
+            recent.bytes = NULL;
+        }
+        if (s.last_slot == slot) s.last_slot = kUncached;
+#if SNESDS_DTCM_ROM_INDEX
+#if SNESDS_ROM_RRIP
+        rom_index.priority[slot] = 0;
+#else
+        rom_index.order[slot] = 0;
+#endif
+#endif
+        ++stats->evictions;
+    }
+    s.raster = memory;
+    s.slot_count = memory ? (s.page_count < kMaxSlots ? s.page_count : kMaxSlots) : kCacheSlots;
+    stats->capacity_bytes = s.slot_count * kPageSize;
+    stats->borrowed_bytes = (s.slot_count - kCacheSlots) * kPageSize;
+}
+#endif
+
 bool SnesDs_RomPrefetch(uint32_t offset)
 {
     uint32_t page = offset / kPageSize;

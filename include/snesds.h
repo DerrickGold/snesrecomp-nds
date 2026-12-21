@@ -31,6 +31,8 @@ typedef struct {
     bool bg2_fixed;      // keep screen-space BG2 at the default crop
 } SnesDsViewport;
 
+#define SNESDS_HAS_LOADING_CALLBACKS 1
+
 typedef struct SnesDsGame {
     const char *title;            // boot line and stats banner
     const RtlGameModule *module;  // passed to RtlRegisterGame
@@ -77,6 +79,12 @@ typedef struct SnesDsGame {
 #endif
     // Optional bottom-screen menu with SNESDS_TOUCH_MENU=1 (include/touch_menu.h).
     const struct SnesDsMenu *menu;
+    // Optional synchronous ARM9 hooks. Begin follows video initialization.
+    // Progress reports cumulative bytes as the external ROM is verified.
+    // End receives 1 after boot or 0 on a handled boot failure.
+    void (*loading_begin)(void);
+    void (*loading_rom)(unsigned bytes);
+    void (*loading_end)(int success);
 } SnesDsGame;
 
 // Resolve the flashcart's argv[0] to a drive-qualified .nds path.

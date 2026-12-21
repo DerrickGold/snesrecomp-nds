@@ -5,6 +5,7 @@
  * Add -DSNESDS_ROM_RRIP=1 to check re-reference priorities. Use an
  * index of 4 instead of 8 to exercise a dynamically allocated map. */
 #include <assert.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,6 +19,9 @@
 
 /* Exercise the real pager and inspect even its private recency state. */
 static unsigned io;
+#if SNESDS_RASTER_ROM_BYTES
+uint32_t SnesDs_Clock(void) { return io; }
+#endif
 #define fseek(...) (++io, fseek(__VA_ARGS__))
 #define fread(...) (++io, fread(__VA_ARGS__))
 #include "../arm9/rom_shadow.c"
@@ -142,6 +146,27 @@ int main(void)
     Check(2 * kPageSize, 1, true); /* patched data */
     assert(SnesDs_RomPrefetch(2 * kPageSize + 1));
     assert(g_snesds_rom_shadow_stats.loads == loads + 1);
+#if SNESDS_RASTER_ROM_BYTES
+    // The last page is the recent-page shortcut. Poisoning returned
+    // video memory must not affect peeks, demand loads or patches.
+    static uint8_t scratch[SNESDS_RASTER_ROM_BYTES];
+    for (unsigned i = 0; i < 32; ++i) {
+        SnesDs_RomRasterStorage(scratch);
+        assert(s.slot_count == (kMaxSlots < pages ? kMaxSlots : pages));
+        for (unsigned j = 0; j < pages; ++j)
+            assert(sr_platform_rom_read8(j * kPageSize) == image[j * kPageSize]);
+        unsigned slot = s.slot_count - 1;
+        unsigned address = s.slots[slot].page * kPageSize;
+        assert(sr_platform_rom_read8(address) == image[address]);
+        SnesDs_RomRasterStorage(NULL);
+        memset(scratch, 0xcd, sizeof scratch);
+        assert(s.slot_count == kCacheSlots && g_snesds_rom_shadow_stats.populated_slots == kCacheSlots);
+        Check(address, 1, false);
+        assert(sr_platform_rom_read8(address) == image[address]);
+        sr_platform_rom_copy(0, actual, length);
+        assert(!memcmp(actual, image, length));
+    }
+#endif
     fclose(file);
     free(s.bytes);
     free(s.patches);

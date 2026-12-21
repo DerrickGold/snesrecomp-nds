@@ -22,8 +22,11 @@ case "$SNESDS_SPC_BATCHING" in
     off) SNESDS_SPC_DEFS= ;;
     polls) SNESDS_SPC_DEFS="-DSNESRECOMP_REMOTE_APU_POLLS=1 -DSNESDS_BATCH_APU_POLLS=1" ;;
     packets) SNESDS_SPC_DEFS="-DSNESRECOMP_REMOTE_APU_POLLS=1 -DSNESDS_BATCH_APU_POLLS=1 -DSNESDS_CHUNK_APU_TRANSFERS=1" ;;
-    upload) SNESDS_SPC_DEFS="-DSNESRECOMP_REMOTE_APU_POLLS=1 -DSNESRECOMP_APU_IPL_BYTES=1 -DSNESDS_CHUNK_APU_TRANSFERS=1" ;;
-    *) echo "SNESDS_SPC_BATCHING must be off, polls, packets, or upload" >&2; return 2 ;;
+    upload|upload-polls) SNESDS_SPC_DEFS="-DSNESRECOMP_REMOTE_APU_POLLS=1 -DSNESRECOMP_APU_IPL_BYTES=1 -DSNESDS_CHUNK_APU_TRANSFERS=1"
+        if [ "$SNESDS_SPC_BATCHING" = upload-polls ]; then
+            SNESDS_SPC_DEFS="$SNESDS_SPC_DEFS -DSNESDS_BATCH_APU_POLLS=1"
+        fi ;;
+    *) echo "SNESDS_SPC_BATCHING must be off, polls, packets, upload, or upload-polls" >&2; return 2 ;;
 esac
 
 # Compile both the game core and the adapter with the same runtime settings.
