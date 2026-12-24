@@ -41,6 +41,8 @@ type fastPlan struct {
 	Leave    []helper `json:"leave"`
 	Stay     []helper `json:"stay"`
 	Enter    []helper `json:"enter"` // fast bodies that take the room that is left
+
+	warm []string // what a header put there and has to keep there
 }
 
 // suffixRE is what the compiler adds to the name of a changed copy.
@@ -204,8 +206,12 @@ func (p fastPlan) coldHeader() string {
 	for _, name := range slices.Sorted(maps.Keys(names)) {
 		fmt.Fprintf(&b, "#define SNESDS_COLD_%s ~,\n", name)
 	}
+	enter := slices.Clone(p.warm)
 	for _, h := range p.Enter {
-		fmt.Fprintf(&b, "#define SNESDS_WARM_%s ~, __attribute__((section(\".itcm.%s\")))\n", h.Name, h.Name)
+		enter = append(enter, h.Name)
+	}
+	for _, name := range enter {
+		fmt.Fprintf(&b, "#define SNESDS_WARM_%s ~, __attribute__((section(\".itcm.%s\")))\n", name, name)
 	}
 	return b.String()
 }
@@ -224,9 +230,7 @@ func (p fastPlan) thinLists(paths []string) (string, error) {
 			return "", err
 		}
 		for line := range strings.Lines(text) {
-			key, _, _ := strings.Cut(line, "#")
-			name, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(key), "?"), "@")
-			if !names[name] {
+			if e, _ := parseEntry(line); e.hidden() || !names[e.Name] {
 				b.WriteString(strings.TrimRight(line, "\n") + "\n")
 			}
 		}

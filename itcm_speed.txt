@@ -1,0 +1,155 @@
+# Functions that are in ITCM for speed only, for snesds fit --itcm-marks. This is not a
+# list of what to place. With execution profiles, fit may move these out for others
+# (~), and a header can move those with + in. Without profiles nothing reads this file.
+#
+# No entry of the shared lists needs ITCM to work. The evidence:
+# - The linker script needs only .vectors at the start of ITCM and the bounds that crt0
+#   copies. Interrupt entry is libnds. Neither comes from a list, so fit cannot move it.
+# - The interrupt handlers of this platform call none of these: VblankHandler
+#   (arm9/video_hw.c, checked in the linked code of four games), PaceAlarm (arm9/main.c)
+#   and Vblank (arm9/video_dual.c).
+# - Nothing here replaces code in main RAM. arm9/overlay.c loads pages and is in no list.
+# - They are portable C, one section each. The runtime builds without ITCM, and
+#   SNESDS_NO_ITCM=1 links without any list. On two games such an image had the same guest
+#   WRAM at every frame. It ran every function of the first three lists from main RAM,
+#   except sr_bus0_read16_dp and sr_promoted_call_index, which their routes never call.
+# - run_ppu_scanout has a deadline, but a late line table is held for a frame and not
+#   lost. Split executors (cmd/snesds/fitpacked.go, SNESDS_ITCM_EXECUTOR) already ship
+#   with it in main RAM.
+# - All of itcm_superfx.txt is optional, and a port with its own 3D path leaves it out.
+#
+# A port that knows better adds !name to its own list. That always wins.
+
+# itcm_runtime.txt
+~+run_ppu_scanout@runner_ppu_services.o
+~+ppu_write
+~+ppu_runLine
+~+snes_setBeamPosition
+~sr_return_plain
+~sr_return_plain_long
+~paired_tail_plain
+~sr_dispatch_once_from
+~cpu_dispatch_pc_from
+~cpu_dispatch_has_entry
+~cpu_read8
+~cpu_read16
+~cpu_write8
+~cpu_write16
+~sr_bus0_read8
+~sr_bus0_read16
+~sr_bus0_read16_dp
+~sr_bus0_write8
+~sr_bus0_write16
+
+# itcm_compact.txt
+~sr_call_site
+~sr_function_enter_unnamed
+~sr_tail_transfer
+
+# itcm_promoted.txt
+~sr_promoted_call_open
+~sr_promoted_run
+~sr_promoted_call_index
+~sr_promoted_check
+~sr_promoted_jump
+~sr_promoted_read8
+~sr_promoted_read16
+~call_ended@call_boundary.o
+
+# itcm_superfx.txt
+~cpu_trace_block
+~cpu_trace_block_clocked
+~sr_gsu_step@gsu.o
+~sr_gsu_latch_rom@gsu.o
+~sr_gsu_linear_rom@gsu.o
+~sr_gsu_linear_rom_pair@gsu.o
+~sr_gsu_plot@gsu.o
+~sr_gsu_plot_span@gsu.o
+~sr_gsu_plot_rows@gsu.o
+~gsu_pixel_row@gsu.o
+~gsu_pixel_row.isra.0@gsu.o
+~gsu_pixel_commit@gsu.o
+~gsu_span_edge@gsu.o
+~fx_clear@program.o
+~fx_sz@program.o
+~fx_sz8@program.o
+~fx_linear@program.o
+~fx_cv@program.o
+~fx_sum16@program.o
+~fx_sum_cv@program.o
+~fx_sum_c@program.o
+~fx_ram_bank@program.o
+~fx_ram_word@program.o
+~fx_ram_store_word@program.o
+~fx_ram_read_pair@program.o
+~fx_ram_copy_pair@program.o
+~sr_product16@program.o
+~fx_load@program.o
+~fx_store@program.o
+~fx_q15_registers@program.o
+~fx_q15_value@program.o
+~fx_fill_loop@program.o
+~sr_gsu_run_indexed@program.o
+~fx_sum16.constprop.0@program.o
+~fx_sum16.constprop.1@program.o
+~fx_sum_cv.constprop.0@program.o
+~fx_sum_cv.constprop.1@program.o
+~fx_sum_c.constprop.0@program.o
+~fx_sum_c.constprop.1@program.o
+~fx_load.constprop.0@program.o
+~fx_load.constprop.1@program.o
+~fx_store.constprop.0@program.o
+~fx_store.constprop.1@program.o
+~fx_flag.constprop.0@program.o
+~fx_flag.constprop.1@program.o
+~fx_product.constprop.0@program.o
+~fx_product.constprop.1@program.o
+~fx_arithmetic.constprop.0@program.o
+~fx_arithmetic.constprop.1@program.o
+~fx_transfer.constprop.0@program.o
+~fx_transfer.constprop.1@program.o
+~fx_inc.constprop.0@program.o
+~fx_inc.constprop.1@program.o
+~fx_mult.constprop.0@program.o
+~fx_mult.constprop.1@program.o
+
+# Other functions that the runtime tags with SNESRECOMP_HOT_*. Those macros are empty
+# by default, so the section is a choice of this platform (snesds_runtime_config.h).
+~cpu_mirrors_to_p
+~cpu_p_to_mirrors
+~cpu_read16_bank_wrap
+~cpu_write_a_m
+~cpu_write_x_x
+~cpu_write_y_x
+~dispatch_cache_miss
+~+dma_vram_words
+~dsp1_read
+~dsp1_write
+~paired_tail_resolved
+~+snes_readReg_at
+~sr_bus_read16_fallback
+~sr_bus_read8
+~sr_bus_read8_paged_hirom
+~sr_bus_write16
+~sr_bus_write8
+~sr_call_row
+~sr_dsp1_project06_begin
+~sr_dsp1_project06_read
+~sr_dsp1_project06_results
+~sr_dsp1_project06_submit
+~sr_indirect_tail_transfer
+~sr_promoted_call_row
+~sr_promoted_call_site
+~sr_promoted_enter
+~sr_promoted_exit_nz
+~sr_promoted_exit_nzc
+~sr_promoted_exit_nzcv
+~sr_promoted_goto
+~sr_promoted_write16
+~sr_promoted_write8
+~sr_read_wram16
+~sr_script_available
+~sr_script_resume_routed
+~sr_tail_transfer_to
+~sr_write_wram16
+~sr_compact_run

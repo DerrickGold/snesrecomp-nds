@@ -26,41 +26,19 @@ func itcmObjects(args []string) error {
 			return err
 		}
 		for line := range strings.SplitSeq(s, "\n") {
-			line, _, _ = strings.Cut(line, "#")
-			line = strings.TrimSpace(line)
-			if line == "" {
+			e, ok := parseEntry(line)
+			if !ok {
 				continue
 			}
-			key := strings.TrimLeft(line, "?")
-			if _, ok := required[key]; !ok {
-				want = append(want, key)
-				required[key] = key == line
+			if _, ok := required[e.Key]; !ok {
+				want = append(want, e.Key)
+				required[e.Key] = !e.Optional
 			}
 		}
 	}
-	type definition struct {
-		member string
-		size   int
-	}
-	defs := map[string][]definition{}
-	nm, err := output("arm-none-eabi-nm", "-A", "-S", lib)
+	defs, err := archiveFunctions(lib)
 	if err != nil {
 		return err
-	}
-	for line := range strings.SplitSeq(nm, "\n") {
-		p := strings.Fields(line)
-		if len(p) != 4 || !slices.Contains([]string{"t", "T", "W"}, p[2]) {
-			continue
-		}
-		parts := strings.Split(p[0], ":")
-		if len(parts) < 3 {
-			return fmt.Errorf("unexpected archive symbol %q", line)
-		}
-		size, err := hexNum(p[1])
-		if err != nil {
-			return err
-		}
-		defs[p[3]] = append(defs[p[3]], definition{parts[len(parts)-2], size})
 	}
 	members := map[string][]string{}
 	placed, total := 0, 0

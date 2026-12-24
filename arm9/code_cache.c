@@ -1,6 +1,13 @@
 #include "snesds_code_cache.h"
 #include "hw_trace.h"
 
+// tools/snesds reads both from the linked program (cmd/snesds/codeslots.go).
+_Static_assert(sizeof(void *) != 4 || // a host test
+               (sizeof(SnesDsCodeCache) == 40 && offsetof(SnesDsCodeCache, slots) == 0 && offsetof(SnesDsCodeCache, count) == 4 &&
+                sizeof(SnesDsCodeSlot) == 32 && offsetof(SnesDsCodeSlot, overlay.base) == 0 && offsetof(SnesDsCodeSlot, overlay.capacity) == 4 &&
+                offsetof(SnesDsCodeSlot, overlay.loaded_size) == 8 && offsetof(SnesDsCodeSlot, overlay.pins) == 12),
+               "cmd/snesds/codeslots.go has another layout");
+
 bool SnesDs_CodeAcquire(SnesDsCodeCache *cache, unsigned page,
                         size_t entry_offset, SnesDsCodeLease *lease)
 {

@@ -52,11 +52,15 @@ typedef struct SnesDsGame {
     uint32_t (*pad)(uint32_t pad, uint32_t frame);
     // Optional, once per SNES frame after it is drawn, before the APU events go to the ARM7.
     void (*frame_end)(void);
-    // Optional DLDI fallback when NitroFS has no ROM. SHA-256 identifies the
-    // exact headerless ROM expected by this cartridge's generated code.
+    // Where the card has the ROM if NitroFS has none. NULL is fat:/rom.sfc.
+    // The cartridge's own folder goes first if launch_path is set.
     const char *external_rom;
     // Optional absolute FAT path of the launched cartridge.
     const char *launch_path;
+    // The ROM on the card is the one that the generated code names
+    // (snesrecomp/rom_identity.h). Only code of a compiler that wrote no
+    // identity needs this: SHA-256 of that ROM without a copier header, as 64
+    // lower-case digits. If both are there, they have to agree.
     const char *external_rom_sha256;
     // Read the ARM7's real SPC ports. Mutually exclusive with a local port policy.
     bool spc_live_ports;
@@ -99,9 +103,26 @@ int SnesDs_Run(const SnesDsGame *game);
 // port's boot() allocates. Each use adds bytes to the need as an absolute
 // symbol, __snesds_boot_heap_<tag>, and takes no memory. Count malloc's
 // overhead: SNESDS_HEAP_CHUNK(n) is the heap one request of n bytes takes.
+// Storage that boot() frees again still counts if it is live at the peak.
 #define SNESDS_HEAP_CHUNK(n) ((n) + 11u < 16u ? 16u : ((n) + 11u) & ~(size_t)7u)
 #define SNESDS_BOOT_HEAP(tag, bytes) \
     __asm__(".global __snesds_boot_heap_" #tag "\n.set __snesds_boot_heap_" #tag ", %c0" :: "i"(bytes))
+// Room to keep beyond the boot heap, with its purpose as a string. The check
+// and `snesds boot-heap --json` add it on top of the need, and report it apart.
+#define SNESDS_HEAP_RESERVE(tag, bytes, purpose) \
+    __asm__(".global __snesds_heap_reserve_" #tag "\n.set __snesds_heap_reserve_" #tag ", %c0\n" \
+            ".pushsection .snesds_heap_reserve,\"\",%%progbits\n.asciz \"" #tag ": " purpose "\"\n.popsection" :: "i"(bytes))
+// The save RAM that the ROM's header asks for, 0 for none. The runtime
+// allocates it. Without this or the ROM the check cannot count it.
+#define SNESDS_BOOT_CART_RAM(bytes) \
+    SNESDS_BOOT_HEAP(cart_ram, (bytes) ? SNESDS_HEAP_CHUNK(bytes) : 0u)
+// Heap that open files keep in BlocksDS 2.0.1. open() takes a NitroFS or a
+// FAT handle, and fopen() adds the FILE with its buffer. Opening a FAT path
+// also needs SNESDS_HEAP_FAT_NAME until open() returns.
+#define SNESDS_HEAP_NITRO_OPEN SNESDS_HEAP_CHUNK(16u)
+#define SNESDS_HEAP_FAT_OPEN SNESDS_HEAP_CHUNK(556u)
+#define SNESDS_HEAP_FAT_NAME SNESDS_HEAP_CHUNK(512u)
+#define SNESDS_HEAP_FILE SNESDS_HEAP_CHUNK(588u)
 
 // Game coroutine, for a recompiled main loop that never returns: run it on its own stack and
 // switch back to the host at each vblank wait. Prepare returns the stack pointer to load on

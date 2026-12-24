@@ -21,7 +21,8 @@ bool SnesDs_OverlayLoad(SnesDsOverlay *slot, const char *path);
 
 /* Load page `page` linked at code slot `slot_index`'s base: from the indexed
  * nitro:/pages.bin archive when the cartridge has one (snesds pack-pages),
- * else from the loose file /pXXXX-sN.bin. Same calling rules as above. */
+ * else from the loose file /pXXXX-sN.bin. Same calling rules as above. An image
+ * that code-pages link made for another address fails and leaves the slot empty. */
 bool SnesDs_OverlayLoadPage(SnesDsOverlay *slot, unsigned page, unsigned slot_index);
 
 /* Pin an entry until its entire activation has returned, including any

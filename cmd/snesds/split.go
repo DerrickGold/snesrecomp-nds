@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"path/filepath"
@@ -192,6 +193,20 @@ func splitPages(f *flag.FlagSet, args []string) error {
 	if len(native) > 0 {
 		decl += "extern RecompReturn SnesDs_CodeInvokeFallback(CpuState *, unsigned, unsigned, uint32);\n"
 	}
+	// The program calls its pages by number. A name in every source with such
+	// calls says which split the numbers are from.
+	sum := sha256.New()
+	for _, name := range sortedKeys(outputs) {
+		fmt.Fprintf(sum, "%s\n%s\n", name, outputs[name])
+	}
+	for _, name := range sortedKeys(stubs) {
+		fmt.Fprintf(sum, "%s\n", stubs[name])
+	}
+	split := fmt.Sprintf("%s%x", splitName, sum.Sum(nil)[:8])
+	for i := range pages {
+		pages[i].Split = split
+	}
+	decl += fmt.Sprintf("__asm__(\".weak %[1]s\\n.set %[1]s, 0\");\n", split)
 	// Rebuild each source in one pass, in definition order rather than page order.
 	for _, file := range sortedKeys(affected) {
 		text := resident.text[file]

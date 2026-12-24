@@ -22,7 +22,9 @@ type command struct {
 
 var commands = []command{
 	{"code-pages", "plan|split|link|index [flags]", codePages},
-	{"fit", "--report FILE --lib ARCHIVE --map FILE --output PLAN [--partition PLAN] [--heap BYTES] [--packed-plan FILE [--packed-check N [--packed-reference PLAN] [--packed-retry FILE]]] | --final-map FILE [--elf ELF [--require-boot-heap]]", fit},
+	{"fit", "--report FILE --lib ARCHIVE --map FILE --output PLAN [--partition PLAN] [--heap BYTES] [--packed-plan FILE [--packed-check N [--packed-reference PLAN] [--packed-retry FILE]]] [--train MAP[,ELF]=DIR[,DIR...]]... | --final-map FILE [--elf ELF [--rom ROM] [--report FILE] [--require-boot-heap [--accept-final]]] [--itcm-plan FILE]", fit},
+	{"boot-heap", "--elf ELF [--nitrofs DIR] [--rom ROM] [--report FILE] [--json] [--walk FILE] [--sizing | --deliver]", bootHeapCommand},
+	{"itcm-train", "--map MAP --fit-report FILE --output DIR (--itcm-lib LIB [--itcm-lists LISTS] | --itcm-marks LISTS --report FILE)", itcmTrain},
 	{"code-layout", "install|measure [flags]", codeLayout},
 	{"hold-layout", "--reference MAP --map MAP --output ORDER [--code-way BYTES] [--data-way BYTES]", holdLayout},
 	{"arm-elf", "ELF [--no-relocs]", elfReport},
@@ -37,6 +39,9 @@ var commands = []command{
 	{"m7-report", "[--rows] [--images NEW_DIR] FILE", m7Report},
 	{"coverage-report", "[--core-lib ARCHIVE]... ELF MAP GEN_DIR NAME=FILE.cov...", coverageReport},
 	{"profile-report", "ELF DUMP [N]", profileReport},
+	{"superfx-report", "[--limit N] FILE", superfxReport},
+	{"repeat-report", "--report FILE --program FILE --elf FILE --profile DIR --board ADDRESS [--observations FILE]", repeatReport},
+	{"guard-report", "--report FILE --nm FILE [--watch FILE] [--profile DIR] [--manifest FILE] [--baseline FILE] [--out FILE]", guardReport},
 	{"rom-census-report", "DIR [NAME...]", romCensus},
 }
 

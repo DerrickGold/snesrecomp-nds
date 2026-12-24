@@ -6,6 +6,25 @@
 #include <stdint.h>
 #include <stdio.h>
 
+// Also sizes the page map in boot_heap.c.
+#ifndef SNESDS_ROM_PAGE_BYTES
+#if SNESDS_STOCK_RESIDENT_IR || SNESDS_STOCK_HYBRID_IR
+#define SNESDS_ROM_PAGE_BYTES (4u * 1024u)
+#else
+#define SNESDS_ROM_PAGE_BYTES (8u * 1024u)
+#endif
+#endif
+
+// The bytes that the pager uses of each fixed run in the 4 MiB layout, in whole
+// pages. A port can set less and store other data in the rest. Also for
+// boot_heap.c.
+#ifndef SNESDS_ROM_PRIMARY_BYTES
+#define SNESDS_ROM_PRIMARY_BYTES (SNESDS_STOCK_ROM_CACHE_SIZE / SNESDS_ROM_PAGE_BYTES * SNESDS_ROM_PAGE_BYTES)
+#endif
+#ifndef SNESDS_ROM_SECONDARY_BYTES
+#define SNESDS_ROM_SECONDARY_BYTES (SNESDS_STOCK_ROM_CACHE2_SIZE / SNESDS_ROM_PAGE_BYTES * SNESDS_ROM_PAGE_BYTES)
+#endif
+
 #if SNESDS_ROM_SHADOW || SNESDS_ROM_PAGING
 typedef struct SnesDsRomShadowStats {
     uint32_t capacity_bytes;

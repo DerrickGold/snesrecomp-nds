@@ -22,7 +22,7 @@ extern const uint8_t g_snesds_bench_aram[0x10000];
 #include "snes/snes.h"
 #include "snes/apu.h"
 #include "rom_shadow.h"
-#include "rom_verify.h"
+#include "rom_open.h"
 #if SNESDS_ROM_SHADOW
 #include "snes/rom.h"
 #endif
@@ -218,68 +218,6 @@ bool SnesDs_ResolveLaunchPath(const char *argument, char *path, size_t capacity)
     if (length <= 4 || strcasecmp(name + length - 4, ".nds") != 0) return false;
     const int written = snprintf(path, capacity, "%s%s", drive, argument);
     return written >= 0 && (size_t)written < capacity;
-}
-
-static FILE *OpenRom(const SnesDsGame *game, const char **path,
-                     char adjacent[kSnesDsLaunchPathCapacity])
-{
-    const char *expected = game->external_rom_sha256;
-#if SNESRECOMP_SUPERFX
-    if (game->gsu) {
-        const SrGsuProgram *program = game->gsu->program;
-        if (!program || !program->image_sha256 ||
-            (expected && strcmp(expected, program->image_sha256))) {
-            printf("Super FX program mismatch\n");
-            return NULL;
-        }
-        expected = program->image_sha256;
-    }
-#endif
-    *path = "nitro:/rom.sfc";
-    FILE *file = fopen(*path, "rb");
-    if (file) {
-#if SNESRECOMP_SUPERFX
-        if (game->gsu && !VerifyRom(file, expected, game->loading_rom)) {
-            printf("Super FX ROM mismatch\n");
-            fclose(file);
-            return NULL;
-        }
-#endif
-        return file;
-    }
-    if (!game->external_rom) {
-        printf("Missing %s\n", *path);
-        return NULL;
-    }
-
-    *path = game->external_rom;
-    if (!fatInit(2, false)) {
-        printf("DLDI mount failed. Place the retail ROM at %s\n", *path);
-        return NULL;
-    }
-    if (game->launch_path) {
-        const char *directory_end = strrchr(game->launch_path, '/') + 1;
-        const char *name = strrchr(game->external_rom, '/');
-        name = name ? name + 1 : game->external_rom;
-        const int length = snprintf(adjacent, kSnesDsLaunchPathCapacity, "%.*s%s",
-                                    (int)(directory_end - game->launch_path), game->launch_path, name);
-        if (length >= 0 && length < kSnesDsLaunchPathCapacity) {
-            file = fopen(adjacent, "rb");
-            if (file || errno != ENOENT) *path = adjacent;
-        }
-    }
-    if (!file && *path == game->external_rom) file = fopen(*path, "rb");
-    if (!file) {
-        printf("Cannot open %s\n", *path);
-        return NULL;
-    }
-    if (!VerifyRom(file, expected, game->loading_rom)) {
-        printf("ROM mismatch. Use the matching headerless ROM at %s\n", *path);
-        fclose(file);
-        return NULL;
-    }
-    printf("Using external ROM %s\n", *path);
-    return file;
 }
 
 #if !SNESDS_ROM_PAGING

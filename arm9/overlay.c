@@ -61,6 +61,19 @@ static FILE *Archive(void)
     return s_archive;
 }
 
+// code-pages link writes in front of a page: 'AGPE', the number of its entries, and
+// the address that it runs at.
+enum { kPageMagic = 0x45504741u };
+
+static bool RunsHere(SnesDsOverlay *slot)
+{
+    const uint32_t *header = (const uint32_t *)slot->base;
+    if (slot->loaded_size >= 3 * sizeof *header && header[0] == kPageMagic &&
+        header[2] == (uint32_t)(uintptr_t)slot->base) return true;
+    slot->loaded_size = 0;
+    return false;
+}
+
 bool SnesDs_OverlayLoadPage(SnesDsOverlay *slot, unsigned page, unsigned slot_index)
 {
     FILE *archive = Archive();
@@ -74,11 +87,11 @@ bool SnesDs_OverlayLoadPage(SnesDsOverlay *slot, unsigned page, unsigned slot_in
             entry[1] == 0 || entry[1] > slot->capacity ||
             fseek(archive, (long)entry[0], SEEK_SET) != 0)
             return false;
-        return ReadImage(slot, archive, entry[1]);
+        return ReadImage(slot, archive, entry[1]) && RunsHere(slot);
     }
     char path[32];
     const int length = snprintf(path, sizeof path, "nitro:/p%04x-s%u.bin", page, slot_index);
-    return length > 0 && (size_t)length < sizeof path && SnesDs_OverlayLoad(slot, path);
+    return length > 0 && (size_t)length < sizeof path && SnesDs_OverlayLoad(slot, path) && RunsHere(slot);
 }
 
 void *SnesDs_OverlayPin(SnesDsOverlay *slot, size_t entry_offset)

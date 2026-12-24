@@ -362,6 +362,33 @@ The first physical sampler found 2,012 of 5,120 interrupted PCs in an 89,432-byt
 - **Check whole-frame gains.** Shared addressing shrank the code covering 90% of profiled steps by 4 KiB. Modeled instruction misses fell 10.7% while ARM9 steps rose 0.76%. The race went from 20.332 to 20.032 ms. Constructing more literals added 25,184 linked bytes and moved the mean to 20.092 ms. A later change recovered 37,504 bytes with little timing improvement. Memory can be useful even when FPS is flat.
 - **Look past dispatch counts.** In one 1,000-frame model profile, CPU state transfers took 1.395 ms/frame, arithmetic feeding status stores 0.718 ms, packed index reads 0.530 ms, dispatch lookup and indirect transfer 0.697 ms, WRAM address setup 0.259 ms and the remaining shared address helper 0.139 ms. These are costs in that generated image. Removing an operation can change register allocation, spills and locality elsewhere.
 
+### Choose ITCM from profiles
+
+[`fit --train`](TOOLS.md#itcm-from-execution-profiles) fills ITCM by measured fill
+cycles for each byte. A prototype of the same model gave these changes in modeled ARM9
+cycles per guest frame. All of them come from the emulator's cache model. None is
+confirmed on hardware.
+
+| Port | Estimate | Linked | Linked, layout held |
+| --- | --- | --- | --- |
+| List port, training route | -6.4% | -7.4% | -8.0% |
+| The same, two other windows | -6.3% to -6.4% | -7.1% to -7.2% | -7.6% to -7.9% |
+| Second list port, training route | -6.8% | -7.1% | -8.0% |
+| The same, route not trained on | -6.0% | -7.3% | -8.1% |
+| Third list port, trained on rotation images | | -7.3% to -8.6% | |
+| Port with source attributes | -1.6% | -2.0% to -3.0% | |
+
+`fit` is more careful than the prototype: it takes the smallest saving of all images,
+and its estimates for the first two ports are 6.0% and 6.3%, with room for linker stubs. Its sets have not been
+measured yet. They overlap the prototype's by more than 90%.
+
+- **Validate on a route that was not trained on.** A set can fit one scene. Compare
+  guest state and pixels as well as time.
+- **Expect the estimate to be off.** It leaves out conflicts between the code that stays.
+  A small predicted gain can disappear in the new layout.
+- **Train again after a compiler or runtime change.** The list names promoted bodies, and
+  one that changed size or name has no measured saving.
+
 ### Compare packed execution with native code at the same memory size
 
 Compact records store operands and select shared handlers for translated operations. Native routines can eliminate some dispatch and operand loads by embedding work directly. A larger active set of instruction lines can erase the benefit. Native overlays, compact records and ROM pages are three separate memory decisions. Count their loads separately.

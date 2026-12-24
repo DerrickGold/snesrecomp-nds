@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,6 +61,8 @@ type fitPlan struct {
 	PromoteBudget *int        `json:"promote_budget"`
 	Fast          *fastPlan   `json:"fast_memory,omitempty"`
 	BootHeap      *bootHeap   `json:"boot_heap,omitempty"`
+
+	Profile *profilePlan `json:"itcm_profile,omitempty"`
 }
 
 // fit arranges a program with fast bodies for a small main memory. The ways
@@ -80,11 +84,13 @@ func fit(args []string) error {
 	linkMap := f.String("map", "", "map of a trial link, also of one that did not fit")
 	final := f.String("final-map", "", "report the actual memory layout of a strict final link and exit")
 	stock := f.Bool("require-boot-heap", false, "require the stock boot heap declarations on a final map and ELF")
+	accept := f.Bool("accept-final", false, "with --require-boot-heap: record that this very ELF passed, so that a provisional link can be packaged")
 	seed := f.String("partition", "", "the port's own page plan (JSON), if it has one")
 	out := f.String("output", "", "page plan to write (JSON), for code-pages split")
 	capacity := f.Int("capacity", 26624, "bytes of one page slot")
 	heap := f.Int("heap", 0, "bytes the program needs free after the link (default: the boot heap the --elf publishes)")
 	program := f.String("elf", "", "program of the trial link, with --emit-relocs, to plan the fast memory")
+	rom := f.String("rom", "", "with --elf: ROM of the program, to compare with the one that its code names, or for code that names none")
 	itcm := f.Int("itcm", 32768, "bytes of fast memory for code")
 	header := f.String("cold-header", "", "header to write for SNESDS_FIT_HEADER, with the functions that leave fast memory")
 	lists := f.String("itcm-lists", "", "ITCM lists of the port, separated by commas")
@@ -92,6 +98,10 @@ func fit(args []string) error {
 	packedFile := f.String("packed-plan", "", "write recommended primary handler count, empty for no split (list builds)")
 	reference := f.String("packed-reference", "", "initial fit plan to verify static handler counts on regeneration")
 	retryFile := f.String("packed-retry", "", "write smaller unverified count after a measured oversize split, otherwise empty")
+	train := repeated(f, "train", "MAP[,ELF]=DIR[,DIR...]: execution profiles and the link they were measured on, to choose ITCM by measured cache fills (repeatable, first the image closest to this program)")
+	core := f.String("itcm-lib", "", "core archive that itcm-objects copies from, with --train and lists")
+	marks := f.String("itcm-marks", "", "lists whose marks (! required, ~ speed only, + header can move in) also apply, separated by commas")
+	profiled := f.String("itcm-plan", "", "with --final-map: result of the fit that used --train, to report and compare with the link")
 	check := f.Int("packed-check", 0, "verify and place a regenerated split with this many primary handlers")
 	if err := parse(f, args, 0); err != nil {
 		return err
@@ -99,17 +109,29 @@ func fit(args []string) error {
 	if *stock && (*final == "" || *program == "") {
 		return fmt.Errorf("--require-boot-heap needs --final-map and --elf")
 	}
+	if *accept && !*stock {
+		return fmt.Errorf("--accept-final needs --require-boot-heap")
+	}
+	if (*rom != "" || *final != "" && *report != "") && *program == "" {
+		return fmt.Errorf("--rom and the --report for a --final-map need --elf")
+	}
 	if *final != "" {
 		var bad string
 		f.Visit(func(opt *flag.Flag) {
 			switch opt.Name {
-			case "final-map", "elf", "require-boot-heap":
+			case "final-map", "elf", "require-boot-heap", "itcm-plan", "rom", "report", "accept-final":
 			default:
 				bad = opt.Name
 			}
 		})
 		if bad != "" {
 			return fmt.Errorf("--final-map cannot be combined with --%s", bad)
+		}
+		if *accept {
+			// An earlier result must not speak for a program that fails now.
+			if err := os.Remove(*program + finalMark); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
 		}
 		text, err := read(*final)
 		if err != nil {
@@ -119,9 +141,42 @@ func fit(args []string) error {
 		if err != nil {
 			return err
 		}
+		var p *linkedProgram
 		if *program != "" {
-			if m.BootHeap, err = readBootHeap(*program); err != nil {
+			if p, err = readProgram(*program, romSources{rom: *rom, report: *report}); err != nil {
 				return err
+			}
+			if p.heap == nil && p.conflict != "" {
+				return errors.New(p.conflict)
+			}
+			m.BootHeap, m.Regions = p.heap, p.regions
+			if h := m.BootHeap; h != nil && h.limit-h.Free != m.end {
+				return fmt.Errorf("%s ends at %#x, but %s at %#x. They are from different links", *final, m.end, *program, h.limit-h.Free)
+			}
+		}
+		if *profiled != "" {
+			var plan fitPlan
+			if err := loadJSON(*profiled, &plan); err != nil {
+				return err
+			}
+			if plan.Profile == nil {
+				return fmt.Errorf("%s has no itcm_profile", *profiled)
+			}
+			if m.Profile, err = plan.Profile.check(text); err != nil {
+				return err
+			}
+			if n, k := len(m.Profile.Missing), len(m.Profile.Stayed); n+k > 0 {
+				fmt.Fprintf(os.Stderr, "fit: %d chosen functions are in main RAM and %d evicted ones in ITCM, see itcm_profile\n", n, k)
+			}
+			if plan.Fast == nil || plan.Fast.Capacity <= 0 {
+				return fmt.Errorf("%s has no fast_memory", *profiled)
+			}
+			m.Profile.Over = m.ITCM - plan.Fast.Bytes
+			if m.ITCM > plan.Fast.Capacity {
+				return fmt.Errorf("%s: %d bytes of ITCM, over the limit of %d. The plan had %d", *final, m.ITCM, plan.Fast.Capacity, plan.Fast.Bytes)
+			}
+			if m.Profile.Over > 0 {
+				fmt.Fprintf(os.Stderr, "fit: warning: ITCM has %d bytes, %d more than planned, and %d are left\n", m.ITCM, m.Profile.Over, plan.Fast.Capacity-m.ITCM)
 			}
 		}
 		if *stock && (m.BootHeap == nil || m.BootHeap.Parts["runtime"] <= 0) {
@@ -130,10 +185,31 @@ func fit(args []string) error {
 		if err := json.NewEncoder(os.Stdout).Encode(m); err != nil || m.BootHeap == nil {
 			return err
 		}
-		return m.BootHeap.check()
+		fmt.Fprint(os.Stderr, "Boot heap (modeled)\n"+m.BootHeap.table())
+		if err := p.check(); err != nil || !*accept {
+			return err
+		}
+		return writeFinal(*program)
 	}
 	if err := required(f, "report", "map", "output"); err != nil {
 		return err
+	}
+	switch {
+	case *profiled != "":
+		return fmt.Errorf("--itcm-plan needs --final-map")
+	case len(*train) == 0 && *core != "":
+		return fmt.Errorf("--itcm-lib needs --train")
+	case len(*train) == 0:
+	case *check != 0:
+		return fmt.Errorf("--train describes one generated program and cannot check a regenerated split")
+	case *program == "":
+		return fmt.Errorf("--train needs --elf")
+	case (*header == "") == (*thin == ""):
+		return fmt.Errorf("--train needs either --itcm-output or --cold-header")
+	case *thin != "" && (*lists == "" || *core == ""):
+		return fmt.Errorf("--train with --itcm-output needs --itcm-lists and --itcm-lib")
+	case *header != "" && *core != "":
+		return fmt.Errorf("--itcm-lib is for lists, not for --cold-header")
 	}
 	if *packedFile != "" && (*thin == "" || *lists == "" || *program == "" || *header != "") {
 		return fmt.Errorf("--packed-plan requires --elf, --itcm-lists and --itcm-output without --cold-header")
@@ -179,14 +255,19 @@ func fit(args []string) error {
 	}
 	var boot *bootHeap
 	if *program != "" {
-		if boot, err = readBootHeap(*program); err != nil {
+		p, err := readProgram(*program, romSources{rom: *rom, report: *report})
+		if err != nil {
 			return err
 		}
+		if p.conflict != "" {
+			return errors.New(p.conflict)
+		}
+		boot = p.heap
 	}
 	if boot != nil && *heap == 0 {
 		// The same need in the terms of free: the heap continues past the
 		// linker's region up to the limit.
-		*heap = boot.Need - boot.Free + free
+		*heap = boot.planned() + boot.Reserve - boot.Free + free
 	}
 	plan, pages := arrange(routines, pages, sizes, paged, free, *heap, *capacity)
 	plan.BootHeap = boot
@@ -195,9 +276,44 @@ func fit(args []string) error {
 		if err != nil {
 			return err
 		}
+		// Without --itcm-output or a profile, lists have never been read.
+		var seeds []listEntry
+		if *thin != "" || len(*train) != 0 {
+			var missing *fs.PathError
+			seeds, err = readEntries(splitList(*lists))
+			if err != nil && (len(*train) != 0 || !errors.As(err, &missing)) {
+				return err // thinLists reports a missing list
+			}
+		}
+		entries, err := readEntries(splitList(*marks))
+		if err != nil {
+			return err
+		}
+		entries = append(slices.Clone(seeds), entries...)
+		if slices.ContainsFunc(entries, func(e listEntry) bool { return e.Required }) {
+			m, err := readCodeMap(text, *thin == "")
+			if err != nil {
+				return err
+			}
+			if err := presentRequired(m, entries, *thin == ""); err != nil {
+				return err
+			}
+		}
 		list, used, executor, row := helpers(routines, image)
-		fast := placeFast(list, used, *itcm)
-		if *packedFile != "" {
+		fast := placeFast(withoutRequired(list, entries), used, *itcm)
+		if len(*train) != 0 {
+			if fast, plan.Profile, err = fitProfile(*train, *core, text, image, seeds, entries, routines, list, row, used, *itcm); err != nil {
+				return err
+			}
+			if *packedFile != "" {
+				// Splitting the executor would regenerate the program that
+				// the profile describes. It competes like any function.
+				plan.Packed = &packedPlan{Reason: "placed by profile"}
+				if err := writeText(*packedFile, ""); err != nil {
+					return err
+				}
+			}
+		} else if *packedFile != "" {
 			seedText, err := fast.thinLists(strings.Split(*lists, ","))
 			if err != nil {
 				return err
@@ -242,7 +358,9 @@ func fit(args []string) error {
 		if *thin == "" || *header != "" {
 			row = helper{}
 		}
-		fast.fill(routines, image, row)
+		if plan.Profile == nil {
+			fast.fill(routines, image, row)
+		}
 		plan.Fast = &fast
 		if *header != "" {
 			if err := writeText(*header, fast.coldHeader()); err != nil {
@@ -250,8 +368,10 @@ func fit(args []string) error {
 			}
 		}
 		if *thin != "" {
-			text, err := fast.thinLists(strings.Split(*lists, ","))
-			if err != nil {
+			text, err := "", error(nil)
+			if plan.Profile != nil {
+				text = plan.Profile.list()
+			} else if text, err = fast.thinLists(strings.Split(*lists, ",")); err != nil {
 				return err
 			}
 			if err := writeText(*thin, text); err != nil {
@@ -404,6 +524,12 @@ type linkedMemory struct {
 	FreeHeap int       `json:"final_free_heap"`
 	ITCM     int       `json:"final_itcm_bytes"`
 	BootHeap *bootHeap `json:"boot_heap,omitempty"`
+	// Regions says what each memory has left (heapReport).
+	Regions []memoryRegion `json:"memory_regions,omitempty"`
+
+	Profile *profileCheck `json:"itcm_profile,omitempty"`
+
+	end int
 }
 
 func finalMemory(text string) (linkedMemory, error) {
@@ -416,5 +542,83 @@ func finalMemory(text string) (linkedMemory, error) {
 		return linkedMemory{}, fmt.Errorf("the map names no __itcm_size")
 	}
 	used, err := hexNum(itcm[1])
-	return linkedMemory{FreeHeap: free, ITCM: used}, err
+	if err != nil {
+		return linkedMemory{}, err
+	}
+	end, err := hexNum(mapEndRE.FindStringSubmatch(text)[1])
+	return linkedMemory{FreeHeap: free, ITCM: used, end: end}, err
+}
+
+// withoutRequired takes the helpers that a list marks as required out of the
+// ones that can give way.
+func withoutRequired(list []helper, entries []listEntry) []helper {
+	return slices.DeleteFunc(slices.Clone(list), func(h helper) bool {
+		return slices.ContainsFunc(entries, func(e listEntry) bool {
+			return e.Required && (e.Name == h.Name || e.Name == plainName(h.Name))
+		})
+	})
+}
+
+// fitProfile chooses what is in ITCM from execution profiles. Without core
+// the choice is among functions that a header moves.
+func fitProfile(train []string, core, text string, image armelf.Image, seeds, entries []listEntry, routines []routed, list []helper, row helper, used, capacity int) (fastPlan, *profilePlan, error) {
+	fast := fastPlan{Capacity: capacity}
+	trained, err := readTrainings(train, core == "")
+	if err != nil {
+		return fast, nil, err
+	}
+	trial, err := readCodeMap(text, core == "")
+	if err != nil {
+		return fast, nil, err
+	}
+	var movable set
+	if core != "" {
+		if movable, err = placeable(core); err != nil {
+			return fast, nil, err
+		}
+	}
+	if row.Size > 0 {
+		list = append(slices.Clone(list), row)
+	}
+	functions := candidates(trial, movable, entries, routines, list)
+	var kept, absent []string
+	if core != "" {
+		kept, absent = keepEntries(trial, movable, seeds, functions)
+	}
+	// The stubs of the trial follow from its code. Count them again.
+	fixed := used - trial.stubs
+	stubs := itcmStubs(trial, image)
+	for i := range functions {
+		c := &functions[i]
+		c.stubs = stubs[c.unit]
+		delete(stubs, c.unit)
+		if c.fast {
+			fixed -= c.size
+		}
+	}
+	var rest []string
+	for _, key := range sortedKeys(stubs) {
+		if u := trial.units[key]; u == nil || u.fast > 0 {
+			rest = append(rest, stubs[key]...)
+		}
+	}
+	plan, err := trained.choose(functions, fixed, capacity, rest)
+	if err != nil {
+		return fast, nil, err
+	}
+	plan.Kept = kept
+	if len(absent) > 0 {
+		plan.Warnings = append(plan.Warnings, "list entries with no function in ITCM of the trial link, left out: "+strings.Join(absent, ", "))
+	}
+	for _, w := range plan.Warnings {
+		fmt.Fprintln(os.Stderr, "fit: warning:", w)
+	}
+	plan.Placement = "list"
+	if core == "" {
+		plan.Placement = "attributes"
+	}
+	fast.apply(plan, functions, fixed)
+	fmt.Fprintf(os.Stderr, "fit: %d of %d movable functions measured, %d chosen, predicted %.2f%% of %.0f cycles per guest frame\n",
+		plan.Counts.Measured, plan.Counts.Movable, len(plan.Chosen), plan.Predicted.Percent, plan.Predicted.Cycles)
+	return fast, &plan, nil
 }

@@ -31,7 +31,8 @@ For a paged stock build, set `SNESDS_ROM_PRIMARY_BYTES` or
 much of each fixed RAM region the pager can use. Each override must fit
 its region in whole pages. At least one page must remain across the two
 regions. Unset values preserve the original capacity. The bases stay fixed.
-The port owns any data it puts after the last usable page. Share the same
+The port owns any data it puts after the last usable page. [Slots of code
+pages](TOOLS.md#slots-of-code-pages) there need `SNESDS_CODE_AREA`. Share the same
 definitions with game code that calculates these addresses and check the
 bounds at compile time. Rebuild the adapter and game together.
 
@@ -276,8 +277,9 @@ with ordinary cartridges build the base manifest.
 - Register reset and interrupt dispatch and implement the frame yield or
   polling seam used by the recompiled mainline. Validate NMI/IRQ transitions
   and coroutines against the host reference.
-- Set `external_rom` to `fat:/<game>.sfc` and `external_rom_sha256` to
-  the exact headerless ROM digest. Build with `SNESDS_ROM_PAGING=1`,
+- Set `external_rom` to `fat:/<game>.sfc`. The program compares that file
+  with the ROM that its generated code names. `external_rom_sha256` is for
+  code of a compiler that did not name one yet, and has to agree. Build with `SNESDS_ROM_PAGING=1`,
   `SNESDS_ROM_SHADOW=0`, and `SNESRECOMP_ROM_PAGING=1` in the runtime
   compilation so cartridge reads use the filesystem page cache.
 - The default replacement policy is least recently used (LRU). Ports
@@ -291,7 +293,9 @@ with ordinary cartridges build the base manifest.
   Compare full input replays before selecting this policy for a port.
   The page size and number of slots stay the same.
 - Package the default `.nds` without a ROM file in NitroFS. Inspect the
-  packaged file table. Use `SnesDs_ResolveLaunchPath` on `argv[0]` and pass
+  packaged file table. Packaging checks the save RAM of [the ROM that the code
+  names](TOOLS.md#the-rom-of-a-cartridge).
+  Use `SnesDs_ResolveLaunchPath` on `argv[0]` and pass
   the result in `launch_path` when available. Test the ROM beside the `.nds`
   and at the configured fallback path on the DLDI card. Check that missing
   and mismatched ROM files fail startup clearly.
@@ -373,8 +377,9 @@ guest entry points, interrupt and GSU scheduling, and display policy.
    The compiler decides which instruction sequences qualify. There is
    no per-game list of guest addresses for fit.
 
-   [The loader](arm9/main.c) checks the generated SHA-256 for both NitroFS
-   and external images. If supplied, `external_rom_sha256` must agree.
+   [The loader](arm9/rom_open.h) checks the generated SHA-256 for both NitroFS
+   and external images. The GSU program has to be made from the same ROM as the
+   other generated code.
    [Attachment](arm9/gsu_adapter.h) runs before `boot`. GSU data fetches
    use the CPU's physical ROM reader, including pager patches and shadow
    checks. With paging and no shadow or resident image, attachment also
@@ -852,8 +857,9 @@ reason to publish, which saves a conversion. `deferred` counts them.
   overlays for cold code, based on measured hot paths.
 - Declare the heap the port's `boot()` allocates with `SNESDS_BOOT_HEAP`
   under `#if SNESDS_STOCK_RAM`. Every final 4 MiB link checks the
-  [declared allocations](TOOLS.md#boot-heap). Keep a separate margin
-  for streams, saves and other allocations made later.
+  [declared allocations](TOOLS.md#boot-heap). Name what
+  streams, saves and other later allocations need with `SNESDS_HEAP_RESERVE`,
+  and size sections from [`boot-heap --json`](TOOLS.md#heap-accounting).
 - Check every packed page against the real slot capacity after linking.
   Measure peak pinned slots, loads, and evictions during gameplay and
   transitions. Include indirectly entered and resumable code in the plan.
@@ -864,7 +870,8 @@ reason to publish, which saves a conversion. `deferred` counts them.
   directory: with 1,728 images (288 pages for 6 slots) that lookup averaged
   6.4 ms of a 9.2 ms cold load, versus 0.2 ms for the archive index in the
   interpreter. The loader still reads loose `pXXXX-sN.bin` files when no archive
-  is present.
+  is present, but packaging refuses them for a 4 MiB build. It compares the
+  images of the archive with [the slots of the program](TOOLS.md#slots-of-code-pages).
 - Stock-RAM builds keep the ARM7's 256 KiB decoded-sample cache in VRAM
   banks C and D, which the ARM9 maps to the ARM7 at startup. The index
   occupies 1 KiB. [Upload code placement](#arm7-upload-options) can
@@ -917,7 +924,9 @@ reason to publish, which saves a conversion. `deferred` counts them.
   build adds [itcm_promoted.txt](itcm_promoted.txt) to the seed. This group
   used 4,724 bytes before linker veneers in a stock ARM build. A custom
   list, an empty selection or disabled placement stays under port control.
-  Include the file explicitly in a custom seed if there is room. Check the
+  Include the file explicitly in a custom seed if there is room. With
+  [execution profiles](TOOLS.md#itcm-from-execution-profiles) the build adds it
+  to custom lists too, and `fit` moves out what does not pay. Check the
   final map and the boot heap after every change.
 - **ITCM.** `itcm_runtime.txt` lists the runtime functions every game's frame
   runs through: the scanline loop, plain returns, dispatch, the bus (about

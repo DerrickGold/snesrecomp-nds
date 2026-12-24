@@ -11,8 +11,18 @@
 #   SNESDS_ITCM_LIST  optional: functions to copy into ITCM (snesds itcm-objects format)
 #   SNESDS_FIT_REPORT optional: --program-report from this build, outside build/game.
 #                     Plan ITCM from a trial link using SNESDS_ITCM_LIST as the seed.
-# SNESDS_ARM9_PROVISIONAL=1 is for sizing and relocation passes only. Run a normal
-# build or fit --final-map MAP --elf ELF --require-boot-heap before packaging.
+#   SNESDS_FIT_PROFILES optional, with SNESDS_FIT_REPORT: choose ITCM from execution profiles.
+#                     Training pairs MAP[,ELF]=DIR[,DIR...] separated by spaces, all outside
+#                     build/game (snesds fit --train, TOOLS.md).
+#   SNESDS_ITCM_TRAIN optional: list from snesds itcm-train. Links a training image with
+#                     exactly this list, whatever the three settings above say.
+#   SNESDS_ROM_FILE   optional: the game's ROM, for the boot heap check (TOOLS.md "The ROM of a
+#                     cartridge"). Only code of an older compiler needs it. Nothing is linked from it.
+# SNESDS_ARM9_PROVISIONAL=1 is for sizing and relocation passes only. It defines
+# __snesds_provisional_link in the ELF, and packaging refuses every copy of it.
+# Before packaging, run a normal build or pass the final check with
+# fit --final-map MAP --elf ELF --require-boot-heap --accept-final. That also
+# checks the slots of code pages, which the program names with SNESDS_CODE_CACHE.
 # fit_arm9.sh uses --fit-packed-plan and --fit-packed-check=N to stop
 # before publication only when it needs to regenerate the core.
 # SNESDS_LAYOUT_REFERENCE optional: map of an earlier final link. Relink so that
@@ -86,6 +96,83 @@ case "${SNESDS_ROM_SHADOW:-0}:${SNESDS_ROM_PAGING:-0}" in
     0:1) C="$C -DSNESDS_ROM_PAGING=1 -DSNESRECOMP_ROM_PAGING=1" ;;
     *) echo "Select resident, shadow, or paged ROM mode" >&2; exit 2 ;;
 esac
+# This script recreates build/game before anything reads its inputs. Compare
+# the folders themselves (-ef), because a path can be written in many ways.
+in_output() {
+  at=$1
+  while ! [ "$at" -ef build/game ]; do
+    case "$at" in /|//|.) return 1 ;; esac
+    at=$(dirname -- "$at")
+  done
+}
+# Neither the path nor any file or folder it links to may go through the
+# output. readlink -f is not everywhere. What does not exist is left to its
+# reader, and so are links in a circle.
+outside_output() {
+  if [ ! -d build/game ]; then return 0; fi
+  real=$2 links=0
+  while :; do
+    if [ -d "$real" ]; then dir=$real; else dir=$(dirname -- "$real"); fi
+    # cd -P reads .. after a link like everything else does.
+    dir=$(CDPATH= cd -P -- "$dir" 2>/dev/null && pwd -P) || dir=/
+    if in_output "$real" || in_output "$dir"; then
+      echo "$1 must be outside build/game: $2" >&2
+      exit 2
+    fi
+    links=$((links + 1))
+    if [ ! -L "$real" ] || [ "$links" -gt 40 ]; then return 0; fi
+    to=$(readlink "$real")
+    case "$to" in
+      /*) real=$to ;;
+      *) real=$(dirname -- "$real")/$to ;;
+    esac
+  done
+}
+outside_output SNESDS_ROOT "$S"
+outside_output SNESDS_RUNTIME "$RT"
+outside_output SNESDS_PORT_DIR "$SNESDS_PORT_DIR"
+outside_output SNESDS_CORE_LIB "$SNESDS_CORE_LIB"
+if [ -n "${SNESDS_ROM_FILE:-}" ]; then
+  outside_output SNESDS_ROM_FILE "$SNESDS_ROM_FILE"
+fi
+if [ -n "${SNESDS_LAYOUT_REFERENCE:-}" ]; then
+  outside_output SNESDS_LAYOUT_REFERENCE "$SNESDS_LAYOUT_REFERENCE"
+fi
+if [ -n "${SNESDS_ITCM_TRAIN:-}" ]; then
+  if [ -n "$packed_plan" ] || [ -n "$SNESDS_NO_ITCM" ]; then
+    echo "SNESDS_ITCM_TRAIN needs a plain link with ITCM placement enabled" >&2
+    exit 2
+  fi
+  case "$SNESDS_ITCM_TRAIN" in *,*) echo "SNESDS_ITCM_TRAIN must be one list" >&2; exit 2 ;; esac
+  if [ ! -f "$SNESDS_ITCM_TRAIN" ]; then
+    echo "Missing training list: $SNESDS_ITCM_TRAIN" >&2
+    exit 2
+  fi
+  outside_output SNESDS_ITCM_TRAIN "$SNESDS_ITCM_TRAIN"
+  SNESDS_ITCM_LIST=$SNESDS_ITCM_TRAIN SNESDS_FIT_REPORT="" SNESDS_FIT_PROFILES=""
+fi
+if [ -n "${SNESDS_FIT_PROFILES:-}" ]; then
+  if [ -z "${SNESDS_FIT_REPORT:-}" ]; then
+    echo "SNESDS_FIT_PROFILES requires SNESDS_FIT_REPORT" >&2
+    exit 2
+  fi
+  if [ -n "$packed_check" ]; then
+    echo "Execution profiles cannot check a regenerated packed split" >&2
+    exit 2
+  fi
+  for path in $(printf '%s' "$SNESDS_FIT_PROFILES" | tr ',=' '  '); do
+    if [ ! -e "$path" ]; then
+      echo "Missing training input: $path" >&2
+      exit 2
+    fi
+    outside_output SNESDS_FIT_PROFILES "$path"
+    if [ -d "$path" ]; then
+      for name in profile.csv sites.csv edges.csv data.csv elf.sha256; do
+        outside_output SNESDS_FIT_PROFILES "$path/$name"
+      done
+    fi
+  done
+fi
 if [ -n "${SNESDS_FIT_REPORT:-}" ]; then
   if [ -z "$SNESDS_ITCM_LIST" ] || [ -n "$SNESDS_NO_ITCM" ]; then
     echo "SNESDS_FIT_REPORT requires SNESDS_ITCM_LIST and enabled ITCM placement" >&2
@@ -98,6 +185,17 @@ if [ -n "${SNESDS_FIT_REPORT:-}" ]; then
     echo "Missing --program-report file: $SNESDS_FIT_REPORT" >&2
     exit 2
   fi
+  outside_output SNESDS_FIT_REPORT "$SNESDS_FIT_REPORT"
+  if [ -n "$packed_check" ]; then
+    outside_output SNESDS_FIT_REPORT "$SNESDS_FIT_REPORT.fit.json"
+  fi
+fi
+if [ -n "${SNESDS_ITCM_LIST:-}" ] && [ -z "$SNESDS_NO_ITCM" ]; then
+  rest=$SNESDS_ITCM_LIST,
+  while [ -n "$rest" ]; do
+    outside_output SNESDS_ITCM_LIST "${rest%%,*}"
+    rest=${rest#*,}
+  done
 fi
 rm -rf build/game && mkdir -p build/game/snesds build/game/port
 for c in $S/arm9/*.c; do
@@ -121,12 +219,14 @@ for c in $SNESDS_PORT_DIR/*.c; do
 done
 # Copy the selected core objects ahead of the archive. Both links use the
 # same compiled sources, archive and flags, apart from the trial-only options.
+# The planning link below only measures, whatever the build is for.
+PROV_LINK=-Wl,--defsym=__snesds_provisional_link=1
 link_arm9() {
   image=$1
   shift
   arm-none-eabi-gcc $ARCH $SP build/game/snesds/*.o build/game/port/*.o $ITCM_OBJS -L$BLOCKSDS/libs/libnds/lib \
     -Wl,--start-group "$SNESDS_CORE_LIB" -lnds9 -lstdc++ -lsupc++ -lc -Wl,--end-group \
-    -Wl,--gc-sections -Wl,--wrap=exit,--wrap=abort $SNESDS_LDFLAGS $UNRES "$@" -Wl,-Map,"$image.map" -o "$image.elf"
+    -Wl,--gc-sections -Wl,--wrap=exit,--wrap=abort $SNESDS_LDFLAGS $UNRES $PROV_LINK "$@" -Wl,-Map,"$image.map" -o "$image.elf"
 }
 ITCM_OBJS=""
 if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
@@ -135,6 +235,12 @@ if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
   # already budget for their own hot code and can opt in explicitly.
   if [ "$lists" = "$S/itcm_runtime.txt,$S/itcm_compact.txt" ]; then
     lists="$lists,$S/itcm_promoted.txt"
+  elif [ -n "${SNESDS_FIT_PROFILES:-}" ]; then
+    # With profiles, fit moves out what does not pay in any list.
+    case ",$lists," in
+      *"/itcm_promoted.txt,"*) ;;
+      *) lists="$lists,$S/itcm_promoted.txt" ;;
+    esac
   fi
   if [ -n "${SNESDS_FIT_REPORT:-}" ]; then
     trial=build/game/.fit
@@ -147,8 +253,13 @@ if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
       exit 1
     }
     set --
+    if [ -n "${SNESDS_FIT_PROFILES:-}" ]; then
+      set -- --itcm-lib "$SNESDS_CORE_LIB" --itcm-marks "$S/itcm_speed.txt"
+      for pair in $SNESDS_FIT_PROFILES; do set -- "$@" --train "$pair"; done
+    fi
+    if [ -n "${SNESDS_ROM_FILE:-}" ]; then set -- "$@" --rom "$SNESDS_ROM_FILE"; fi
     if [ -n "$packed_plan" ]; then
-      set -- --packed-plan "$packed_plan"
+      set -- "$@" --packed-plan "$packed_plan"
       if [ -n "$packed_check" ]; then
         set -- "$@" --packed-check "$packed_check" --packed-retry "$packed_plan.retry" \
           --packed-reference "$SNESDS_FIT_REPORT.fit.json"
@@ -180,6 +291,7 @@ if [ -n "$SNESDS_ITCM_LIST" ] && [ -z "$SNESDS_NO_ITCM" ]; then
   fi
   ITCM_OBJS=$(sh "$S/tools/snesds" itcm-objects "$lists" "$SNESDS_CORE_LIB" build/game/itcm)
 fi
+if [ "$provisional" = 0 ]; then PROV_LINK=""; fi
 rc=0
 link_arm9 build/game/game >build/game/link.log 2>&1 || rc=$?
 if [ "$rc" -eq 0 ] && [ -n "${SNESDS_LAYOUT_REFERENCE:-}" ]; then
@@ -199,6 +311,9 @@ if [ "$rc" -eq 0 ] && [ -z "$UNRES" ] && [ "$provisional" = 0 ] &&
    { [ "$SNESDS_STOCK_RAM" = 1 ] || [ -n "$packed_plan" ]; }; then
   set -- --final-map build/game/game.map --elf build/game/game.elf
   if [ "$SNESDS_STOCK_RAM" = 1 ]; then set -- "$@" --require-boot-heap; fi
+  if [ -n "${SNESDS_ROM_FILE:-}" ]; then set -- "$@" --rom "$SNESDS_ROM_FILE"; fi
+  if [ -f "${SNESDS_FIT_REPORT:-}" ]; then set -- "$@" --report "$SNESDS_FIT_REPORT"; fi
+  if [ -n "${SNESDS_FIT_PROFILES:-}" ]; then set -- "$@" --itcm-plan build/game/fit.json; fi
   sh "$S/tools/snesds" fit "$@" >build/game/fit-final.json
   if [ -n "$packed_plan" ]; then cat build/game/fit-final.json; fi
 fi

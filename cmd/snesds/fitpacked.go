@@ -45,11 +45,8 @@ func (p *packedPlan) matches(r *packedExecutor) bool {
 func scanoutSlot(lists string, image armelf.Image) int {
 	eligible := false
 	for line := range strings.Lines(lists) {
-		key, _, _ := strings.Cut(line, "#")
-		key = strings.TrimPrefix(strings.TrimSpace(key), "?")
-		name, _, _ := strings.Cut(key, "@")
-		if name == scanout {
-			if eligible || key != "run_ppu_scanout@runner_ppu_services.o" {
+		if e, _ := parseEntry(line); e.Name == scanout && !e.hidden() {
+			if eligible || e.Required || e.Key != "run_ppu_scanout@runner_ppu_services.o" {
 				return 0
 			}
 			eligible = true

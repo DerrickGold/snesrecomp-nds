@@ -52,7 +52,7 @@ To diagnose a mismatch, compare the same frame in a desktop build. Inspect `g_sn
 | --- | --- | --- |
 | Recompiled 65C816 game code | Supported | The port supplies reset, interrupts, dispatch and frame integration. Compact builds can execute generated instruction records. Missing game targets have no general CPU interpreter fallback. |
 | LoROM and HiROM | Supported | The portable runtime supplies mapping. Use the exact revision and headerless image expected by the generated code. |
-| External ROM and NitroFS | Supported | [ROM lookup](arm9/main.c) checks NitroFS first. For external loading, supply the expected SHA-256 and FAT path. With a launch path, the loader first looks beside the cartridge. [ROM paging](arm9/rom_shadow.c) requires a page-aligned, unexpanded payload. |
+| External ROM and NitroFS | Supported | [ROM lookup](arm9/rom_open.h) checks NitroFS first. For external loading, supply the FAT path. [The generated code names the ROM](TOOLS.md#the-rom-of-a-cartridge). With a launch path, the loader first looks beside the cartridge. [ROM paging](arm9/rom_shadow.c) requires a page-aligned, unexpanded payload. |
 | SRAM and saving | Partial | The portable runtime provides cartridge RAM. The adapter owns persistence, filenames, flush timing and loading on boot. Check a power cycle on a writable card. |
 | Packed records and native overlays | Supported | [Go tools](TOOLS.md) prepare the assets. The port selects the memory layout and cache configuration. Validate slot sizes, nested calls and loads at transitions. |
 | DSP-1 | Partial | Add [the optional sources](runtime-dsp1-sources.txt) and provide the appropriate program or firmware through the adapter. Test the commands the game uses. |

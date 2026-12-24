@@ -30,6 +30,7 @@ type Symbol struct {
 	Size     uint32 `json:"size"`
 	Kind     uint8  `json:"kind"`
 	Writable bool   `json:"writable"`
+	Thumb    bool   `json:"-"` // the cleared bit
 }
 
 // Relocation identifies a reference at Offset. For ABS32, Address includes
@@ -46,6 +47,32 @@ type Section struct {
 	Name    string `json:"name"`
 	Address uint32 `json:"address"`
 	Size    uint32 `json:"size"`
+}
+
+// Code is the content of an allocated section that the program image carries.
+type Code struct {
+	Address uint32
+	Data    []byte
+}
+
+// ReadCode loads those sections at their run addresses.
+func ReadCode(path string) ([]Code, error) {
+	f, err := elf.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []Code
+	for _, s := range f.Sections {
+		if s.Type == elf.SHT_PROGBITS && s.Flags&elf.SHF_ALLOC != 0 && s.Size > 0 {
+			data, err := s.Data()
+			if err != nil {
+				return nil, fmt.Errorf("%s: %s: %w", path, s.Name, err)
+			}
+			out = append(out, Code{uint32(s.Addr), data})
+		}
+	}
+	return out, nil
 }
 
 // Image holds allocated sections and symbols and optional relocations from allocated sections.
@@ -81,6 +108,7 @@ func Read(path string, relocs bool) (Image, error) {
 	for i, s := range syms {
 		entry := Symbol{Name: s.Name, Address: uint32(s.Value), Size: uint32(s.Size), Kind: uint8(elf.ST_TYPE(s.Info))}
 		if elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+			entry.Thumb = entry.Address&ThumbBit != 0
 			entry.Address &^= ThumbBit
 		}
 		if int(s.Section) < len(f.Sections) {

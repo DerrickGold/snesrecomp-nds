@@ -28,7 +28,10 @@ func elfReport(args []string) error {
 }
 
 const pageEntry = "SnesDs_CodeBody_"
-const pageHeader = 12
+const (
+	pageHeader = 12
+	pageMark   = 4 // at the end: imageMark
+)
 
 var generatedBody = regexp.MustCompile(`(?ms)^RecompReturn ([A-Za-z_]\w*)\(CpuState \*cpu\) \{\n.*?^\}`)
 var cToken = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\b[A-Za-z_]\w*\b`)
@@ -143,7 +146,7 @@ func planPages(f *flag.FlagSet, args []string) error {
 	if err := required(f, "full", "reference-elf", "output"); err != nil {
 		return err
 	}
-	if *target <= pageHeader || *target > *capacity {
+	if *target <= pageHeader+pageMark || *target > *capacity {
 		return fmt.Errorf("page target must be larger than the header and at most slot capacity")
 	}
 	b, err := readBanks(*full)
@@ -189,7 +192,7 @@ func planPages(f *flag.FlagSet, args []string) error {
 			return err
 		}
 		for _, page := range pages {
-			used := pageHeader
+			used := pageHeader + pageMark
 			for _, s := range page {
 				if _, ok := b.byName[s]; !ok || resident[s] {
 					return fmt.Errorf("invalid seeded entry %s", s)
@@ -201,7 +204,7 @@ func planPages(f *flag.FlagSet, args []string) error {
 			}
 		}
 	}
-	used := pageHeader
+	used := pageHeader + pageMark
 	previous := ""
 	var group []string
 	for _, e := range b.entries {
@@ -209,13 +212,13 @@ func planPages(f *flag.FlagSet, args []string) error {
 			continue
 		}
 		size := costs[e.Name]
-		if size+pageHeader > *target {
+		if size+pageHeader+pageMark > *target {
 			return fmt.Errorf("%s exceeds the page target estimate", e.Name)
 		}
 		if len(group) > 0 && (used+size > *target || previous != e.File) {
 			pages = append(pages, group)
 			group = nil
-			used = pageHeader
+			used = pageHeader + pageMark
 		}
 		used += size
 		previous = e.File
@@ -238,6 +241,8 @@ type pageDef struct {
 	Entries   []string `json:"entries"`
 	Objects   []string `json:"objects"`
 	Fallbacks []string `json:"fallbacks,omitempty"`
+	// Split is a symbol that only the program of the same split has.
+	Split string `json:"split,omitempty"`
 }
 
 type sceneKey uint16

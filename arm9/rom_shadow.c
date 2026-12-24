@@ -17,37 +17,19 @@
 #error ROM RRIP requires the split DTCM page index
 #endif
 
-#ifndef SNESDS_ROM_PAGE_BYTES
-#if SNESDS_STOCK_RESIDENT_IR || SNESDS_STOCK_HYBRID_IR
-#define SNESDS_ROM_PAGE_BYTES (4u * 1024u)
-#else
-#define SNESDS_ROM_PAGE_BYTES (8u * 1024u)
-#endif
-#endif
-
 // Expanded-memory builds allocate their cache dynamically. Allow matched
 // capacity experiments without changing the stock layout's fixed regions.
 #ifndef SNESDS_ROM_CACHE_SLOTS
 #define SNESDS_ROM_CACHE_SLOTS 48
 #endif
 
-// Limit the usable prefix without moving either physical reservation.
-// An adapter can store other data in the unused suffix of each run.
 #if SNESDS_STOCK_RAM
-#ifdef SNESDS_ROM_PRIMARY_BYTES
 _Static_assert(SNESDS_ROM_PRIMARY_BYTES <= SNESDS_STOCK_ROM_CACHE_SIZE &&
                SNESDS_ROM_PRIMARY_BYTES % SNESDS_ROM_PAGE_BYTES == 0,
                "primary pager budget must fit its reservation in whole pages");
-#else
-#define SNESDS_ROM_PRIMARY_BYTES SNESDS_STOCK_ROM_CACHE_SIZE
-#endif
-#ifdef SNESDS_ROM_SECONDARY_BYTES
 _Static_assert(SNESDS_ROM_SECONDARY_BYTES <= SNESDS_STOCK_ROM_CACHE2_SIZE &&
                SNESDS_ROM_SECONDARY_BYTES % SNESDS_ROM_PAGE_BYTES == 0,
                "secondary pager budget must fit its reservation in whole pages");
-#else
-#define SNESDS_ROM_SECONDARY_BYTES SNESDS_STOCK_ROM_CACHE2_SIZE
-#endif
 #endif
 
 enum {

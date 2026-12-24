@@ -43,10 +43,11 @@
 
 /* A split executor can use ITCM for its primary handlers and helpers.
  * Keep occasional video functions in main RAM and let the caller choose
- * a handler count that fits alongside the remaining runtime. */
+ * a handler count that fits alongside the remaining runtime. A fit header
+ * from execution profiles can still move them in one by one. */
 #if SNESDS_ITCM_EXECUTOR
-#define SNESRECOMP_HOT_VIDEO(name)
-#define SNESRECOMP_HOT_VIDEO_DISPATCH(name)
+#define SNESRECOMP_HOT_VIDEO(name) SNESDS_PICK(SNESDS_WARM_##name, , )
+#define SNESRECOMP_HOT_VIDEO_DISPATCH(name) SNESDS_PICK(SNESDS_WARM_##name, , )
 #define SNESRECOMP_HOT_PACKED_HELPER(name) SNESRECOMP_HOT_CODE(name)
 #define SNESRECOMP_COMPACT_RUN_ATTRIBUTES __attribute__((target("arm"), optimize("O2"))) SNESDS_PLACE(sr_compact_run)
 #define SNESRECOMP_COMPACT_COLD_ATTRIBUTES __attribute__((target("thumb"), optimize("Os")))

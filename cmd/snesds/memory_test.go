@@ -120,17 +120,20 @@ func arm9TestCommand(t *testing.T, report string, args ...string) *exec.Cmd {
 	write("program.json", "{}")
 	write("trace", "")
 	write("arm-none-eabi-gcc", `#!/bin/sh
+case " $* " in *" -c "*) exit 0 ;; esac
+# Every link says whether it is only for measuring.
+case " $* " in *" -Wl,--defsym=`+provisionalLink+`=1 "*) echo mark >> trace ;; esac
 case " $* " in
-  *" -c "*) exit 0 ;;
   *" -Wl,--emit-relocs,--noinhibit-exec "*) echo trial >> trace; exit "${FAIL_TRIAL:-0}" ;;
   *--noinhibit-exec*|*--emit-relocs*) exit 3 ;;
   *" -Wl,--warn-unresolved-symbols "*) echo unresolved >> trace ;;
   *" placed.o "*" -Wl,--section-ordering-file=build/game/hold.ld "*) echo held >> trace; exit "${FAIL_HELD:-0}" ;;
   *" placed.o "*) echo final >> trace; : > build/game/game.map; exit "${FAIL_LINK:-0}" ;;
-  *" seed.o "*) echo legacy >> trace ;;
+  *" seed.o "*) echo legacy >> trace; : > build/game/game.elf ;;
   *) if [ "$SNESDS_NO_ITCM" = 1 ]; then echo plain >> trace; else exit 4; fi ;;
 esac
 `)
+	write("arm-none-eabi-size", "#!/bin/sh\n")
 	write("tool", `#!/bin/sh
 case "$1:$2" in
   itcm-objects:seed.txt) echo seed.o ;;
@@ -144,12 +147,23 @@ case "$1:$2" in
     echo '[]'
     exit "${FAIL_HOLD:-0}" ;;
   fit:--final-map)
-    if [ "$SNESDS_STOCK_RAM" = 1 ]; then
-      [ "$#" -eq 6 ] && [ "$6" = --require-boot-heap ] || exit 5
-    else
-      [ "$#" -eq 5 ] || exit 5
-    fi
     [ "$3" = build/game/game.map ] && [ "$4:$5" = --elf:build/game/game.elf ] || exit 5
+    shift 5
+    if [ "$SNESDS_STOCK_RAM" = 1 ]; then
+      [ "$1" = --require-boot-heap ] || exit 5
+      shift
+    fi
+    reported=
+    while [ "$#" -gt 0 ]; do
+      case "$1:$2" in
+        --rom:"$SNESDS_ROM_FILE") echo rom >> trace ;;
+        --report:"$SNESDS_FIT_REPORT") reported=1 ;;
+        *) exit 5 ;;
+      esac
+      shift 2
+    done
+    # The report of a build always goes along.
+    if [ -f "$SNESDS_FIT_REPORT" ]; then [ "$reported" = 1 ] || exit 5; fi
     echo final-map >> trace
     echo '{"measured":true}'
     exit "${FAIL_MAP:-0}" ;;
@@ -159,6 +173,7 @@ case "$1:$2" in
     while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || exit 5
       case "$1" in
+        --rom) [ "$2" = "$SNESDS_ROM_FILE" ] || exit 5; echo rom >> trace ;;
         --packed-plan) plan=$2 ;;
         --packed-check) check=$2 ;;
         --packed-retry) retry=$2 ;;
@@ -227,16 +242,19 @@ func TestBuildArm9Fit(t *testing.T) {
 	}{
 		{"lists only", "", "", "legacy\nfinal-map\n", true, nil},
 		{"no ITCM", "", "SNESDS_NO_ITCM=1", "plain\nfinal-map\n", true, nil},
+		{"with ROM", "", "SNESDS_ROM_FILE=game.sfc", "legacy\nrom\nfinal-map\n", true, nil},
+		{"planned with ROM", "program.json", "SNESDS_ROM_FILE=game.sfc", "mark\ntrial\nrom\nfit\nfinal\nrom\nfinal-map\n", true, nil},
 		{"legacy short heap", "", "FAIL_MAP=1", "legacy\nfinal-map\n", false, nil},
-		{"planned", "program.json", "", "trial\nfit\nfinal\nfinal-map\n", true, nil},
-		{"held", "program.json", "SNESDS_LAYOUT_REFERENCE=x", "trial\nfit\nfinal\nhold\nheld\nfinal-map\n", true, nil},
+		{"planned", "program.json", "", "mark\ntrial\nfit\nfinal\nfinal-map\n", true, nil},
+		{"held", "program.json", "SNESDS_LAYOUT_REFERENCE=x", "mark\ntrial\nfit\nfinal\nhold\nheld\nfinal-map\n", true, nil},
 		{"expanded", "", "SNESDS_STOCK_RAM=0", "legacy\n", true, nil},
-		{"provisional", "", "SNESDS_ARM9_PROVISIONAL=1", "legacy\n", true, nil},
+		{"provisional", "", "SNESDS_ARM9_PROVISIONAL=1", "mark\nlegacy\n", true, nil},
+		{"provisional, planned and held", "program.json", "SNESDS_ARM9_PROVISIONAL=1 SNESDS_LAYOUT_REFERENCE=x", "mark\ntrial\nfit\nmark\nfinal\nhold\nmark\nheld\n", true, nil},
 		{"invalid stage", "", "SNESDS_ARM9_PROVISIONAL=typo", "", false, nil},
 		{"provisional split", "program.json", "SNESDS_ARM9_PROVISIONAL=1", "", false, []string{"--fit-packed-plan"}},
-		{"allow unresolved", "program.json", "", "trial\nfit\nunresolved\n", true, []string{"--allow-unresolved"}},
-		{"planner failure", "program.json", "FAIL_FIT=1", "trial\nfit\n", false, nil},
-		{"link failure", "program.json", "FAIL_LINK=1", "trial\nfit\nfinal\n", false, nil},
+		{"allow unresolved", "program.json", "", "mark\ntrial\nfit\nunresolved\n", true, []string{"--allow-unresolved"}},
+		{"planner failure", "program.json", "FAIL_FIT=1", "mark\ntrial\nfit\n", false, nil},
+		{"link failure", "program.json", "FAIL_LINK=1", "mark\ntrial\nfit\nfinal\n", false, nil},
 		{"ITCM disabled", "program.json", "SNESDS_NO_ITCM=1", "", false, nil},
 		{"missing report", "missing.json", "", "", false, nil},
 		{"plan without report", "", "", "", false, []string{"--fit-packed-plan"}},
@@ -249,11 +267,30 @@ func TestBuildArm9Fit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := arm9TestCommand(t, tc.report, append([]string{"-c", `exec sh "$SNESDS_ROOT/tools/build_arm9.sh" "$@"`, "test"}, tc.args...)...)
 			if tc.extra != "" {
-				cmd.Env = append(cmd.Env, tc.extra)
+				cmd.Env = append(cmd.Env, strings.Split(tc.extra, " ")...)
 			}
 			checkArm9Trace(t, cmd, tc.want, tc.ok)
 		})
 	}
+}
+
+// A checked link leaves no mark of a sizing pass, even if it fails.
+// The linker marks the program itself, and only in a provisional link. A
+// record of the final check does not outlive the program that it is for.
+func TestBuildArm9ProvisionalMark(t *testing.T) {
+	const script = `
+export SNESDS_FIT_REPORT=
+build() {
+  mkdir -p build/game
+  : > build/game/game.elf.final
+  env "$@" sh "$SNESDS_ROOT/tools/build_arm9.sh" || true
+  [ ! -f build/game/game.elf.final ] || echo record >> trace
+}
+build SNESDS_ARM9_PROVISIONAL=1
+build
+build SNESDS_NO_ITCM=1 FAIL_MAP=1
+`
+	checkArm9Trace(t, arm9TestCommand(t, "", "-c", script), "mark\nlegacy\nlegacy\nfinal-map\nplain\nfinal-map\n", true)
 }
 
 func TestBuildArm9FitPacked(t *testing.T) {
@@ -278,11 +315,11 @@ mv() {
 }
 if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 `
-	const plan = "core\ntrial\nplan\n"
-	const check = plan + "split\ntrial\ncheck 64\n"
-	const retry = check + "retry\ntrial\ncheck 32\n"
-	const step = retry + "retry\ntrial\ncheck 31\n"
-	const unsplit = "core\ntrial\nfit\nfinal\nfinal-map\n"
+	const plan = "core\nmark\ntrial\nplan\n"
+	const check = plan + "split\nmark\ntrial\ncheck 64\n"
+	const retry = check + "retry\nmark\ntrial\ncheck 32\n"
+	const step = retry + "retry\nmark\ntrial\ncheck 31\n"
+	const unsplit = "core\nmark\ntrial\nfit\nfinal\nfinal-map\n"
 	const fallback = check + unsplit
 	const measured = "final\nfinal-map\n"
 	for _, tc := range []struct {
@@ -298,7 +335,7 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 		{"retry fits", "CHECK= RETRY=32", retry + measured, true},
 		{"retry too big", "CHECK= RETRY=32 RECHECK=", retry + unsplit, true},
 		{"step down fits", "CHECK= RETRY=32 RECHECK= NEXT_32=31 RECHECK_31=31", step + measured, true},
-		{"step down twice", "CHECK= RETRY=32 RECHECK= NEXT_32=31 NEXT_31=30 RECHECK_30=30", step + "retry\ntrial\ncheck 30\n" + measured, true},
+		{"step down twice", "CHECK= RETRY=32 RECHECK= NEXT_32=31 NEXT_31=30 RECHECK_30=30", step + "retry\nmark\ntrial\ncheck 30\n" + measured, true},
 		{"steps exhausted", "CHECK= RETRY=32 RECHECK= NEXT_32=31", step + unsplit, true},
 		{"step count unchanged", "CHECK= RETRY=32 RECHECK= NEXT_32=32", retry, false},
 		{"step count increased", "CHECK= RETRY=32 RECHECK= NEXT_32=33", retry, false},
@@ -322,7 +359,7 @@ if snesds_fit_arm9 build_core; then exit 0; else exit $?; fi
 		{"failed plan move", "FAIL_MOVE=1", plan, false},
 		{"failed check move", "CHECK= FAIL_MOVE=2", check, false},
 		{"failed final map", "FAIL_MAP=1", check + measured, false},
-		{"failed trial", "FAIL_TRIAL=1", "core\ntrial\n", false},
+		{"failed trial", "FAIL_TRIAL=1", "core\nmark\ntrial\n", false},
 		{"failed plan", "FAIL_PLAN=1", plan, false},
 		{"failed check", "FAIL_CHECK=1", check, false},
 		{"failed strict link", "FAIL_LINK=1", check + "final\n", false},

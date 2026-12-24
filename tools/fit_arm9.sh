@@ -12,6 +12,15 @@ snesds_fit_arm9() (
     esac
     : "${SNESDS_ROOT:?}"
     export SNESDS_ROOT
+    # A training image is one plain generation and link. Execution profiles
+    # describe that program, so fit then never asks for a split.
+    if [ -n "${SNESDS_ITCM_TRAIN:-}" ]; then
+        "$1"
+        rc=$?
+        [ "$rc" -eq 0 ] || exit "$rc"
+        sh "$SNESDS_ROOT/tools/build_arm9.sh"
+        exit $?
+    fi
     if [ -n "${SNESDS_FIT_REPORT:-}" ]; then
         export SNESDS_FIT_REPORT
         case "$SNESDS_FIT_REPORT" in

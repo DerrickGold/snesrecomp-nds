@@ -19,7 +19,7 @@
 | [ARM9](arm9/) | Runs the compiled game, translates SNES video state to DS layers, sprites and scanline effects, reads input and manages storage. |
 | [ARM7](arm7/) | Runs the SPC700, decodes BRR samples and schedules DS sound channels. It can return real sound-port replies to the ARM9. |
 | [Memory tools](cmd/snesds/) | Lay out code in tightly coupled memory, pack compact instruction records, build native overlays and index files for NitroFS. Each port can choose the pieces it needs. |
-| [Game adapter](include/snesds.h) | Supplies the game module, boot and interrupt hooks, input mapping, ROM identity, save policy and any game-specific viewport or sound logic. |
+| [Game adapter](include/snesds.h) | Supplies the game module, boot and interrupt hooks, input mapping, the ROM's path, save policy and any game-specific viewport or sound logic. |
 
 The DS displays 256 × 192 pixels. A port can select a crop, position its HUD independently and enable specific renderer features. SNES and DS layer priorities, windows, color math and audio differ. Check the [hardware compatibility matrix](COMPATIBILITY.md) for background modes, raster effects, audio limits and optional features. Compare representative scenes and sound against a desktop reference before enabling shortcuts.
 
@@ -51,6 +51,7 @@ cc -std=c11 -O2 tools/video_refresh_test.c -o /tmp/snesds-refresh-test
 cc -std=c11 -O2 -Iinclude tools/touch_menu_test.c -o /tmp/snesds-menu-test
 /tmp/snesds-menu-test
 sh tools/gsu_test.sh
+sh tools/rom_options_test.sh
 sh tools/spc7_lockstep.sh
 sh tools/spc7_ports_test.sh
 sh tools/spc7_packets_test.sh
@@ -63,7 +64,7 @@ done
 sh diagnostics/build.sh
 ```
 
-The Go tests use only the standard library. The video tests check colour plane placement, blank-line DMA, dirty masks, sparse Mode 7 writes against full plane copies, affine steps across signed limits and origin wrap, and tile-zero clipping, masks and layer activation. The Super FX test covers resident, shadowed, paged and indexed cartridge reads. The ARM7 test checks instruction results, timing and upload boundaries against the portable SPC700. The packet and transfer tests compare [upload optimizations](PORTING.md#arm7-upload-options) with individual SPC polls, including a mid-packet boot ROM unmap. They check clocks, acknowledgments, pending writes, memory and register state. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression, ARM7 contention, VRAM transfer timings and pixel checks for affine scanout.
+The Go tests use only the standard library. The video tests check colour plane placement, blank-line DMA, dirty masks, sparse Mode 7 writes against full plane copies, affine steps across signed limits and origin wrap, and tile-zero clipping, masks and layer activation. The Super FX test covers resident, shadowed, paged and indexed cartridge reads. The ROM test covers the page cache and which ROM a program accepts. The ARM7 test checks instruction results, timing and upload boundaries against the portable SPC700. The packet and transfer tests compare [upload optimizations](PORTING.md#arm7-upload-options) with individual SPC polls, including a mid-packet boot ROM unmap. They check clocks, acknowledgments, pending writes, memory and register state. The last command builds **`build/nds/diagnostics/SnesDsTiming.nds`** from synthetic data. Run it on a writable flashcart or use the [4 MiB interpreter runner](patches/melonDS/README.md). The [probe guide](diagnostics/README.md) explains the CSV, including storage, DMA, compression, ARM7 contention, VRAM transfer timings and pixel checks for affine scanout.
 
 The DSP test checks that short bursts of SPC time advance envelopes
 and process key-off events under mute. It checks volume recovery with
@@ -156,7 +157,7 @@ export SNESDS_SPC_BATCHING=off
 1. Generate the game with `v2regen regen --compact-code` using the game's own ROM analysis and bank configuration. Compile the core against [runtime-sources.txt](runtime-sources.txt). Add [DSP-1](runtime-dsp1-sources.txt) or [experimental Super FX](PORTING.md#experimental-super-fx) support only when the cartridge requires it. Super FX ports can include [the optional ITCM helper list](itcm_superfx.txt) when space permits. A port that draws a coprocessor's scenes with the DS 3D engine can show them through the [game-owned 3D layer](PORTING.md#game-owned-3d-layer) (`SNESDS_3D_LAYER`, off by default). A game whose picture changes less often than every SNES frame can [present on change](PORTING.md#present-on-change) (`SNESDS_PRESENT_ON_CHANGE`, off by default), which also caps guest frames at the SNES rate. Use `SNESDS_RUNTIME_DEFS` and matching paging settings, including `SNESRECOMP_ROM_PAGING=1` for streamed ROM reads.
 2. Implement [`SnesDsGame`](include/snesds.h) and call `SnesDs_Run`. Start with `spc_live_ports` enabled. Keep the original sound handshake until a driver-specific shortcut matches the reference.
 3. Set `SNESDS_CORE_LIB` and `SNESDS_PORT_DIR` for the game. Build [ARM7](tools/build_arm7.sh) and [ARM9](tools/build_arm9.sh) under the same configuration. [Package the cartridge](tools/pack_cartridge.sh) with the port's NitroFS tree. Keep the [memory layout](PORTING.md#memory-layout) consistent across the core, both processors and packaging.
-4. For an external ROM, supply `external_rom` and `external_rom_sha256` for the expected headerless image. Pass the launch path when available so the runtime can look beside the cartridge. Keep game data and firmware out of the shared source tree.
+4. For an external ROM, supply its path in `external_rom`. The program accepts only [the ROM that its generated code names](TOOLS.md#the-rom-of-a-cartridge), without a copier header. This takes a compiler that writes `g_sr_rom_identity`, newer than the revision above. Code of an older one is packaged only with `rom.sfc` inside. Pass the launch path when available so the runtime can look beside the cartridge. Keep game data and firmware out of the shared source tree.
 5. Test reset, gameplay and transitions on the same inputs. Compare WRAM, pixels and audio separately. Check the link map and peak allocations, then time a sustained scene on hardware.
 
 The [audio checklist](PORTING.md#2-start-with-spc-on-arm7) explains how to test the optional IPL handshake and grouped packet polls. Leave transfer batching off until you have checked your driver's timing.
