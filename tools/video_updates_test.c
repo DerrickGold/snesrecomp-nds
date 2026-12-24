@@ -155,6 +155,83 @@ static void CheckInactivePage(void)
     assert(!current.bpp && !idle.window.bpp);
 }
 
+// Model three physical pages and verify the data visible to both
+// backgrounds after each preparation. Use a unique value per SNES
+// tile and revision so a stale reference or swapped owner is visible.
+static void CheckSharedTextPages(void)
+{
+    uint32_t vram[2048], page[3][1024] = {0}, dirty[128], mask[2][32], synced[2][32] = {0};
+    InactiveTextPage idle = {0};
+    TileWindow win[2] = {0};
+    unsigned front = 0, generation = 1;
+    unsigned used[3] = {0};
+    for (unsigned i = 0; i < 2048; ++i) vram[i] = i + 1;
+    for (unsigned f = 0; f < 3000; ++f) {
+        memset(dirty, 0, sizeof dirty);
+        const bool reset = f && f % 127 == 0;
+        if (reset) {
+            ++generation;
+            for (unsigned i = 0; i < 2048; ++i) vram[i] += 2048;
+        }
+        for (unsigned j = 0; j < f % 37; ++j) {
+            unsigned tile = sample() >> 21;
+            vram[tile] += 2048;
+            dirty[tile >> 4] |= 1u << (2 * (tile & 15) + (j & 1));
+        }
+        TextSource src[2];
+        const bool available = f % 83 != 82;
+        for (unsigned l = 0; l < 2; ++l) {
+            for (unsigned g = 0; g < 32; ++g)
+                mask[l][g] = f < 6 ? UINT32_MAX : sample();
+            // Start with just the second layer flipping, then compete.
+            src[l].base = f < 6 ? (l ? (f & 1) * 0x3000u : 0x7000u) : (sample() >> 29) << 12;
+            src[l].needed = mask[l];
+            src[l].active = f < 6 || (sample() >> 29) != 0;
+        }
+        const bool shared = src[0].active && src[1].active && src[0].base == src[1].base;
+        unsigned next = PrepareTextPages(&idle, win, synced, vram, generation, dirty,
+                                         front, available, src, shared, 512);
+        assert(next <= 2 && (!front || !next || front == next));
+        assert(!next || (available && src[next - 1].active && !(next == 2 && shared)));
+#if SNESDS_TILED_RASTER_VRAM
+        assert(next != 2);
+#else
+        if (f < 6) assert(next == 2 * (f & 1));
+#endif
+        ++used[next];
+        for (unsigned l = 0; l < 2; ++l) {
+            if (!src[l].active || (l && shared)) {
+                win[l].bpp = 0;
+                continue;
+            }
+            const unsigned dest = next == l + 1 ? 2 : l;
+            const unsigned base = src[l].base;
+            const bool full = win[l].bpp != 4 || win[l].base_word != base;
+            win[l] = (TileWindow){base, 4, false};
+            for (unsigned g = 0; g < 32; ++g) {
+                uint32_t need = mask[l][g] | (shared ? mask[1][g] : 0);
+                uint32_t pending = PendingTiles(dirty, base + 512u*g, 4, need, full ? 0 : synced[l][g]);
+                synced[l][g] = need;
+                if (front && dest == 2) assert(!pending);
+                for (; need; need &= need - 1) {
+                    unsigned n = 32*g + __builtin_ctz(need);
+                    uint32_t value = vram[(base / 16 + n) & 2047];
+                    if (pending & (1u << (n & 31))) page[dest][n] = value;
+                    assert(page[dest][n] == value);
+                }
+            }
+        }
+        InvalidateIdleTiles(&idle, dirty);
+        if (!available) memset(page[2], 0, sizeof page[2]);
+        if (front && !next) page[2][512] = 0;
+        front = next;
+    }
+    assert(used[0] && used[1]);
+#if !SNESDS_TILED_RASTER_VRAM
+    assert(used[2]);
+#endif
+}
+
 static void CheckMode2(void)
 {
     static uint16_t vram[32768];
@@ -882,6 +959,7 @@ int main(void)
     CheckTextControls(true);
     CheckMode7Fill();
     CheckTextPages();
+    CheckSharedTextPages();
     CheckInactivePage();
     CheckMode2();
     CheckTileCopies();

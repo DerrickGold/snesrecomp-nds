@@ -556,8 +556,13 @@ does not need them compiles the renderer it had.
   conversion for matching 4bpp sources. New references always initialize,
   even when earlier dirty bits were cleared. A mode or tile source change
   can still require a full upload. `SNESDS_FULL_SYNC` disables this optimization.
-  When spare VRAM is available, Mode 1 and 2 can stage changed 4bpp BG1
-  tiles on an inactive page and publish its character base in VBlank.
+  When spare VRAM is available, Mode 1 and 2 can stage changed 4bpp tiles
+  on an inactive page and publish its character base in VBlank. Either
+  of the first two backgrounds can borrow the page when its character
+  base changes. BG1 wins simultaneous requests. A shared character
+  source uses BG1. Release the page before changing its owner.
+  With `SNESDS_TILED_RASTER_VRAM`, BG1 retains exclusive access
+  because it can need the spare even without a character base change.
   When the source alternates, each page retains a tile mask. Writes to
   the inactive source invalidate the matching tiles before the frame's
   dirty bits clear. A reset, rebound PPU or unknown page owner forces

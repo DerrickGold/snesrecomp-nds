@@ -113,6 +113,19 @@ static inline bool SnesDs_RasterAppend(SnesDsRaster *list, SrRasterResult result
     return result == SR_RASTER_EMPTY || SnesDs_RasterAddRun(list, run, NULL);
 }
 
+/* One list belongs to a single address space and presentation interval.
+ * Any missing command, fence, or rejected member poisons the entire list.
+ * Start a new list only at a boundary established by the caller. */
+static inline bool SnesDs_RasterCommand(SnesDsRaster *list, const SrRasterCommand *command) {
+    if (!command || command->op != SR_RASTER_PAINT || !command->count || !command->runs) {
+        list->declined = true;
+        return false;
+    }
+    for (unsigned i = 0; i < command->count; ++i)
+        if (!SnesDs_RasterAppend(list, SR_RASTER_RUN, &command->runs[i])) return false;
+    return true;
+}
+
 /* Use only for disjoint, resolved spans in row-major order. The previous
  * strip at each starting column can extend vertically even when unrelated
  * strips were appended in between. Gaps remain untouched. */

@@ -404,7 +404,7 @@ typedef struct {
     uint16_t changes;                // lines k > 0 with src[k] == k: 0 = uniform frame
     bool use_affine, use_fixed_window, use_raster_subtract;
 #if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
-    bool bg1_spare;
+    uint8_t text_spare;  // 0 none, 1 first background, 2 second background
 #endif
     bool raster_affine, raster_bgcnt, raster_dispcnt, raster_scroll;
     bool use_m7_window;
@@ -605,12 +605,12 @@ static const uint8_t kCharBase[3] = {3, 5, 7};
 _Static_assert(kTilesM7 + 1024 * 32 == kBg2BandTiles && kFixedTile == kTilesM7 + 16384,
                "spare 4bpp window must end before the separate BG2 band");
 
-// Upload the Mode 7 map as usual. If BG1 still owns the tile plane, hold
+// Upload the Mode 7 map as usual. If a text layer still owns the tile plane, hold
 // its 16 KiB back until a VBlank can actually publish the new display.
 static inline bool Mode7NeedsTextPage(const LineTables *next)
 {
 #if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
-    return s_front && s_front->bg1_spare && next->use_affine;
+    return s_front && s_front->text_spare && next->use_affine;
 #else
     return false;
 #endif
@@ -1251,7 +1251,7 @@ static bool HblankRestart(const LineTables *t, bool keep_raster)
 #if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
     // No path can defer publication past here. The old HBlank DMA has
     // stopped, leaving channel 3 free even for a four-channel scene.
-    if (s_front && s_front->bg1_spare && !t->bg1_spare) {
+    if (s_front && s_front->text_spare && !t->text_spare) {
         if (t->use_affine)
             dmaCopyWords(3, (const uint8_t *)s_subtract_stage + kMode7PlaneBytes,
                          (uint8_t *)BG_GFX + kTilesM7, kMode7PlaneBytes);
@@ -1757,9 +1757,14 @@ typedef struct {
 
 static MapGeom LayerGeom(const FrameRegs *r, int layer)
 {
+#if defined(SR_PPU_VIEWS_VERSION)
+    const SrTileMap m = sr_ppu_map(r->bgXsc[layer]);
+    MapGeom g = {m.base, m.pages, m.shape};
+#else
     MapGeom g = {PPU_bgTilemapAdr(r, layer) & 0x7fffu, 1, 0};
     g.size = (PPU_bgTilemapWider(r, layer) ? 1 : 0) | (PPU_bgTilemapHigher(r, layer) ? 2 : 0);
     g.blocks = g.size == 3 ? 4 : (g.size ? 2 : 1);
+#endif
     return g;
 }
 
@@ -2094,7 +2099,7 @@ static void PrepareBg(const FrameRegs *r, int layer, int bpp, const MapGeom *g, 
     const int owner = layer == 1 && common_tiles ? 0 : layer;
     unsigned chars = kCharBase[owner];
 #if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
-    if (owner == 0 && s_tables[s_back].bg1_spare) chars = kTilesM7 / 16384;
+    if (s_tables[s_back].text_spare == owner + 1) chars = kTilesM7 / 16384;
 #endif
 #if SNESDS_VIDEO_MODE3
     // Mode 3's 8bpp BG1 borrows BG3's staging area. Each one invalidates the other's copy.
@@ -2563,6 +2568,27 @@ static void SnapObj(const Ppu *ppu, const FrameRegs *r)
 #endif
 }
 
+typedef struct {
+    int x, y, size, name, priority, palette, flip_x, flip_y;
+} ObjFields;
+
+static inline ObjFields DecodeObj(uint16_t w0, uint16_t w1, uint8_t high, unsigned i, int obj_size)
+{
+#if defined(SR_PPU_VIEWS_VERSION)
+    const SrObject o = sr_ppu_object(w0, w1, high, i);
+    ObjFields d = {o.x, o.y, kPpuSpriteSizes[obj_size][o.large], o.ref.tile,
+                   o.ref.priority, o.ref.palette, o.ref.flip_x, o.ref.flip_y};
+#else
+    // Compatibility with runtimes predating the shared view.
+    const int hi = high >> ((i & 3) * 2);
+    ObjFields d = {(w0 & 255) | ((hi & 1) << 8), w0 >> 8, kPpuSpriteSizes[obj_size][(hi >> 1) & 1],
+                   w1 & 511, (w1 >> 12) & 3, (w1 >> 9) & 7, (w1 >> 14) & 1, w1 >> 15};
+#endif
+    if (d.x >= 256) d.x -= 512;
+    if (d.y + d.size > 256) d.y -= 256;
+    return d;
+}
+
 #if SNESDS_OBJ_TABLES > 1
 // The table in OAM from DS line k on. A name table at an address the first snapshot
 // already converted shares its tiles; another one gets a quadrant of the grid's lower half.
@@ -2610,26 +2636,22 @@ static int EmitObj(const uint16_t *oam, const uint8_t *high, const FrameRegs *r,
     const int obj_size = PPU_objSize(r);
     for (int i = 0; i < 128 && out < 128; i++) {
         const uint16_t w0 = oam[i * 2], w1 = oam[i * 2 + 1];
-        const uint8_t hi = (uint8_t)(high[i >> 2] >> ((i & 3) * 2));
-        const int size = kPpuSpriteSizes[obj_size][hi & 2 ? 1 : 0];
-        int x = (w0 & 0xff) | (hi & 1) << 8;
-        if (x >= 256) x -= 512;
-        int y = w0 >> 8;
-        if (y + size > 256) y -= 256;
+        const ObjFields obj = DecodeObj(w0, w1, high[i >> 2], i, obj_size);
+        const int size = obj.size, name = obj.name;
+        int x = obj.x, y = obj.y;
 #if SNESDS_VIDEO_SPLIT_LCD
         if (!top && s_views.object_x) x = s_views.object_x(i, x, size, w1);
 #endif
         y -= RowOffset(top);
         if ((size != 8 && size != 16 && size != 32 && size != 64) || y >= bottom || y + size <= top || x + size <= 0)
             continue;
-        const int attr = w1 >> 8, name = (w1 & 0xff) | (attr & 1) << 8;
         const int q = quad[name >> 8];
         const int slot = (q >> 1) * 512 + ((name & 0xff) >> 4 << 5 | (q & 1) << 4 | (name & 15));
         StageSprite(out++, ATTR0_SQUARE | ATTR0_COLOR_16 | (y & 0xff),
-                    kDsSize[size] | (x & 0x1ff) | (attr & 0x40 ? ATTR1_FLIP_X : 0) |
-                    (attr & 0x80 ? ATTR1_FLIP_Y : 0),
-                    slot | ATTR2_PRIORITY(ds_prio[(attr >> 4) & 3]) |
-                    ATTR2_PALETTE((attr >> 1) & 7));
+                    kDsSize[size] | (x & 0x1ff) | (obj.flip_x ? ATTR1_FLIP_X : 0) |
+                    (obj.flip_y ? ATTR1_FLIP_Y : 0),
+                    slot | ATTR2_PRIORITY(ds_prio[obj.priority]) |
+                    ATTR2_PALETTE(obj.palette));
     }
     return out;
 }
@@ -2655,12 +2677,9 @@ static void PrepareObj(const FrameRegs *r)
     const int obj_size = PPU_objSize(r);
     for (int i = 0; i < 128; i++) {
         const uint16_t w0 = s_oam_snap[i * 2], w1 = s_oam_snap[i * 2 + 1];
-        const uint8_t hi = (uint8_t)(s_high_snap[i >> 2] >> ((i & 3) * 2));
-        const int size = kPpuSpriteSizes[obj_size][hi & 2 ? 1 : 0];
-        int x = (w0 & 0xff) | (hi & 1) << 8;
-        if (x >= 256) x -= 512;
-        int y = w0 >> 8;
-        if (y + size > 256) y -= 256;
+        const ObjFields obj = DecodeObj(w0, w1, s_high_snap[i >> 2], i, obj_size);
+        const int size = obj.size, name = obj.name;
+        int x = obj.x, y = obj.y;
         const bool use_screen_crop = s_sprite_crop &&
             ((unsigned)y < (unsigned)(s_bg3_hud_rows + s_bg3_hud_top) ||
              (s_bg2_fixed && (unsigned)y < 224u));
@@ -2671,13 +2690,12 @@ static void PrepareObj(const FrameRegs *r)
             StageSprite(i, ATTR0_DISABLED, 0, 0);
             continue;
         }
-        const int attr = w1 >> 8, name = (w1 & 0xff) | (attr & 1) << 8;
         const int slot = (name & 0xff) >> 4 << 5 | (name >> 8) << 4 | (name & 15);
         StageSprite(i, ATTR0_SQUARE | ATTR0_COLOR_16 | (y & 0xff),
-                    kDsSize[size] | (x & 0x1ff) | (attr & 0x40 ? ATTR1_FLIP_X : 0) |
-                    (attr & 0x80 ? ATTR1_FLIP_Y : 0),
-                    slot | ATTR2_PRIORITY(ds_prio[(attr >> 4) & 3]) |
-                    ATTR2_PALETTE((attr >> 1) & 7));
+                    kDsSize[size] | (x & 0x1ff) | (obj.flip_x ? ATTR1_FLIP_X : 0) |
+                    (obj.flip_y ? ATTR1_FLIP_Y : 0),
+                    slot | ATTR2_PRIORITY(ds_prio[obj.priority]) |
+                    ATTR2_PALETTE(obj.palette));
     }
 }
 
@@ -4201,7 +4219,7 @@ void SnesDs_VideoHwPrepare(void)
         if (mode != 1 && !mode2) continue;
         if (!mode2) subscreen_bg3 |= (r->screenEnabled[1] & 4u) != 0;
 #if SNESDS_VIDEO_SPARSE_UPDATES && !defined(SNESDS_RASTER_COMPOSITE)
-        // BG1 may not borrow the plane's tile, from the first frame that shows the plane.
+        // Text layers may not borrow the plane's tile, from the first frame that shows the plane.
         if (FixedWindowLine(r, mode == 2)) fixed_candidate = true;
 #endif
         for (int l = 0; l < (mode2 ? 2 : 3); l++) {
@@ -4359,16 +4377,20 @@ void SnesDs_VideoHwPrepare(void)
     // direct write may borrow a page while the previous scan still reads
     // it. BeginScanout waits until the last pending frame has committed.
     const LineTables *front = s_front;
-    const bool was_spare = front && front->bg1_spare;
-    BindTextPages(&s_idle_text, &s_bg_win[0], ppu, ppu->surfaceBindingGeneration);
     const bool available = front && !front->use_affine && !front->use_fixed_window &&
         !m7 && !fixed_candidate && !(modes_seen & ~6u);
-    t->bg1_spare = src[0] && UseSpareTextPage(was_spare, available, s_bg_win[0].bpp == 4,
-        s_bg_win[0].base_word, PPU_bgTileAdr(src[0], 0), g_sr_ppu_vram_dirty, s_synced_tiles[0],
-        !s_scan[0].key || PPU_bigTiles(src[0], 0) ? NULL : s_scan[0].referenced,
-        common_tiles ? s_scan[1].referenced : NULL);
-    SwitchTextPage(&s_idle_text, &s_bg_win[0], s_synced_tiles[0], available && src[0],
-                   was_spare, t->bg1_spare, (kFixedTile - kTilesM7) / 32u);
+    TextSource text[2] = {0};
+    for (int l = 0; l < 2; ++l) {
+        if (!src[l]) continue;
+        text[l].active = true;
+        text[l].base = PPU_bgTileAdr(src[l], l);
+        if (s_scan[l].key && !PPU_bigTiles(src[l], l))
+            text[l].needed = s_scan[l].referenced;
+    }
+    t->text_spare = PrepareTextPages(&s_idle_text, s_bg_win, s_synced_tiles,
+        ppu, ppu->surfaceBindingGeneration, g_sr_ppu_vram_dirty,
+        front ? front->text_spare : 0, available, text, common_tiles,
+        (kFixedTile - kTilesM7) / 32u);
 #endif
     for (int l = 0; l < 3; l++)
         if (src[l]) PrepareBg(src[l], l, LayerBpp(PPU_mode(src[l]), l), &geom[l], map_changed[l],

@@ -425,7 +425,7 @@ static inline void InvalidateIdleTiles(InactiveTextPage *idle, const uint32_t *d
     }
 }
 
-// Only the 4bpp primary changes character pages. Reuse an active spare
+// One 4bpp layer at a time can change character pages. Reuse an active spare
 // when it needs no stores. When it must be updated or returned to its
 // owner, synchronize the primary before changing the display control.
 static inline bool UseSpareTextPage(bool front_spare, bool available, bool valid,
@@ -446,6 +446,42 @@ static inline bool UseSpareTextPage(bool front_spare, bool available, bool valid
         if (PendingTiles(dirty, base + g * 512u, 4, needed, synced[g])) return !front_spare;
     }
     return front_spare;
+}
+
+// The spare page belongs to at most one displayed layer. Keep its
+// physical contents and synchronization bits together when ownership
+// changes. Release to the dedicated pages before another layer can
+// acquire it. Neither layer may update a spare still on screen.
+typedef struct {
+    unsigned base;
+    const uint32_t *needed;
+    bool active;
+} TextSource;
+
+static inline unsigned PrepareTextPages(InactiveTextPage *idle, TileWindow *windows,
+        uint32_t synced[][32], const void *owner, uint64_t generation,
+        const uint32_t *dirty, unsigned front, bool available,
+        const TextSource src[2], bool shared, unsigned fixed_tile)
+{
+    if (!owner || !generation || idle->owner != owner || idle->generation != generation)
+        windows[1].bpp = 0;
+    BindTextPages(idle, windows, owner, generation);
+    unsigned layer = front ? front - 1 : 0;
+#if !SNESDS_TILED_RASTER_VRAM
+    // Buffered raster presentation also protects same-base BG1 edits.
+    // Its next update may need the spare even without a source flip.
+    if (!front && available && !shared && src[1].active && windows[1].bpp == 4 &&
+        src[1].base != windows[1].base_word &&
+        !(src[0].active && windows[0].bpp == 4 && src[0].base != windows[0].base_word))
+        layer = 1;
+#endif
+    TileWindow *win = &windows[layer];
+    const bool allow = available && src[layer].active && !(layer && shared);
+    const bool spare = UseSpareTextPage(front != 0, allow, win->bpp == 4,
+        win->base_word, src[layer].base, dirty, synced[layer], src[layer].needed,
+        shared ? src[1].needed : NULL);
+    SwitchTextPage(idle, win, synced[layer], allow, front != 0, spare, fixed_tile);
+    return spare ? layer + 1 : 0;
 }
 
 #endif // SNESDS_VIDEO_SPARSE_UPDATES

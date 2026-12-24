@@ -3,6 +3,7 @@
 
 #include <nds.h>
 #include "snesds_raster.h"
+#include "snesds_raster_quad.h"
 
 /* The caller supplies writable texture storage and arranges its mapping
  * for submission. One RGB555 8x8 tile per ordered color pair, 32 KiB. */
@@ -23,6 +24,18 @@ static inline void SnesDs_RasterTextures8(volatile uint16_t *dest, const uint16_
 
 static inline int SnesDs_RasterY(unsigned y) {
     return 4096 - (int)(43 * y - ((171 * y) >> 9));
+}
+
+/* Inside an opaque untextured GL_QUADS list with identity matrices,
+ * full viewport, no edge smoothing, blending or culling. The caller
+ * resolves q->ink at the correct palette epoch and supplies depth. */
+static inline void SnesDs_RasterEmitQuad(const SnesDsRasterQuad *q, uint16_t rgb, int z) {
+    int top = SnesDs_RasterY(q->top), bottom = SnesDs_RasterY(q->bottom);
+    glColor(rgb);
+    glVertex3v16(-4096 + q->left * 32, top, z);
+    glVertex2v16(-4096 + q->right * 32, top);
+    glVertex2v16(-4096 + q->lower_right * 32, bottom);
+    glVertex2v16(-4096 + q->lower_left * 32, bottom);
 }
 
 /* Identity matrices, full 256x192 viewport, opaque texture modulation,
