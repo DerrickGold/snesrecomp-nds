@@ -102,16 +102,18 @@ static void Scenario(SrApuPacketRequest *rq)
 {
     Reset();  // the boot ROM is visible
     s_live_ports = !Rare();
-    const uint8_t y = (uint8_t)Rnd(), old = Rare() ? (uint8_t)Rnd() : (uint8_t)(y - 1u);
+    static const uint16_t pcs[] = {0xfff3, 0xfff5, 0xfff6, 0xfff8, 0xffe9, 0xffeb, 0xffed, 0xffd6, 0xffe3, 0xfff1};
+    s_cpu.pc = pcs[Rare() ? Pick(10) : Pick(8)];
+    // On the way to the next page the token is zero.
+    const bool wraps = s_cpu.pc == 0xfff8 || s_cpu.pc == 0xffe9 || (s_cpu.pc <= 0xfff6 && s_cpu.pc >= 0xfff3 && Pick(4) == 0);
+    const uint8_t y = wraps ? 0 : (uint8_t)Rnd(), old = Rare() ? (uint8_t)Rnd() : (uint8_t)(y - 1u);
     s_now = 100000u + Rnd() % 50000000u;
-    s_next_op = s_now + Pick(6);
-    static const uint16_t pcs[] = {0xffee, 0xffef, 0xfff1, 0xfff3, 0xfff5, 0xfff7, 0xffe4, 0xffec};
-    s_cpu.pc = pcs[Rare() ? Pick(8) : Pick(6)];
-    s_cpu.y = s_cpu.pc == 0xffee ? (uint8_t)(y - 1u) : y;
-    if (s_cpu.pc == 0xfff1 || (s_cpu.pc == 0xffef && Pick(4) == 0)) s_cpu.y = 0;
+    s_next_op = s_now + Pick(9);
+    s_cpu.y = s_cpu.pc == 0xfff3 || s_cpu.pc == 0xfff5 ? (uint8_t)(y - 1u) : y;
     s_cpu.a = (uint8_t)Rnd();
     s_cpu.c = Rnd() & 1u;
-    s_cpu.zv = s_cpu.nv = s_cpu.pc >= 0xfff3 ? (uint8_t)(s_cpu.y - old) : s_cpu.pc == 0xffef ? s_cpu.y : (uint8_t)Rnd();
+    s_cpu.zv = s_cpu.nv = s_cpu.pc == 0xffed || s_cpu.pc == 0xffd6 ? (uint8_t)(s_cpu.y - old) :
+                          s_cpu.pc == 0xfff6 || s_cpu.pc == 0xfff8 ? s_cpu.y : (uint8_t)Rnd();
     s_cpu.p = Rare();
     // The pointer, now and then near a page, the I/O page or the boot ROM.
     uint16_t base = (uint16_t)Rnd();

@@ -161,7 +161,7 @@ static void boot(void)
     ObservePorts(1);
     PushPort(1, 0x45, 0);
     PushPort(0, 0, 0);
-    CHECK(s_rom_readable && !memcmp(kIplUploadLoop, s_ram + 0xffe2, sizeof kIplUploadLoop));
+    CHECK(s_rom_readable && Spc7IplMapped(s_ram));
 
     uint64_t phase = 0;
     SrApuPacketRequest state = {.format = SR_APU_PACKET_IPL_BYTE, .minimum_dwell = 128,
@@ -232,13 +232,14 @@ static void boundaries(void)
 {
     for (unsigned i = 0; i < 16384; ++i) {
         uint8_t token = (uint8_t)(1 + rnd() % 255);
-        s_cpu.pc = (i & 1u) ? 0xffee : 0xffef;
-        s_cpu.y = s_cpu.zv = token - (i & 1u);
-        s_cpu.nv = rnd();
+        s_cpu.pc = (i & 1u) ? 0xfff3 : 0xfff5;
+        s_cpu.y = token - 1u;
+        s_cpu.a = rnd();
+        s_cpu.zv = s_cpu.nv = rnd();
         s_ram[0] = 0x30;
         s_ram[1] = 0x24;
         s_now = (UINT64_C(1) << 35) + 1024u * i;
-        s_next_op = s_now + (i >> 1) % 5;
+        s_next_op = s_now + (i >> 1) % 8;
         s_port_echoes[0] = 0;
         s_port_ack = rnd() & 15;
         s_port_reads = rnd() & 15;
@@ -277,7 +278,7 @@ static void other_paths(uint8_t token)
             .format = word ? SR_APU_PACKET_WORD : SR_APU_PACKET_IPL_BYTE };
         shared.request = req;
         memset(&shared.reply, 0, sizeof shared.reply);
-        if (!word) s_ram[0xffee] = 0xff; // STOP
+        if (!word) s_ram[0xfff5] = 0xff; // STOP
         SrApuPacketReply result = {0};
         unsigned polls = 0;
         do {
@@ -306,7 +307,7 @@ static void other_paths(uint8_t token)
         result.phase = clock.phase;
         save(&expected);
         restore(&initial);
-        if (!word) s_ram[0xffee] = 0xff;
+        if (!word) s_ram[0xfff5] = 0xff;
         TransferPackets();
         compare(&expected);
         CHECK(!memcmp(&result, &shared.reply, sizeof result));
@@ -318,7 +319,7 @@ static void other_paths(uint8_t token)
 static void guards(void)
 {
     const uint8_t token = 34;
-    s_cpu.pc = 0xffee;
+    s_cpu.pc = 0xfff5;
     s_out[0] = s_in[0] = s_cpu.y = token - 1u;
     s_next_op = s_now + 1;
     s_qh = 0;
@@ -342,8 +343,9 @@ static void guards(void)
     REJECT(s_cpu.stopped = 1);
     REJECT(s_cpu.p = 1);
     REJECT(s_cpu.y++);
-    REJECT(s_cpu.pc = 0xffec);
-    REJECT(s_next_op = s_now + 5);
+    REJECT(s_cpu.pc = 0xfff1);
+    REJECT(s_cpu.pc = 0xfff6);
+    REJECT(s_next_op = s_now + 8);
     REJECT(s_out[0]++);
     REJECT(s_in[0]++);
     REJECT(s_port_echoes[0] = 1);
@@ -353,6 +355,7 @@ static void guards(void)
     REJECT(s_q[0].visible_after++);
     REJECT(s_q[0].visible_after = s_q[1].visible_after = s_now + 300);
     REJECT(s_ram[0] = 0xf4 - token; s_ram[1] = 0);
+    REJECT(s_ram[0] = 0 - token; s_ram[1] = 0);  // the last byte at $00FF
     REJECT(s_ram[0] = 0xe0 - token; s_ram[1] = 255);
     REJECT(test.phase_step++);
     REJECT(test.first_cycles = 4);
@@ -640,16 +643,16 @@ static void unmap_during_packet(void)
     Reset();
     s_live_ports = true;
     s_t = s_now = s_next_op = s_timer_sync = 32;
-    s_cpu.pc = 0xfff3;
+    s_cpu.pc = 0xffeb;
     s_cpu.y = 1;
     s_cpu.p = 0;
     s_ram[0] = 0xf0;  // [$00]+Y now points to $F1
     s_ram[1] = 0;
     s_in[0] = s_in[1] = s_out[0] = 0;
-    // Hidden $FFEC: change the destination page, increment Y, echo 1,
-    // then STOP at $FFF3 where IPL would instead compare the next token.
-    const uint8_t after[] = {0x8f, 2, 1, 0xfc, 0x8f, 1, 0xf4, 0xff};
-    memcpy(s_hidden + 0x2c, after, sizeof after);
+    // The store follows the echo of 1. Hidden $FFF5: change the destination
+    // page, increment Y, then STOP where IPL would go on to the next token.
+    const uint8_t after[] = {0x8f, 2, 1, 0xfc, 0xff};
+    memcpy(s_hidden + 0x35, after, sizeof after);
     PushPort(1, 0, 1);
     PushPort(0, 1, 1);
     PacketClock clock = new_clock(0);
@@ -663,7 +666,7 @@ static void unmap_during_packet(void)
     memset(&shared.reply, 0, sizeof shared.reply);
     CHECK(s_rom_readable && !s_ram[0x2f2]);
     TransferPackets();
-    CHECK(!s_rom_readable && s_cpu.stopped && s_cpu.pc == 0xfff4);
+    CHECK(!s_rom_readable && s_cpu.stopped && s_cpu.pc == 0xfffa);
     CHECK(shared.reply.count == 1 && shared.reply.tail_polls == 256);
     CHECK(shared.reply.last_reply == 1 && !s_ram[0x2f2]);
     puts("Unmapping IPL mid-packet reached the RAM stop without a second ACK");

@@ -12,7 +12,7 @@ static inline __attribute__((always_inline)) uint32_t PortsBy4(uint32_t mask)
 // Bytes of an upload to the IPL loop from byte `first` on, computed instead of
 // interpreted: each from the wait for the echo of the current token to the writes of the
 // next byte and token. Only the steady state qualifies, with the SPC700 between the echo
-// and the compare at $FFF3, the token not yet visible, and exactly the pending data and
+// and the compare at $FFEB, the token not yet visible, and exactly the pending data and
 // token in the port queue. It stops before the first byte that leaves it, which the caller
 // then runs as before, and returns how many it did. Both ways give the same cycles, ARAM,
 // registers, ports and port evidence: tools/spc7_transfer_test.c compares them.
@@ -56,46 +56,56 @@ ARM7_UPLOAD static unsigned IplBytes(SrApuPacketRequest *state,
     const uint64_t step = clock->phase_step;
     uint64_t port_clock = state->port_clock, last1 = state->last_target[1], last0 = state->last_target[0];
     uint32_t valid = state->valid_mask, values = state->last_values;
-    const unsigned turn = k_cyc7[0x7e] + k_cyc7[0xf0] + k_cyc7[0x10] + 2u;
+    const unsigned turn = k_cyc7[0x7e] + k_cyc7[0xd0] + 2u + k_cyc7[0x10] + 2u;
     unsigned done = 0;
 
     for (unsigned i = first; i < state->count; ++i) {
         if (visible1 != visible || now >= (int32_t)(span / 2u)) break;
-        // To the compare at $FFF3. Nothing on the way reads a port.
-        uint32_t ty = y, tpage = page, tz = zv, tn = nv;
+        // To the compare at $FFEB, past the store of the last byte. Nothing on the way
+        // reads a port.
+        uint32_t ty = y, tpage = page, tz = zv, tn = nv, last = 0;
         int32_t tt = t;
         switch (pc) {
-        case 0xffee:  // INC Y
+        case 0xfff3:  // MOV [$00]+Y,A
+            last = ((low | tpage << 8) + ty) & 0xffffu;
+            if (last < 2u || last - 0xf0u < 16u || last >= 0xffc0u) goto stop;
+            tt += k_cyc7[0xd7];
+            /* fall through */
+        case 0xfff5:  // INC Y
             tz = tn = ty = (ty + 1u) & 0xffu;
             tt += k_cyc7[0xfc];
             /* fall through */
-        case 0xffef:  // BNE, to INC $01 when Y wrapped
+        case 0xfff6:  // BNE, or on to INC $01 when Y wrapped
             tt += k_cyc7[0xd0];
             if (tz) {
                 tt += 2;
                 break;
             }
             /* fall through */
-        case 0xfff1:
+        case 0xfff8:  // BEQ, taken
+            if (tz) goto stop;
+            tt += k_cyc7[0xf0] + 2;
+            /* fall through */
+        case 0xffe9:
             tz = tn = tpage = (tpage + 1u) & 0xffu;
             tt += k_cyc7[0xab];
             break;
-        case 0xfff5:  // BEQ, not taken
+        case 0xffed:  // BNE, taken
             if (!tz) goto stop;
-            tt += k_cyc7[0xf0];
+            tt += k_cyc7[0xd0] + 2;
             /* fall through */
-        case 0xfff7:  // BPL, taken
+        case 0xffd6:  // BPL, taken
             if (tn & 0x80u) goto stop;
             tt += k_cyc7[0x10] + 2;
             break;
-        case 0xfff3:
+        case 0xffeb:
             break;
         default:
             goto stop;
         }
 
         // The compare reads the old token up to `visible`, once a turn of the loop, and
-        // accepts the new one after it. Then MOV A,$F5, MOV [$00]+Y,A and the echo.
+        // accepts the new one after it. Then MOV A,$F5, the echo and MOV [$00]+Y,A.
         const uint32_t behind = (ty - in0) & 0xffu;
         if (ty != token || !behind || (behind & 0x80u)) goto stop;
         unsigned spins = 0;
@@ -106,7 +116,7 @@ ARM7_UPLOAD static unsigned IplBytes(SrApuPacketRequest *state,
         const uint32_t address = ((low | tpage << 8) + ty) & 0xffffu;
         if (address < 2u || address - 0xf0u < 16u || address >= 0xffc0u) goto stop;
         const int32_t echo = tt + (int32_t)(spins * turn) +
-            k_cyc7[0x7e] + k_cyc7[0xf0] + 2 + k_cyc7[0xe4] + k_cyc7[0xd7];
+            k_cyc7[0x7e] + k_cyc7[0xd0] + k_cyc7[0xe4];
 
         // The CPU polls until a poll ends after the echo, then takes one beat to write.
         uint64_t bphase = phase;
@@ -159,58 +169,18 @@ ARM7_UPLOAD static unsigned IplBytes(SrApuPacketRequest *state,
             tnow += (int32_t)cycles;
         }
 
-        // Meanwhile the SPC700 goes on: INC Y, BNE, INC $01 when Y wrapped, then the
-        // compare with the token it accepted. It runs what starts before the end of the beat.
-        uint32_t y2 = ty, page2 = tpage, c2 = 1u, z2 = data, n2 = data;
-        uint32_t pc2 = 0xffee;
-        int32_t at = echo + k_cyc7[0xcb], io2 = echo;
-        bool reread = false;
-        while (at < tnow) {
-            if (at - echo > 64) goto stop;
-            switch (pc2) {
-            case 0xffee:
-                z2 = n2 = y2 = (y2 + 1u) & 0xffu;
-                at += k_cyc7[0xfc];
-                pc2 = 0xffef;
-                break;
-            case 0xffef:
-                at += k_cyc7[0xd0];
-                if (z2) {
-                    at += 2;
-                    pc2 = 0xfff3;
-                } else {
-                    pc2 = 0xfff1;
-                }
-                break;
-            case 0xfff1:
-                z2 = n2 = page2 = (page2 + 1u) & 0xffu;
-                at += k_cyc7[0xab];
-                pc2 = 0xfff3;
-                break;
-            case 0xfff3:
-                io2 = at;
-                reread = true;
-                c2 = y2 >= token;
-                z2 = n2 = (y2 - token) & 0xffu;
-                at += k_cyc7[0x7e];
-                pc2 = 0xfff5;
-                break;
-            case 0xfff5:
-                if (!z2) goto stop;
-                at += k_cyc7[0xf0];
-                pc2 = 0xfff7;
-                break;
-            default:
-                if (n2 & 0x80u) goto stop;
-                at += k_cyc7[0x10] + 2;
-                pc2 = 0xfff3;
-                break;
-            }
+        // Meanwhile the SPC700 goes on to the store. A bus beat takes two or three cycles, so
+        // the write comes before the store ends. Leave longer beats to the interpreter.
+        int32_t at = echo + k_cyc7[0xcb];
+        const bool stored = at < tnow;
+        if (stored) {
+            at += k_cyc7[0xd7];
+            if (at < tnow) goto stop;
         }
 
         // The byte goes through. Its port evidence follows the interpreter's order: reads
         // before the token, the token and data arriving, the compare, MOV A,$F5, the echo,
-        // a compare after it, and the poll that sees the echo.
+        // and the poll that sees the echo.
         if (spins) {
             reads |= 1u;
             ports |= PortsBy4(reads);
@@ -229,7 +199,8 @@ ARM7_UPLOAD static unsigned IplBytes(SrApuPacketRequest *state,
         ports |= PortsBy4(reads);
         reads |= 2u;
         ports |= PortsBy4(reads) << 1;
-        s_ram[address] = (uint8_t)data;
+        if (last) s_ram[last] = (uint8_t)a;
+        if (stored) s_ram[address] = (uint8_t)data;
         a = data;
         out0 = ty;
         {
@@ -237,17 +208,15 @@ ARM7_UPLOAD static unsigned IplBytes(SrApuPacketRequest *state,
             ports &= ~0x000f000fu;
             if (reads & 1u) ports |= trans0 << 16 | 1u;
         }
-        if (reread) ports |= PortsBy4(reads);
         ack |= (ports >> 16) & 0xfu;
         ports &= ~0x000f0000u;
-        y = y2;
-        page = page2;
-        c = c2;
-        zv = z2;
-        nv = n2;
-        pc = pc2;
+        y = ty;
+        page = tpage;
+        c = 1u;
+        zv = nv = data;
+        pc = stored ? 0xfff5 : 0xfff3;
         t = at;
-        io = io2;
+        io = echo;
         now = tnow;
         phase = bphase;
         elapsed = belapsed;

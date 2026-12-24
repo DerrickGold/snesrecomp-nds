@@ -590,8 +590,79 @@ static void CheckReceipts(void)
 }
 #endif
 
+// The host may reuse the mode port on the first sample after the command
+// echo. Exercise different alignments of the boot wait and the port queue.
+static void CheckBootHandoff(void)
+{
+    for (unsigned sample = 94; sample < 101; ++sample) {
+        for (unsigned execute = 0; execute < 2; ++execute) {
+            Reset();
+            RunTo(sample * 32u);
+            assert(s_out[0] == 0xaa && s_out[1] == 0xbb);
+            s_ram[0x400] = 0x2f; // BRA to self
+            s_ram[0x401] = 0xfe;
+            PushNumberedPort(2, 0, 1, sample);
+            PushNumberedPort(3, 5, 1, sample);
+            PushNumberedPort(1, 1, 1, sample);
+            PushNumberedPort(0, 0xcc, 1, sample);
+            RunTo(s_now + 64);
+            assert(s_out[0] == 0xcc);
+            PushNumberedPort(1, 0x76, 2, 0);
+            PushNumberedPort(0, 0, 2, 0);
+            RunTo(s_now + 128);
+            assert(s_ram[0x500] == 0x76 && s_out[0] == 0);
+            PushNumberedPort(2, 0, 2, 0);
+            PushNumberedPort(3, 4, 2, 0);
+            PushNumberedPort(1, !execute, 3, 0);
+            PushNumberedPort(0, 3, 3, 0);
+            for (unsigned t = 0; t < 100 && s_out[0] != 3; ++t)
+                RunTo(s_now + 1);
+            assert(s_out[0] == 3);
+            PushNumberedPort(1, execute, 4, 0);
+            PushNumberedPort(0, 0, 4, 0);
+            RunTo(s_now + 128);
+            if (execute)
+                assert(s_cpu.pc == 0x400 && s_ram[0x400] == 0x2f && s_out[0] == 3);
+            else
+                assert(s_cpu.pc >= 0xffc0 && s_ram[0x400] == 0 && s_out[0] == 0);
+        }
+    }
+    Reset();
+}
+
+// Each byte is echoed before it is stored, and a host that answers at once gets the
+// next echo 25 cycles later, or 31 when the address crosses a page.
+static void CheckBootLoop(void)
+{
+    Reset();
+    RunTo(4096);
+    assert(s_out[0] == 0xaa && s_out[1] == 0xbb);
+    s_in[2] = 0; s_in[3] = 5; s_in[1] = 1; s_in[0] = 0xcc;
+    RunTo(s_now + 64);
+    assert(s_out[0] == 0xcc);
+    for (unsigned i = 0; i < 600; ++i) {
+        const uint8_t value = (uint8_t)(i * 91u + 5u), token = (uint8_t)i;
+        s_ram[0x500 + i] = (uint8_t)~value;
+        s_in[1] = value;
+        s_in[0] = token;
+        unsigned cycles = 0;
+        for (; s_out[0] != token; ++cycles) {
+            assert(cycles < 100);
+            RunTo(s_now + 1);
+        }
+        assert(s_ram[0x500 + i] == (uint8_t)~value);
+        if (i) {
+            assert(cycles <= (token ? 25u : 31u));
+            assert(s_ram[0x4ff + i] == (uint8_t)((i - 1u) * 91u + 5u));
+        }
+    }
+    Reset();
+}
+
 int main(void)
 {
+    CheckBootHandoff();
+    CheckBootLoop();
     CheckVolume();
     SnesDs_Apu7Init(true);
     assert(!Sh()->volume_cut);

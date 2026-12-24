@@ -6,7 +6,8 @@
 // this file replays the ARM9's APU event ring (snesds/include/snesds_shared.h) with the same
 // timing rules as apu.c's apu_cycle:
 //   - the first opcode after reset runs at cycle 7; each opcode runs at the cycle its
-//     predecessor's cycle count ends on;
+//     predecessor's cycle count ends on (apu.c runs it up to six cycles later, on the
+//     cycle of its data access; here it still reads and writes on its first cycle);
 //   - an opcode at cycle t sees timer ticks of cycles < t (stage 1 ticks every 128 cycles,
 //     16 for timer 2, from cycle 0) and port writes drained on a sample boundary before t;
 //   - uploads write their bytes, clear the ports and the port queue, and on the first
@@ -141,11 +142,13 @@ static uint64_t s_next_op;           // cycle of the next opcode
 #endif
 
 // Boot ROM: copied from apu.c k_recomp_boot_rom (original firmware, not a Nintendo dump).
+// Read the command mode before the host sees the echo and reuses port 1. A data byte is
+// read, echoed, then stored.
 static const uint8_t k_boot[0x40] = {
     0xcd,0xef,0xbd,0x20,0xe8,0x00,0xc6,0x1d,0xd0,0xfc,0xc6,0x8f,0xaa,0xf4,0x8f,0xbb,
-    0xf5,0xe8,0xcc,0x2e,0xf4,0xfd,0xba,0xf6,0xda,0x00,0xe4,0xf4,0xc4,0xf4,0xe4,0xf5,
-    0xf0,0x19,0x8d,0x00,0xe4,0xf4,0xd0,0xfc,0xe4,0xf5,0xd7,0x00,0xcb,0xf4,0xfc,0xd0,
-    0x02,0xab,0x01,0x7e,0xf4,0xf0,0xf1,0x10,0xfa,0x2f,0xdb,0x1f,0x00,0x00,0xc0,0xff,
+    0xf5,0xe8,0xcc,0x2e,0xf4,0xfd,0x10,0x13,0xba,0xf6,0xda,0x00,0xeb,0xf5,0xfa,0xf4,
+    0xf4,0xf0,0x17,0xeb,0xf4,0xd0,0xfc,0x2f,0x02,0xab,0x01,0x7e,0xf4,0xd0,0xe7,0xe4,
+    0xf5,0xcb,0xf4,0xd7,0x00,0xfc,0xd0,0xf3,0xf0,0xef,0xdd,0x1f,0x00,0x00,0xc0,0xff,
 };
 
 ARM7_COLD static void SetRomReadable(bool on)
@@ -781,7 +784,7 @@ ARM7_UPLOAD static void TransferPackets(void)
     const bool word = state.format == SR_APU_PACKET_WORD;
 #if SNESDS_ARM7_NATIVE_IPL
     const bool native_ipl = SPC7_IPL_ENGINE && state.format == SR_APU_PACKET_IPL_BYTE && s_rom_readable &&
-        memcmp(s_ram + 0xffe2u, kIplUploadLoop, sizeof kIplUploadLoop) == 0;
+        Spc7IplMapped(s_ram);
 #endif
     PacketClock clock = {
         .phase = reply->phase,
@@ -823,7 +826,7 @@ ARM7_UPLOAD static void TransferPackets(void)
             }
 #endif
 #if SNESDS_ARM7_NATIVE_IPL
-            if (native_ipl && s_rom_readable && s_cpu.pc != 0xffec && s_out[0] != token && !s_port_echoes[0]) {
+            if (native_ipl && s_rom_readable && s_cpu.pc != 0xfff1 && s_out[0] != token && !s_port_echoes[0]) {
                 polls += SkipIplPolls(&clock, 256u - polls);
                 if (polls == 256u) {
                     last_reply = s_out[0];

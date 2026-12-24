@@ -50,6 +50,8 @@ static void IoWrite(uint32_t a, uint8_t v)
     s_cur->ram[a] = v;
 }
 
+#include "spc700_cycles.h"
+
 static Spc s_a;
 static Cpu7 s_b;
 
@@ -125,13 +127,48 @@ static bool UploadStopBoundary(void)
            elapsed == 1 && cpu.pc == 0;
 }
 
+// The lean core against the documented cycles, not only against the shared core.
+// Each conditional branch has to go both ways.
+static bool DocumentedCycles(void)
+{
+    static const uint8_t operands[] = {0, 1, 0xff};
+    Side *side = &s_side[1];
+    unsigned wrong = 0;
+    s_cur = side;
+    for (unsigned op = 0; op < 256; ++op) {
+        const unsigned bytes = spc700_branch_bytes(op);
+        unsigned seen = 0;
+        if (op == 0xef || op == 0xff) continue;  // SLEEP and STOP use up the slice
+        for (unsigned state = 0; state < 12; ++state) {
+            memset(side, 0, sizeof *side);
+            side->ram[0x200] = (uint8_t)op;
+            side->ram[0x201] = side->ram[0x202] = 0x10;
+            side->ram[0x10] = operands[state % 3u];
+            const uint8_t flag = state & 1u;
+            Cpu7 cpu = {.pc = 0x200, .sp = 0xef, .y = state < 6 ? 1 : 2,
+                        .c = flag, .v = flag, .zv = !flag, .nv = flag ? 0x80 : 0};
+            const unsigned cycles = Spc7f_Run(&cpu, side->ram, 0, 1, UINT32_MAX, NULL);
+            const unsigned taken = bytes && cpu.pc != 0x200u + bytes;
+            if (cycles != k_spc700_cycles[taken][op]) {
+                if (!(seen & (1u << taken)))
+                    fprintf(stderr, "opcode %02x%s: %u cycles, documented %u\n", op,
+                            taken ? " taken" : "", cycles, k_spc700_cycles[taken][op]);
+                ++wrong;
+            }
+            seen |= 1u << taken;
+        }
+        if (seen != (bytes ? 3u : 1u)) ++wrong;
+    }
+    return !wrong;
+}
+
 // Compare the native slices with the generic ARM7 core across observable
 // boundaries, page wrap, and indirect writes into ports and the IPL window.
 static bool NativeIplLockstep(void)
 {
     static const uint16_t pcs[] = {
-        0xffe2, 0xffe4, 0xffe6, 0xffe8, 0xffea, 0xffec, 0xffee,
-        0xffef, 0xfff1, 0xfff3, 0xfff5, 0xfff7, 0xfff9,
+        0xffd6, 0xffe3, 0xffe5, 0xffe7, 0xffe9, 0xffeb, 0xffed,
+        0xffef, 0xfff1, 0xfff3, 0xfff5, 0xfff6, 0xfff8,
     };
     static const uint16_t destinations[] = {
         0, 1, 0xf0, 0xf1, 0xf4, 0xf5, 0xff, 0xffc0, 0xffff, 0x3700,
@@ -150,7 +187,8 @@ static bool NativeIplLockstep(void)
         const uint16_t dest = destinations[trial % (sizeof destinations / sizeof destinations[0])];
         const uint16_t base = (uint16_t)(dest - input.y);
         memset(initial, 0, sizeof *initial);
-        memcpy(initial->ram + 0xffe2, kIplUploadLoop, sizeof kIplUploadLoop);
+        memcpy(initial->ram + 0xffd6, kIplUploadLoop, 2);
+        memcpy(initial->ram + 0xffe3, kIplUploadLoop + 2, sizeof kIplUploadLoop - 2);
         initial->ram[0] = (uint8_t)base;
         initial->ram[1] = (uint8_t)(base >> 8);
 
@@ -159,6 +197,11 @@ static bool NativeIplLockstep(void)
         memset(s_hidden, 0, sizeof s_hidden);
         const uint64_t time = (uint64_t)trial * 524u;
         const unsigned cycles = Spc7IplQuiet(&native, active->ram, time, 1u + Rnd() % 180u);
+        // Only the echo, and a store to the I/O page, are left to the interpreter.
+        if (!cycles != (pc == 0xfff1 || (pc == 0xfff3 && (uint16_t)(dest - 0xf0u) < 16u))) {
+            fprintf(stderr, "IPL slice at %04x ran %u cycles\n", pc, cycles);
+            return false;
+        }
         result = *active;
         uint8_t hidden[sizeof s_hidden];
         memcpy(hidden, s_hidden, sizeof hidden);
@@ -189,6 +232,8 @@ int main(int argc, char **argv)
         return 1;
     }
     puts("upload stop PC and cycles match");
+    if (!DocumentedCycles()) return 1;
+    puts("every opcode takes its documented cycles");
     if (!NativeIplLockstep()) return 1;
     static uint8_t ram[0x10000];
     unsigned seen[256] = {0};
