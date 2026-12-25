@@ -23,17 +23,26 @@
 #if SNESDS_STOCK_RAM
 __asm__(".global __snesds_heap_limit\n.set __snesds_heap_limit, %c0" :: "i"(SNESDS_STOCK_HEAP_END));
 
+// Only a runtime that declares the setting leaves the sound processor out.
+// Without the declaration the budget stays what every runtime needs.
+#if defined(SNESRECOMP_HAS_LOCAL_APU) && defined(SNESRECOMP_LOCAL_APU) && !SNESRECOMP_LOCAL_APU
+#define LOCAL_APU 0
+#else
+#define LOCAL_APU 1
+#endif
+
 // snes_init, apu_init and dsp_init, in allocation order.
 SNESDS_BOOT_HEAP(runtime,
     SNESDS_HEAP_CHUNK(sizeof(Snes)) + SNESDS_HEAP_CHUNK(sizeof(Cpu)) +
     SNESDS_HEAP_CHUNK(sizeof(Apu)) + SNESDS_HEAP_CHUNK(sizeof(Spc)) +
-    SNESDS_HEAP_CHUNK(sizeof(Dsp)) + SNESDS_HEAP_CHUNK(sizeof(DspShadow)) +
+    SNESDS_HEAP_CHUNK(sizeof(Dsp)) + (LOCAL_APU ? SNESDS_HEAP_CHUNK(sizeof(DspShadow)) : 0u) +
     SNESDS_HEAP_CHUNK(sizeof(Dma)) + SNESDS_HEAP_CHUNK(sizeof(Ppu)) +
     SNESDS_HEAP_CHUNK(sizeof(Cart)));
 
-// dsp_init's S-DSP accuracy core, private to dsp_accuracy_bridge.cpp. Update
-// it when sr_dsp_accuracy_create asks malloc for another size.
-SNESDS_BOOT_HEAP(dsp_accuracy, SNESDS_HEAP_CHUNK(7736u));
+// dsp_init's S-DSP accuracy core, private to dsp_accuracy_bridge.cpp, or just
+// the registers of dsp_registers.cpp. Update it when sr_dsp_accuracy_create
+// asks malloc for another size.
+SNESDS_BOOT_HEAP(dsp_accuracy, SNESDS_HEAP_CHUNK(LOCAL_APU ? 7736u : 128u));
 
 // The sector cache table for the up to 31 sectors free in the 16 KiB DLDI
 // area, and the ROM opened from NitroFS.

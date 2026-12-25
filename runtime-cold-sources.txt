@@ -1,0 +1,13 @@
+src/core/diagnostic.c
+src/core/edge_digest.c
+src/runner/runner.c
+src/runner/runner_audio_control.c
+src/runner/runner_audio_trace.c
+src/runner/runner_determinism.c
+src/snes/dsp.c
+src/snes/dsp_accuracy_unit.cpp
+src/snes/msu1.c
+src/snes/ppu.c
+src/snes/rom.c
+src/snes/semantic_state.c
+src/snes/spc.c

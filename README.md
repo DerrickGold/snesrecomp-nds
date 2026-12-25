@@ -51,6 +51,7 @@ cc -std=c11 -O2 tools/video_refresh_test.c -o /tmp/snesds-refresh-test
 cc -std=c11 -O2 -Iinclude tools/touch_menu_test.c -o /tmp/snesds-menu-test
 /tmp/snesds-menu-test
 sh tools/gsu_test.sh
+sh tools/runtime_capability_test.sh
 sh tools/rom_options_test.sh
 sh tools/spc7_lockstep.sh
 sh tools/spc7_ports_test.sh

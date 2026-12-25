@@ -452,6 +452,37 @@ func TestSPCBatchingModes(t *testing.T) {
 	}
 }
 
+func TestSoundCPUDeclaration(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs := func(setting string) (string, error) {
+		cmd := exec.Command(sh, "-ec", `. "$SNESDS_ROOT/tools/env.sh"; printf %s "$SNESDS_RUNTIME_DEFS"`)
+		cmd.Env = []string{"SNESDS_ROOT=" + root, "SNESDS_SOUND_CPU=" + setting}
+		out, err := cmd.Output()
+		return string(out), err
+	}
+	const option = " -DSNESRECOMP_LOCAL_APU=0"
+	unset, err := defs("")
+	if err != nil || strings.Contains(unset, "LOCAL_APU") {
+		t.Fatalf("default: %q, %v", unset, err)
+	}
+	if got, err := defs("any"); err != nil || got != unset {
+		t.Errorf("any: %q, %v", got, err)
+	}
+	if got, err := defs("arm7"); err != nil || strings.Replace(got, option, "", 1) != unset || !strings.Contains(got, option) {
+		t.Errorf("arm7: %q, %v", got, err)
+	}
+	if _, err := defs("arm9"); err == nil {
+		t.Error("an unknown processor was accepted")
+	}
+}
+
 func TestCompactPlacement(t *testing.T) {
 	cmd := arm9TestCommand(t, "", "-c", `
         SNESDS_ITCM_LIST="$SNESDS_ROOT/itcm_runtime.txt,$SNESDS_ROOT/itcm_compact.txt"

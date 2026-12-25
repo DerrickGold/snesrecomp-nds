@@ -43,6 +43,7 @@ var commands = []command{
 	{"repeat-report", "--report FILE --program FILE --elf FILE --profile DIR --board ADDRESS [--observations FILE]", repeatReport},
 	{"guard-report", "--report FILE --nm FILE [--watch FILE] [--profile DIR] [--manifest FILE] [--baseline FILE] [--out FILE]", guardReport},
 	{"rom-census-report", "DIR [NAME...]", romCensus},
+	{"runtime-units", "--map MAP --elf ELF --sources LIST[,LIST...] [--cold LIST]", runtimeUnits},
 }
 
 func usage(w io.Writer) {

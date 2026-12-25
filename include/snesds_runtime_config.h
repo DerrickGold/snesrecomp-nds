@@ -20,6 +20,13 @@
 #define SR_PROMOTED_CODE(name) SNESDS_PICK(SNESDS_WARM_##name, , )
 #endif
 
+/* tools/cold_runtime.mk compiles the runtime units that this platform rarely
+ * enters for size and sets SNESDS_COLD_UNIT. The functions in them that a
+ * frame does run stay ARM code compiled for speed. */
+#if SNESDS_COLD_UNIT && !defined(SNESRECOMP_HOT_OPTIMIZE)
+#define SNESRECOMP_HOT_OPTIMIZE __attribute__((target("arm"), optimize("O2")))
+#endif
+
 /* Source attributes keep the selected functions in ITCM through LTO. */
 #if SNESDS_LTO_ITCM
 #define SNESRECOMP_HOT_CODE(name) SNESDS_PLACE(name)
@@ -31,6 +38,9 @@
 #define SNESRECOMP_HOT_DISPATCH_BSS SNESRECOMP_HOT_BSS
 #define SNESRECOMP_HOT_DISPATCH_DATA SNESRECOMP_HOT_DATA
 #define SNESRECOMP_ROM_WORD_ACCESS 1
+/* The ARM7 runs the sound processor. The copy in the ARM9 runtime never
+ * steps opcodes here, so it needs no table of their access cycles. */
+#define SNESRECOMP_APU_ACCESS_CYCLES 0
 #define SNESRECOMP_HDMA_REPEAT_FAST 1
 #define SNESRECOMP_COMPACT_DISPATCH_ATTRIBUTES __attribute__((section(".dtcm.dispatch")))
 #define SNESRECOMP_HOT_DISPATCH(name) SNESRECOMP_HOT_CODE(name)
@@ -107,6 +117,15 @@
 #endif
 
 #include "snesrecomp/runtime_config.h"
+
+/* What this layer saves by relying on the runtime needs a runtime that
+ * declares it. Ports can pin an older one, which would ignore the settings. */
+#if defined(SNESRECOMP_LOCAL_APU) && !SNESRECOMP_LOCAL_APU && !defined(SNESRECOMP_HAS_LOCAL_APU)
+#error "SNESDS_SOUND_CPU=arm7 needs a snesrecomp-go runtime with SNESRECOMP_HAS_LOCAL_APU. This one still allocates the sound processor. Update it or use SNESDS_SOUND_CPU=any"
+#endif
+#if SNESDS_COLD_UNIT && !defined(SNESRECOMP_HAS_HOT_OPTIMIZE)
+#error "tools/cold_runtime.mk needs a snesrecomp-go runtime with SNESRECOMP_HAS_HOT_OPTIMIZE. This one would run register writes and DMA as Thumb. Update it or set SNESDS_COLD_RUNTIME=0"
+#endif
 
 /* With a plan from snesds fit the chip's code is in ITCM in every layout. */
 #if defined(SNESDS_FIT_HEADER) && SNESDS_LTO_ITCM && defined(SNESRECOMP_HAS_SHARED_BUS)

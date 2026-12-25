@@ -28,6 +28,15 @@ case "$SNESDS_SPC_BATCHING" in
         fi ;;
     *) echo "SNESDS_SPC_BATCHING must be off, polls, packets, upload, or upload-polls" >&2; return 2 ;;
 esac
+# A port whose descriptor sets spc_live_ports or spc_port_write never runs the
+# SPC700 on the ARM9. With arm7 the runtime leaves that processor and the S-DSP
+# out. The default keeps them for reference builds with -DSNESDS_SPC_HLE=0.
+export SNESDS_SOUND_CPU=${SNESDS_SOUND_CPU:-any}
+case "$SNESDS_SOUND_CPU" in
+    any) ;;
+    arm7) SNESDS_SPC_DEFS="$SNESDS_SPC_DEFS -DSNESRECOMP_LOCAL_APU=0" ;;
+    *) echo "SNESDS_SOUND_CPU must be any or arm7" >&2; return 2 ;;
+esac
 
 # Compile both the game core and the adapter with the same runtime settings.
 export SNESDS_RUNTIME_DEFS="-DSNESDS_STOCK_RAM=$SNESDS_STOCK_RAM -DSNESRECOMP_TRACE=0 -DSNESRECOMP_REVERSE_DEBUG=0 -DSYSTEM_VOLUME_MIXER_AVAILABLE=0 -include snesds_runtime_config.h -DSNESRECOMP_PLATFORM_HOOKS=1 $SNESDS_SPC_DEFS"

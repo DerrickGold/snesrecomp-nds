@@ -221,6 +221,21 @@ to check cache boundaries and ROM verification with and without callbacks.
   transition. Live replies require interprocessor synchronization. Measure
   their cost before deciding whether the driver needs a faster policy.
 
+### Leaving the sound processor out of the ARM9
+
+A port that sets `spc_live_ports` or `spc_port_write` never runs the SPC700 on
+the ARM9, but still links it and holds the state of its S-DSP on the heap. Set
+`SNESDS_SOUND_CPU=arm7` before sourcing `tools/env.sh` and build the core again
+from scratch. It frees about 57 KB of heap and 10 to 30 KB of code and data.
+The default, `any`, keeps the processor for reference builds with
+`-DSNESDS_SPC_HLE=0`, which this setting refuses. Saved states of the runtime
+fail in such a build. Battery saves are not affected.
+
+The runtime has to declare that it can do this (`SNESRECOMP_HAS_LOCAL_APU`). A
+port with an older pinned runtime keeps the full boot heap budget, and asking
+for `arm7` there stops the build. A core library built with another setting
+does not link: `g_sr_runtime_without_local_apu` is undefined.
+
 ### Optional live port timing
 
 Live reads normally wait for ARM7 to replay all queued work. In one Super FX
@@ -274,6 +289,7 @@ adapter to attach the firmware or translated program after ROM load.
 Both manifests list paths relative to the snesrecomp-go runtime. Ports
 with ordinary cartridges build the base manifest.
 
+- Compile the [cold units](#runtime-units-compiled-for-size) for size.
 - Register reset and interrupt dispatch and implement the frame yield or
   polling seam used by the recompiled mainline. Validate NMI/IRQ transitions
   and coroutines against the host reference.
@@ -1003,6 +1019,46 @@ reason to publish, which saves a conversion. `deferred` counts them.
   pixels. Record sound checks, load counts, and gameplay FPS over sustained
   windows. Record transition delays separately. Check a DLDI-enabled
   flashcart on hardware before claiming hardware support.
+
+### Runtime units compiled for size
+
+[runtime-cold-sources.txt](runtime-cold-sources.txt) lists the units of the
+portable runtime whose code this platform rarely enters: the video hardware
+draws the picture, the ARM7 plays the sound, and nothing asks for saved states
+or digests during play. A port builds them as Thumb `-Os` with two lines in its
+core makefile, after its own per-file settings:
+
+```make
+include $(SNESDS_ROOT)/tools/cold_runtime.mk
+$(eval $(call snesds_cold_runtime,$(OUT)/rt/,CFLAGS CXXFLAGS))
+```
+
+The first argument is what the makefile puts before `src/snes/ppu.o`, the second
+the variables its compile commands use. The options are appended, so they win
+over what the port set before.
+
+**The same C runs, compiled differently.** The setting may change size and
+speed and never a result. Functions of these units that a frame does run, such
+as register writes and DMA beside the software renderer, carry
+`SNESRECOMP_HOT_OPTIMIZE` in the runtime. In a cold unit the configuration
+header keeps them in ARM `-O2`, so no port has to name them.
+
+- A port that runs a unit of the list during play keeps it as a third argument,
+  for example `src/snes/ppu.c` when it draws lines in software
+  (`SNESDS_VIDEO_SW`, `SNESDS_VIDEO_DUAL_SCREEN`, `SNESDS_RASTER_COMPOSITE`). A
+  name that is not on the list stops the build.
+- `SNESDS_COLD_RUNTIME=0` in the environment turns it off for a comparison.
+  Start from an empty core folder.
+- `build_arm9.sh` writes `build/game/runtime-units.txt`, with the bytes of every
+  unit as ARM and Thumb, taken from the link. The last line is printed. A cold
+  unit that is mostly ARM is marked `compiled for speed`: the makefile does not
+  use the list yet.
+- A unit joins the list for a static reason: the platform does its job elsewhere,
+  or only boot, saved states or diagnostics call it. Execution profiles
+  (`--arm9-profile`) of every port then check that reason. A function with a
+  real share of a frame needs the attribute, or its unit stays off the list.
+- If the hardware draws every line, also define `SNESRECOMP_PPU_HARDWARE_ONLY=1`
+  in `SNESDS_RUNTIME_DEFS`. It removes the line renderer and its workspace.
 
 ## Measuring optimizations
 

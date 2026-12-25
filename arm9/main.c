@@ -268,8 +268,17 @@ static uint32_t SnesDs_ReadPad(const SnesDsGame *game)
 #define SNESDS_SPC_HLE 1
 #endif
 
+#if defined(SNESRECOMP_LOCAL_APU) && !SNESRECOMP_LOCAL_APU && (!SNESDS_SPC_HLE || defined(SNESDS_SPC_HIST))
+#error "SNESDS_SOUND_CPU=arm7 leaves out the SPC700 that SNESDS_SPC_HLE=0 and SNESDS_SPC_HIST run on the ARM9"
+#endif
+
 int SnesDs_Run(const SnesDsGame *game)
 {
+#if defined(SNESRECOMP_LOCAL_APU) && !SNESRECOMP_LOCAL_APU
+    // An undefined reference here means that the core library still has the
+    // sound processor, and the boot heap was sized without it. Rebuild the core.
+    if (!*(const volatile uint8_t *)&g_sr_runtime_without_local_apu) return 1;
+#endif
 #if SNESDS_CHUNK_APU_TRANSFERS
     g_sr_apu_packet_wait = game->spc_live_ports ? game->spc_packet_wait : NULL;
 #endif

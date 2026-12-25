@@ -305,6 +305,18 @@ fi
 grep -oE "undefined reference to \`[^']+'" build/game/link.log | sed "s/undefined reference to \`//;s/'$//" | sort -u > build/game/unresolved.txt
 echo "link rc=$rc, unresolved symbols: $(wc -l < build/game/unresolved.txt)"
 [ -f build/game/game.elf ] && arm-none-eabi-size build/game/game.elf
+# What the runtime occupies, by unit, and whether the units that this platform
+# rarely enters were compiled for size (tools/cold_runtime.mk). It is only a
+# report, so it cannot fail a build.
+if [ "$rc" -eq 0 ]; then
+  if sh "$S/tools/snesds" runtime-units --map build/game/game.map --elf build/game/game.elf \
+    --sources "$S/runtime-sources.txt,$S/runtime-dsp1-sources.txt,$S/runtime-superfx-sources.txt" \
+    --cold "$S/runtime-cold-sources.txt" >build/game/runtime-units.txt; then
+    tail -n 1 build/game/runtime-units.txt
+  else
+    echo "No runtime unit report" >&2
+  fi
+fi
 # Validate the actual final ELF, including a held layout or a fallback
 # after fit rejected a split. Expanded builds have a separate fixed heap.
 if [ "$rc" -eq 0 ] && [ -z "$UNRES" ] && [ "$provisional" = 0 ] &&
