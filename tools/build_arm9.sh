@@ -310,7 +310,7 @@ echo "link rc=$rc, unresolved symbols: $(wc -l < build/game/unresolved.txt)"
 # report, so it cannot fail a build.
 if [ "$rc" -eq 0 ]; then
   if sh "$S/tools/snesds" runtime-units --map build/game/game.map --elf build/game/game.elf \
-    --sources "$S/runtime-sources.txt,$S/runtime-dsp1-sources.txt,$S/runtime-superfx-sources.txt" \
+    --sources "$S/runtime-sources.txt,$S/runtime-dsp1-sources.txt,$S/runtime-superfx-sources.txt,$S/runtime-wait-sources.txt" \
     --cold "$S/runtime-cold-sources.txt" >build/game/runtime-units.txt; then
     tail -n 1 build/game/runtime-units.txt
   else

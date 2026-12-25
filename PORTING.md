@@ -145,6 +145,29 @@ to check cache boundaries and ROM verification with and without callbacks.
   The upload mode includes a guarded native slice for the shared SPC700
   boot ROM. Use `SNESDS_ARM7_CFLAGS=-DSNESDS_ARM7_NATIVE_IPL=0` to compare against the
   interpreter with the same packet transport. Rebuild ARM7 after changing it.
+- A port that regenerates with the compiler pass `waits` sets
+  `SNESDS_APU_WAITS=1` before sourcing `tools/env.sh`. The compiler then
+  proves which loops of the main processor only wait for a sound port, and
+  the runtime hands each to this layer: the ARM9 sends the ARM7 the reads
+  that the loop would make, 32 to a message, and the ARM7 runs to the first
+  read that returns something else. No loop is named by the port. Such a
+  port appends [runtime-wait-sources.txt](runtime-wait-sources.txt) to
+  `runtime-sources.txt` in its core, as a DSP-1 port appends its list: the
+  base list names no unit that an older runtime lacks, so a port that does
+  not use the pass builds against any runtime as before. The setting needs
+  live ports and a runtime that declares `SNESRECOMP_HAS_APU_WAIT_PORTS` 2
+  or more (the layer stops the build with that message otherwise), and is
+  independent of `SNESDS_SPC_BATCHING`. `tools/spc7_ports_test.sh` compares
+  it with single reads. Where the compiler also proves that the program does
+  nothing but talk to the sound processor from one wait to the next, the
+  runtime lets the program run ahead and hands the kept writes and waits
+  over together; steps that have the shape of a packet go through the
+  packet transport of `SNESDS_SPC_BATCHING=upload` or `packets`, up to 32 in
+  one round trip, and the others one by one. `tools/spc7_exchange_test.sh`
+  runs an upload through the runtime and both processors on the host and
+  compares the three ways of making it. `SNESDS_APU_EXCHANGE=0` builds the
+  waits without it, for a comparison. Without `SNESDS_APU_WAITS=1` nothing of
+  either is compiled into a cartridge.
 - The [ARM7 upload options](#arm7-upload-options) enable computed handshakes
   and placement of upload code in VRAM. Each option is off by default.
 - With live ports, an idle ARM7 waits on the IPC register (`REG_IPC_SYNC`),

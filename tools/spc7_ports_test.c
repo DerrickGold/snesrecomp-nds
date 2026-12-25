@@ -129,6 +129,104 @@ static void CheckSynchronousReads(void)
     assert(apu.outPorts[3] == 0x42); // second read in the same frame
 }
 
+#if SNESDS_APU_WAITS
+// A wait of the main processor on a port: the reads that its loop would make,
+// handed to the ARM7 32 at a time. Against one RUN and one read per poll.
+static unsigned WaitedReads(unsigned delay, unsigned phase, unsigned limit, uint64_t *now, uint8_t *value)
+{
+    const SrApuPollPlan plan = sr_apu_poll_plan(phase / 7.0, 16.0 / 7.0);
+    Driver(3, 0x11000000);
+    // MOV A,#delay / w: DEC A / BNE w / MOV $F7,#$42 / BRA self
+    const uint8_t program[] = {0xe8, (uint8_t)delay, 0x9c, 0xd0, 0xfd, 0x8f, 0x42, 0xf7, 0x2f, 0xfe};
+    memcpy(s_ram + 0x200, program, sizeof program);
+    const uint64_t start = Spc7_Now();
+    unsigned reads;
+    if (limit) {
+        reads = WaitPorts(&apu, 3, 1, 0x11, false, plan.first, plan.step, limit);
+    } else {
+        uint64_t at = 0;
+        for (reads = 0; reads < 4096;) {
+            const uint64_t next = (plan.first + reads * plan.step) >> SR_APU_PACKET_PHASE_BITS;
+            SnesDs_Apu7Run((uint32_t)(next - at));
+            at = next;
+            ReadPorts(&apu, 8);
+            ++reads;
+            if (apu.outPorts[3] != 0x11) break;
+        }
+    }
+    *now = Spc7_Now() - start;
+    *value = apu.outPorts[3];
+    return reads;
+}
+
+static void CheckWaitPorts(void)
+{
+    unsigned within = 0, beyond = 0;
+    for (unsigned phase = 0; phase < 7; ++phase)
+        for (unsigned delay = 1; delay < 200; delay += 1 + delay / 6) {
+            uint64_t single_now, waited_now;
+            uint8_t single_value, waited_value;
+            const unsigned single = WaitedReads(delay, phase, 0, &single_now, &single_value);
+            const uint32_t batches = g_snesds_apu7_poll_batches;
+            const unsigned waited = WaitedReads(delay, phase, 1024, &waited_now, &waited_value);
+            assert(single_value == 0x42 && waited_value == 0x42);
+            assert(waited == single && waited_now == single_now);
+            // One message for every 32 reads, and no read of its own.
+            assert(g_snesds_apu7_poll_batches - batches == (waited + 31u) / 32u);
+            if (waited <= 32) ++within; else ++beyond;
+            // A limit in front of the answer: whole messages only, the port
+            // unchanged, and the ARM7 at the last read made.
+            if (single > 70) {
+                const SrApuPollPlan plan = sr_apu_poll_plan(phase / 7.0, 16.0 / 7.0);
+                const unsigned part = WaitedReads(delay, phase, 70, &waited_now, &waited_value);
+                assert(part == 64 && waited_value == 0x11);
+                assert(waited_now == sr_apu_poll_time(plan, 64) >> SR_APU_PACKET_PHASE_BITS);
+            }
+        }
+    assert(within > 20 && beyond > 20);
+    // The answer on the last read of a message: no message behind it.
+    unsigned edge = 0;
+    for (unsigned phase = 0; phase < 7; ++phase)
+        for (unsigned delay = 1; delay < 256; ++delay) {
+            uint64_t single_now, waited_now;
+            uint8_t single_value, waited_value;
+            const unsigned single = WaitedReads(delay, phase, 0, &single_now, &single_value);
+            if (single % 32u) continue;
+            ++edge;
+            const uint32_t batches = g_snesds_apu7_poll_batches;
+            assert(WaitedReads(delay, phase, 1024, &waited_now, &waited_value) == single && waited_now == single_now);
+            assert(g_snesds_apu7_poll_batches - batches == single / 32u);
+        }
+    assert(edge > 3);
+    // The other form: until the port has the byte. The same reads, because
+    // the program writes it only once.
+    for (unsigned phase = 0; phase < 7; ++phase)
+        for (unsigned delay = 3; delay < 120; delay += 13) {
+            uint64_t single_now, found_now;
+            uint8_t single_value, found_value;
+            const unsigned single = WaitedReads(delay, phase, 0, &single_now, &single_value);
+            const SrApuPollPlan plan = sr_apu_poll_plan(phase / 7.0, 16.0 / 7.0);
+            Driver(3, 0x11000000);
+            const uint8_t program[] = {0xe8, (uint8_t)delay, 0x9c, 0xd0, 0xfd, 0x8f, 0x42, 0xf7, 0x2f, 0xfe};
+            memcpy(s_ram + 0x200, program, sizeof program);
+            const uint64_t start = Spc7_Now();
+            const unsigned found = WaitPorts(&apu, 3, 1, 0x42, true, plan.first, plan.step, 1024);
+            found_now = Spc7_Now() - start;
+            found_value = apu.outPorts[3];
+            assert(found == single && found_now == single_now && found_value == 0x42 && single_value == 0x42);
+            // A byte that never comes: every read is made, and the port is as it was.
+            Driver(3, 0x11000000);
+            memcpy(s_ram + 0x200, program, sizeof program);
+            assert(WaitPorts(&apu, 3, 1, 0x99, true, plan.first, plan.step, 96) == 96 && apu.outPorts[3] != 0x99);
+        }
+    // A limit under one message is declined.
+    uint64_t now;
+    uint8_t value;
+    assert(WaitedReads(100, 0, 31, &now, &value) == 0 && now == 0);
+}
+#endif
+
+#if SNESDS_BATCH_APU_POLLS
 static void CheckBatchedPoll(void)
 {
     Driver(3, 0x11000000);
@@ -168,6 +266,8 @@ static void CheckChangedPoll(void)
         assert(PollPorts(&apu, port, width, next, 0x55555555u) == n);
     }
 }
+
+#endif
 
 static void CheckDriverChanges(void)
 {
@@ -684,8 +784,13 @@ int main(void)
     CheckEcho(PublishedWrite);
     CheckEcho(RetiredWrite);
     CheckSynchronousReads();
+#if SNESDS_BATCH_APU_POLLS
     CheckBatchedPoll();
     CheckChangedPoll();
+#endif
+#if SNESDS_APU_WAITS
+    CheckWaitPorts();
+#endif
     CheckDriverChanges();
 #if SNESDS_EARLY_ECHO_MASK & 8
     CheckProof();

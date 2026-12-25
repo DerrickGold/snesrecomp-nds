@@ -6,9 +6,12 @@ SNESDS_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p build
 dir=$(mktemp -d "$PWD/build/spc7-ports.XXXXXXXX")
 trap 'rm -rf "$dir"' EXIT
-for mode in strict relaxed echo mixer receipts receipts_echo; do
+for mode in strict relaxed echo mixer receipts receipts_echo waits waits_polls waits_relaxed; do
     case $mode in
         strict) flags= ;;
+        waits) flags="-USNESDS_BATCH_APU_POLLS -DSNESDS_BATCH_APU_POLLS=0 -DSNESDS_APU_WAITS=1" ;;
+        waits_polls) flags=-DSNESDS_APU_WAITS=1 ;;
+        waits_relaxed) flags="-USNESDS_BATCH_APU_POLLS -DSNESDS_BATCH_APU_POLLS=0 -DSNESDS_APU_WAITS=1 -DSNESDS_RELAXED_PORTS=1" ;;
         relaxed) flags=-DSNESDS_RELAXED_PORTS=1 ;;
         echo) flags="-DSNESDS_RELAXED_PORTS=1 -DSNESDS_EARLY_ECHO_MASK=8" ;;
         mixer) flags=-DSNESDS_DSP_MIX_GUARD=1 ;;

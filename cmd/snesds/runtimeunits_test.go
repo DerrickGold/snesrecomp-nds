@@ -76,7 +76,7 @@ func TestRuntimeUnitsRejectUnknownColdUnit(t *testing.T) {
 
 // The shipped lists have to agree, or a renamed source stays compiled for speed.
 func TestColdListNamesRuntimeSources(t *testing.T) {
-	sources, err := readSources("../../runtime-sources.txt,../../runtime-dsp1-sources.txt,../../runtime-superfx-sources.txt")
+	sources, err := readSources("../../runtime-sources.txt,../../runtime-dsp1-sources.txt,../../runtime-superfx-sources.txt,../../runtime-wait-sources.txt")
 	if err != nil {
 		t.Fatal(err)
 	}

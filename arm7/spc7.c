@@ -235,7 +235,7 @@ static uint8_t IoRead(uint16_t a)
     }
 }
 
-#if SNESDS_BATCH_APU_POLLS && SNESDS_ARM7_LIVE_BURST
+#if SNESDS_APU_POLL_MESSAGE && SNESDS_ARM7_LIVE_BURST
 #define SPC7_LIVE_STOP 1
 static bool s_live_stop;
 #endif
@@ -562,7 +562,7 @@ static void DataWrite(uint16_t addr, uint8_t v)
     else s_ram[addr] = v;
 }
 
-#if SNESDS_BATCH_APU_POLLS
+#if SNESDS_APU_POLL_MESSAGE
 static unsigned PollPorts(uint32_t message, uint32_t long_polls)
 {
     const unsigned port = (message >> 16) & 3u;
@@ -949,7 +949,7 @@ ARM7_COLD void Spc7_Pump(void)
             break;
         }
         case SNESDS_MSG_OBSERVE: ObservePorts(m & 15u); r += 1; break;
-#if SNESDS_BATCH_APU_POLLS
+#if SNESDS_APU_POLL_MESSAGE
         case SNESDS_MSG_POLL:
             sh->spc_poll_count = PollPorts(m, RingWord(ring, r + 1));
             r += 2;

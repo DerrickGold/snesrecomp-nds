@@ -28,6 +28,22 @@ case "$SNESDS_SPC_BATCHING" in
         fi ;;
     *) echo "SNESDS_SPC_BATCHING must be off, polls, packets, upload, or upload-polls" >&2; return 2 ;;
 esac
+# A port that regenerates with the compiler pass `waits` sets this to 1: a
+# wait of the main processor on a sound port then goes to the ARM7 as one
+# message for every 32 reads that the loop would make. Needs live ports, and
+# is independent of the batching mode above.
+export SNESDS_APU_WAITS=${SNESDS_APU_WAITS:-0}
+# With the waits the runtime may also let the program run ahead of the sound
+# processor from one wait to the next (an exchange) and hand the kept writes
+# and waits over together. SNESDS_APU_EXCHANGE=0 leaves that out, for a
+# comparison. Without the waits nothing of either is compiled.
+export SNESDS_APU_EXCHANGE=${SNESDS_APU_EXCHANGE:-1}
+case "$SNESDS_APU_WAITS:$SNESDS_APU_EXCHANGE" in
+    0:[01]) ;;
+    1:0) SNESDS_SPC_DEFS="$SNESDS_SPC_DEFS -DSNESDS_APU_WAITS=1" ;;
+    1:1) SNESDS_SPC_DEFS="$SNESDS_SPC_DEFS -DSNESDS_APU_WAITS=1 -DSNESRECOMP_WAIT_EXCHANGE=1" ;;
+    *) echo "SNESDS_APU_WAITS and SNESDS_APU_EXCHANGE must be 0 or 1" >&2; return 2 ;;
+esac
 # A port whose descriptor sets spc_live_ports or spc_port_write never runs the
 # SPC700 on the ARM9. With arm7 the runtime leaves that processor and the S-DSP
 # out. The default keeps them for reference builds with -DSNESDS_SPC_HLE=0.

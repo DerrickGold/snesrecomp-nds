@@ -12,7 +12,7 @@
 #include "snes/apu.h"
 #include "snesrecomp/platform_hooks.h"
 #include "snesrecomp/spc_upload.h"
-#if SNESDS_CHUNK_APU_TRANSFERS
+#if SNESDS_CHUNK_APU_TRANSFERS || SNESDS_APU_WAITS
 #include "snesrecomp/apu_packets.h"
 #endif
 
@@ -359,6 +359,9 @@ static SrApuBackend s_backend = {
 
 uint32_t g_snesds_apu7_live_reads;
 uint32_t g_snesds_apu7_live_writes_acknowledged;
+// Round trips: times the ARM9 stopped until the ARM7 had caught up, and how
+// often it looked whether it had.
+uint32_t g_snesds_apu7_syncs, g_snesds_apu7_sync_tries;
 
 static SnesDsShared *Sync(void)
 {
@@ -366,11 +369,13 @@ static SnesDsShared *Sync(void)
     const uint32_t start = SnesDs_Clock();
 #endif
     Publish();
+    ++g_snesds_apu7_syncs;
     SnesDsShared *sh = Sh();
     const uint32_t target = sh->ring_write;
     for (unsigned tries = 0; tries < 1048576u; ++tries) {
         DC_InvalidateRange((void *)&sh->ring_read, sizeof(*sh) - 32u);
         if (sh->ring_read == target) {
+            g_snesds_apu7_sync_tries += tries;
 #if SNESDS_HW_TRACE && SNESDS_HW_TRACE_SYNC
             ++g_snesds_trace_sync_count;
             g_snesds_trace_sync_ticks += SnesDs_Clock() - start;
@@ -466,7 +471,7 @@ static bool PortAcknowledged(uint8_t port)
     return true;
 }
 
-#if SNESDS_BATCH_APU_POLLS
+#if SNESDS_APU_POLL_MESSAGE
 uint32_t g_snesds_apu7_poll_batches;
 uint32_t g_snesds_apu7_batched_reads;
 
@@ -490,6 +495,37 @@ static unsigned PollUntil(Apu *apu, unsigned port, unsigned width,
     return sh->spc_poll_count;
 }
 
+#if SNESDS_APU_WAITS
+#if !defined(SNESRECOMP_HAS_APU_WAIT_PORTS) || SNESRECOMP_HAS_APU_WAIT_PORTS < 2
+#error SNESDS_APU_WAITS needs a runtime whose wait hook names the byte that ends the wait
+#endif
+uint32_t g_snesds_apu7_waits;       // waits of the main processor on a port
+uint32_t g_snesds_apu7_wait_reads;  // reads that they covered
+
+// The main processor stands in a loop that reads a port until the SPC700
+// has written the byte that the loop waits for, or anything but the byte
+// that it has. The SPC700 is on the ARM7, so the ARM9 hands it the reads that
+// the loop would make, 32 to a message, and waits for each answer in the
+// ordinary round trip of this link. The ARM7 runs to the first read that
+// ends the wait and stops there. The times of the reads are the runtime's.
+static unsigned WaitPorts(Apu *apu, unsigned port, unsigned width, uint16_t value, bool equal,
+                          uint64_t first, uint64_t step, unsigned limit)
+{
+    unsigned made = 0;
+    ++g_snesds_apu7_waits;
+    while (made + 32u <= limit) {
+        const unsigned reads = PollUntil(apu, port, width, value, sr_apu_poll_longs(first, step, made), !equal);
+        uint16_t seen = apu->outPorts[port];
+        if (width == 2u) seen |= (uint16_t)apu->outPorts[port + 1u] << 8;
+        made += reads;
+        if (reads != 32u || (seen == value) == equal) break;
+    }
+    g_snesds_apu7_wait_reads += made;
+    return made;
+}
+#endif
+
+#if SNESDS_BATCH_APU_POLLS
 static unsigned PollPorts(Apu *apu, unsigned port, unsigned width, uint16_t token, uint32_t cycles)
 {
     return PollUntil(apu, port, width, token, cycles, false);
@@ -500,6 +536,7 @@ static unsigned PollChanged(Apu *apu, unsigned port, unsigned width, uint16_t to
 {
     return PollUntil(apu, port, width, token, cycles, true);
 }
+#endif
 #endif
 #endif
 
@@ -543,6 +580,9 @@ void SnesDs_Apu7SetLivePorts(void)
     s_backend.poll_changed = PollChanged;
 #endif
 #endif
+#if SNESDS_APU_WAITS
+    s_backend.wait_ports = WaitPorts;
+#endif
 #if SNESDS_CHUNK_APU_TRANSFERS
     s_backend.transfer_packets = TransferPackets;
 #endif
@@ -557,6 +597,9 @@ void SnesDs_Apu7SetPolicy(void (*policy)(Apu *, uint8_t, uint8_t))
     s_backend.poll_ports = NULL;
 #ifdef SNESRECOMP_HAS_APU_POLL_CHANGED
     s_backend.poll_changed = NULL;
+#endif
+#ifdef SNESRECOMP_HAS_APU_WAIT_PORTS
+    s_backend.wait_ports = NULL;
 #endif
     s_backend.transfer_packets = NULL;
     g_sr_apu_backend = policy ? &s_backend : NULL;

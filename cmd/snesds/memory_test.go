@@ -452,6 +452,69 @@ func TestSPCBatchingModes(t *testing.T) {
 	}
 }
 
+// The base list of runtime units names nothing that a runtime without the
+// wait operation lacks: ports read it into their makefiles as it is, and one
+// that does not use the pass has to build against any runtime as before. The
+// unit of the wait operation is in a list of its own.
+func TestBaseRuntimeListHasNoWaitUnit(t *testing.T) {
+	base, err := os.ReadFile("../../runtime-sources.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits, err := os.ReadFile("../../runtime-wait-sources.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(base), "wait.c") || strings.TrimSpace(string(waits)) != "src/core/wait.c" {
+		t.Fatalf("base list names the wait unit, or its own list is %q", waits)
+	}
+}
+
+// The switch for waits on a sound port reaches both processors, and with no
+// batching mode it brings neither the poll helpers nor the transfers.
+func TestAPUWaitsSwitch(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("requires a POSIX shell")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defs := func(setting, mode string) (string, error) {
+		cmd := exec.Command(sh, "-ec", `. "$SNESDS_ROOT/tools/env.sh"; printf '%s\n%s' "$SNESDS_SPC_DEFS" "$SNESDS_RUNTIME_DEFS"`)
+		cmd.Env = []string{"SNESDS_ROOT=" + root, "SNESDS_APU_WAITS=" + setting, "SNESDS_SPC_BATCHING=" + mode}
+		out, err := cmd.Output()
+		return string(out), err
+	}
+	const option = "-DSNESDS_APU_WAITS=1"
+	for _, mode := range []string{"off", "upload", "polls"} {
+		for setting, want := range map[string]int{"": 0, "0": 0, "1": 2} {
+			out, err := defs(setting, mode)
+			if err != nil || strings.Count(out, option) != want {
+				t.Errorf("SNESDS_APU_WAITS=%q, %s: %q, %v", setting, mode, out, err)
+			}
+			if mode == "off" && (strings.Contains(out, "BATCH_APU_POLLS") || strings.Contains(out, "REMOTE_APU_POLLS")) {
+				t.Errorf("SNESDS_APU_WAITS=%q brought the poll helpers: %q", setting, out)
+			}
+			// The exchange comes with the waits and with nothing else: a
+			// cartridge that does not ask for the waits has none of it.
+			if strings.Count(out, "-DSNESRECOMP_WAIT_EXCHANGE=1") != want {
+				t.Errorf("SNESDS_APU_WAITS=%q, %s: the exchange: %q", setting, mode, out)
+			}
+		}
+	}
+	// And it can be left out of a build with the waits.
+	cmd := exec.Command(sh, "-ec", `. "$SNESDS_ROOT/tools/env.sh"; printf '%s' "$SNESDS_SPC_DEFS"`)
+	cmd.Env = []string{"SNESDS_ROOT=" + root, "SNESDS_APU_WAITS=1", "SNESDS_APU_EXCHANGE=0"}
+	if out, err := cmd.Output(); err != nil || !strings.Contains(string(out), option) || strings.Contains(string(out), "WAIT_EXCHANGE") {
+		t.Errorf("SNESDS_APU_EXCHANGE=0: %q, %v", out, err)
+	}
+	if out, err := defs("yes", "off"); err == nil {
+		t.Errorf("SNESDS_APU_WAITS=yes was accepted: %q", out)
+	}
+}
+
 func TestSoundCPUDeclaration(t *testing.T) {
 	sh, err := exec.LookPath("sh")
 	if err != nil {

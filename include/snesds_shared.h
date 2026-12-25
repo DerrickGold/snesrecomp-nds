@@ -42,6 +42,13 @@
 #ifndef SNESDS_BATCH_APU_POLLS
 #define SNESDS_BATCH_APU_POLLS 0
 #endif
+/* Waits of the main processor on a sound port that the compiler has proved
+ * (the pass `waits`) reach the ARM7 as its poll message, without the poll
+ * helpers of SNESDS_BATCH_APU_POLLS. */
+#ifndef SNESDS_APU_WAITS
+#define SNESDS_APU_WAITS 0
+#endif
+#define SNESDS_APU_POLL_MESSAGE (SNESDS_BATCH_APU_POLLS || SNESDS_APU_WAITS)
 #ifndef SNESDS_CHUNK_APU_TRANSFERS
 #define SNESDS_CHUNK_APU_TRANSFERS 0
 #endif
