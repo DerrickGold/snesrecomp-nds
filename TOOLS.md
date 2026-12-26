@@ -811,7 +811,31 @@ tree for `tools/pack_cartridge.sh` has to have one.
 | `profile-report ELF DUMP [N]` | Resolve sampled ARM9 PCs and optional destination addresses. The default is the top 30. |
 | `superfx-report [--limit N] FILE` | List the routines of a translated Super FX program that may cost the most on the ARM9, from the `--report` of `v2regen gsu`. The compiler counts what each routine does, and this command holds the prices. It is a ranking for hand-written replacements and not a prediction: a loop is taken to run eight times. The default is the top 30. |
 | `guard-report --report FILE --nm FILE [--profile DIR] ...` | Join the compiler's optimization report with the linked program and an ARM9 profile: [which guarded helpers were linked, how often a guard held and what they cost](#guarded-helpers). |
+| `assumption-counts ELF` | Locate the promotion counters in an unstripped ARM9 executable for [recording failed assumptions](#recording-failed-assumptions). |
 | `rom-census-report DIR [NAME...]` | Read `NAME.rw` ROM watch traces, measure working sets and estimate page loads for a 1 MiB ROM. Omitting names selects all traces in the directory. |
+
+### Recording failed assumptions
+
+Generate the program with `-fpromote-count` and without `-fpromote-observed`.
+Use the unstripped ARM9 ELF from the same link as the cartridge.
+`assumption-counts` prints the address and byte count of
+`g_sr_assumption_counts` as `0xADDRESS:BYTES`. For a replay runner that saves
+a memory range at the end of the run, use that pair with its `--dump` option.
+
+```sh
+table=$(sh "$SNESDS_ROOT/tools/snesds" assumption-counts build/game/game.elf) || exit 1
+"$RUNNER" game.nds --guest-keys input.csv --frames 20000 --dump "$table:run.bin"
+v2regen observations --rom game.sfc --out observed.txt run.bin
+```
+
+The compiler checks the recording format, ROM identity and any failed parity
+proofs. It can combine recordings of the same ROM. Regenerate with
+`-fpromote-observed --promote-observations observed.txt` and compare that
+build against the ordinary translation on a separate route.
+
+Counting changes the generated code and needs extra memory. Recheck the
+[boot heap](#boot-heap) for a stock build. Exclude counting builds from
+performance comparisons and releases.
 
 ### Guarded helpers
 
