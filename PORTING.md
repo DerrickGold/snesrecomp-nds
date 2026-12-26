@@ -69,6 +69,19 @@ to check cache boundaries and ROM verification with and without callbacks.
   actual ARM7 SPC to answer CPU reads. The ring sends cycle advances and port
   writes in order. It only waives the port-write dwell after the SPC ran an
   acknowledged transaction and the CPU observed its echo.
+- The experimental master-clock transport requires a matching runtime
+  with `port_at`, `run_at`, `stable_at` and the SPC access, poll and DSP
+  envelope headers. For a live-port program using those APIs, append
+  `-DSNESDS_APU_ORDERED=1` to `SNESDS_CFLAGS` and rebuild both processors.
+  `tools/build_arm7.sh` forwards that switch. The ordinary shared header and
+  queues remain unchanged by default. An empty port observation checks the
+  ordered reply version and size during setup. A mismatched firmware leaves
+  the ordered hooks unset, so `apu_advanceMaster` refuses the operation.
+  Use one transport from reset. An unsupported DSP read stops the ordered
+  stream. Check the result of every access and reset or replay from known
+  state after a refusal. Recheck the ARM7 link and stack gap for any
+  feature combination. To compare both ends on the host run
+  `CFLAGS=-DSNESDS_APU_ORDERED=1 sh tools/spc7_ports_test.sh`.
 - The external APU backend combines adjacent advances at the end of a
   frame before they reach the ARM9 queue. Port reads, writes and explicit
   transfers retain their deadlines. For comparison, add

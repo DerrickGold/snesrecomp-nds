@@ -759,6 +759,271 @@ static void CheckBootLoop(void)
     Reset();
 }
 
+#if SNESDS_APU_ORDERED
+#ifdef SPC7_ORDERED_POLLS
+// One-slot runs cannot skip an opcode. Compare a single ordered command
+// with that control at each interruption, including a 32-bit clock wrap.
+static void CheckRepeat(void)
+{
+    static const uint8_t wait[] = {0xeb,0xfd,0xf0,0xfc,0xcb,0xf4,0xff};
+    static const uint8_t absolute[] = {0xec,0xff,0,0xf0,0xfb,0xcb,0xf4,0xff};
+    // Zero A, test timer and input, call a port publisher and repeat.
+    static const uint8_t loop[] = {0xe8,0,0x2e,0xff,8,0x2e,0xf6,5,0x3f,0x40,2,0x2f,0xf3,0xff};
+    static const uint8_t publish[] = {0xfa,0x29,0xf7,0x6f};
+    static uint8_t ram[65536];
+    Cpu7 cpu;
+    Timer7 timers[3];
+    uint8_t out[4];
+    uint64_t sync, next;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        for (unsigned cut = 1; cut <= 320; ++cut) {
+            for (unsigned batch = 0; batch < 2; ++batch) {
+                Reset();
+                s_cpu.pc = 0x200;
+                s_cpu.sp = mode == 3 ? 0 : 0xee;
+                if (!mode) memcpy(s_ram + 0x200, wait, sizeof wait);
+                else if (mode == 1) memcpy(s_ram + 0x200, absolute, sizeof absolute);
+                else {
+                    memcpy(s_ram + 0x200, loop, sizeof loop);
+                    memcpy(s_ram + 0x240, publish, sizeof publish);
+                    s_ram[0x29] = 0x35;
+                }
+                s_timer[0] = (Timer7){.enabled = true, .target = 2};
+                s_timer[2] = (Timer7){.enabled = mode != 3, .target = mode == 1 ? 0 : 13,
+                                      .divider = mode == 1 ? 248 : 0};
+                const uint64_t base = mode ? UINT32_MAX - 95u : 0;
+                s_timer_sync = s_now = base;
+                s_next_op += base;
+                if (batch) RunAtTo(base + cut);
+                else for (unsigned i = 1; i <= cut; ++i) RunAtTo(base + i);
+                if (mode >= 2) {
+                    if (batch && cut == 320 && mode == 3) {
+                        assert(s_repeat.head == 0x200 && s_out[3] == 0x35);
+                        DataWrite(0x241, 0x28);
+                        assert(!s_repeat.head);
+                        RunAtTo(base + 520);
+                        assert(s_repeat.head == 0x200 && !s_out[3]);
+                        WriteSlow(0x241, 0x29, base + 520);
+                        assert(!s_repeat.head);
+                    } else if (!batch && cut == 320 && mode == 3) {
+                        DataWrite(0x241, 0x28);
+                        for (unsigned i = 321; i <= 520; ++i) RunAtTo(base + i);
+                        WriteSlow(0x241, 0x29, base + 520);
+                    }
+                    ApplyPort(&(PortWrite7){.port = 2, .val = 1});
+                    const uint64_t end = s_now + 80;
+                    if (batch) RunAtTo(end);
+                    else while (s_now < end) RunAtTo(s_now + 1);
+                    assert(s_cpu.stopped);
+                }
+                if (!batch) {
+                    cpu = s_cpu;
+                    memcpy(timers, s_timer, sizeof timers);
+                    memcpy(out, s_out, sizeof out);
+                    memcpy(ram, s_ram, sizeof ram);
+                    sync = s_timer_sync;
+                    next = s_next_op;
+                } else {
+                    assert(!memcmp(&cpu, &s_cpu, sizeof cpu));
+                    assert(!memcmp(timers, s_timer, sizeof timers));
+                    assert(!memcmp(out, s_out, sizeof out));
+                    assert(!memcmp(ram, s_ram, sizeof ram));
+                    assert(sync == s_timer_sync && next == s_next_op);
+                }
+            }
+        }
+    }
+}
+#endif
+
+// An older ARM9 has zero in the request word. A firmware with a
+// different reply layout also refuses the request. Probe through the
+// real ring and verify that neither case writes into the extension.
+static void CheckOrderedPair(void)
+{
+    _Static_assert(offsetof(SnesDsShared, ordered_fault) + 8 == sizeof(SnesDsShared),
+                   "ordered reply follows the legacy fields");
+    _Static_assert(sizeof(SnesDsShared) <= SNESDS_PACKET_REQUEST_OFFSET,
+                   "ARM7 reply must fit before packet requests");
+    SnesDsShared *sh = Sh();
+    assert(sh->arm7_ready == SNESDS_ORDERED_ABI);
+    for (unsigned trial = 0; trial < 2; ++trial) {
+        sh->pad9[0] = trial ? SNESDS_ORDERED_ABI ^ 4u : 0;
+        sh->ordered_fault = sh->ordered_next = 0x12345678;
+        SnesDs_Apu7SetLivePorts();
+        assert(sh->arm7_ready == 1 && sh->ring_read == sh->ring_write);
+        assert(!s_backend.run_at && !s_backend.port_at && !s_backend.stable_at);
+        assert(sh->ordered_fault == 0x12345678 && sh->ordered_next == 0x12345678);
+        assert(s_backend.read_ports && s_backend.run);
+    }
+    // Setup in the order used by the regular runner.
+    SnesDs_Apu7Init(true);
+    assert(s_backend.run_at && s_backend.port_at && s_backend.stable_at);
+    Driver(0, 0);
+    SnesDs_Apu7Run(8);
+    RunAt(1);
+    assert(PortAt(0, false, 0) < 0 && sh->ordered_fault == 0xff && s_now == 8);
+    SnesDs_Apu7Reset();
+    Drain();
+    assert(!sh->ordered_fault && !s_now);
+    // Switching in the other direction must not execute a regular
+    // opcode while an ordered operand is still pending. After refusal
+    // even an upload containing a RESET word cannot resume execution.
+    Driver(0, 0);
+    RunAt(8);
+    SnesDs_Apu7Run(11);
+    SnesDs_Apu7Port(1, 3, 0);
+    const uint32_t fake_reset = (uint32_t)SNESDS_MSG_RESET << 28;
+    SnesDs_Apu7WriteAram(0x200, (const uint8_t *)&fake_reset, 4);
+    Drain();
+    assert(sh->ordered_fault == 0xff && s_now == 8 && s_cpu.pc == 0x200);
+    assert(s_qt == s_qh && s_ram[0x200] == 0xe4);
+    SnesDs_Apu7Run(1);
+    SnesDs_Apu7Reset();
+    Drain();
+    assert(!sh->ordered_fault && !s_now);
+}
+
+static void CheckOrderedPorts(void)
+{
+#ifdef SPC7_ORDERED_POLLS
+    CheckRepeat();
+#endif
+    // STOP and SLEEP must retire once even when the command has time left.
+    for (unsigned i = 0; i < 2; ++i) {
+        Driver(0, 0);
+        const uint8_t halt[] = {i ? 0xef : 0xff, 0x8f, 0x9a, 0xf4};
+        memcpy(s_ram + 0x200, halt, sizeof halt);
+        g_sr_apu_backend->run_at(64);
+        assert(!g_sr_apu_backend->port_at(0, false, 0));
+        assert(s_cpu.stopped && s_cpu.pc == 0x201);
+    }
+    // MOV A,dp starts at 7, samples at 9. MOV dp,A starts at 10
+    // and publishes at 13. A CPU write advances no extra SPC cycles.
+    for (unsigned port = 0; port < 4; ++port) {
+        Driver(port, 0);
+        Sh()->ring_read = Sh()->ring_write = UINT32_MAX - 1u;
+        g_sr_apu_backend->run_at(8);
+        g_sr_apu_backend->port_at(port, true, 0x41);
+        g_sr_apu_backend->run_at(1);
+        g_sr_apu_backend->port_at(port, true, 0x54);
+        g_sr_apu_backend->run_at(1);
+        g_sr_apu_backend->port_at(port, true, 0x63);
+        g_sr_apu_backend->run_at(3);
+        assert(!g_sr_apu_backend->port_at(port, false, 0));
+        assert(s_now == 13 && s_qh == s_qt && s_in[port] == 0x63);
+        g_sr_apu_backend->run_at(1);
+        assert(g_sr_apu_backend->port_at(port, false, 0) == 0x54);
+        Drain();
+        assert(s_now == 14 && Sh()->ring_read == Sh()->ring_write);
+    }
+    // A timer read and a taken BEQ occupy seven cycles. Even while
+    // the timer is zero, preserve the boundary before each branch.
+    Driver(0, 0);
+    const uint8_t wait[] = {0xe4, 0xfd, 0xf0, 0xfc};
+    memcpy(s_ram + s_cpu.pc, wait, sizeof wait);
+    s_timer[0].enabled = true;
+    s_timer[0].target = 30;
+    g_sr_apu_backend->run_at(10);
+    Drain();
+    assert(s_next_op == 10 && s_cpu.pc == 0x202);
+    g_sr_apu_backend->run_at(1);
+    Drain();
+    assert(s_next_op == 14 && s_cpu.pc == 0x200);
+#ifdef SNESRECOMP_DSP_ENV_H
+    // MOV dp,dp must not write a placeholder for a refused OUTX read
+    // into an output latch within the very same opcode.
+    Driver(0, 0x55);
+    const uint8_t refused[] = {0xfa, 0xf3, 0xf4};
+    memcpy(s_ram + s_cpu.pc, refused, sizeof refused);
+    s_dsp_adr = 9;
+    RunAt(32);
+    assert(PortAt(0, false, 0) < 0 && Sh()->ordered_fault == 10);
+    assert(s_out[0] == 0x55 && (uint8_t)Sh()->spc_ports == 0x55);
+    // The playback stub has no live envelope. Read the guest result,
+    // revoke it with an upload, and verify refusal survives until reset.
+    Driver(0, 0);
+    const uint8_t watch[] = {0xe4,0xf3,0xc4,0xf4,0x2f,0xfa};
+    memcpy(s_ram + s_cpu.pc, watch, sizeof watch);
+    s_ram[0x1001] = s_ram[0x1003] = 0x20;
+    s_ram[0x2000] = 3;
+    RunAtTo(0);
+    s_t = 0;
+    IoWrite(0xf2, 0x6c); IoWrite(0xf3, 0x20);
+    IoWrite(0xf2, 0x5d); IoWrite(0xf3, 0x10);
+    IoWrite(0xf2, 7); IoWrite(0xf3, 127);
+    IoWrite(0xf2, 0x4c); IoWrite(0xf3, 1);
+    IoWrite(0xf2, 0x88); // mirrored DSP read
+    g_sr_apu_backend->run_at(512);
+    assert(g_sr_apu_backend->port_at(0, false, 0) == 127);
+    const uint8_t changed = 1;
+    SnesDs_Apu7WriteAram(0x2000, &changed, 1);
+    g_sr_apu_backend->run_at(32);
+    assert(g_sr_apu_backend->port_at(0, false, 0) < 0 && Sh()->ordered_fault == 9);
+    assert(g_sr_apu_backend->port_at(0, false, 0) < 0);
+    SnesDs_Apu7Reset();
+    assert(!g_sr_apu_backend->port_at(0, false, 0) && !Sh()->ordered_fault);
+#endif
+#ifdef SNESRECOMP_HAS_APU_STABLE_AT
+    Driver(0, 0x4321);
+    assert(!StableAt(0, 0x21));
+    assert(!PortAt(0, true, 0x68));
+    const uint32_t before = s_n;
+    RunAt(2);
+    RunAt(5);
+    assert(s_n == before + 1 && (s_stage[before] & 0x0fffffffu) == 7);
+    assert(PortAt(0, false, 0) == 0x21);
+    // The instruction starting at seven has not sampled at nine.
+    assert(StableAt(0, 0x21) == 3 && !StableAt(1, 0x43) && !StableAt(0, 0));
+    uint32_t fence = Sh()->ring_write;
+    RunAt(2);
+    assert(PortAt(1, false, 0) == 0x43 && StableAt(1, 0x43) == 1);
+    assert(Sh()->ring_write == fence && s_now == 7);
+    RunAt(1);
+    assert(!StableAt(0, 0x21));
+    assert(PortAt(0, false, 0) == 0x21 && Sh()->ring_write != fence);
+    assert(StableAt(0, 0x21) == 4 && !StableAt(1, 0x43));
+    RunAt(3);
+    assert(PortAt(0, false, 0) == 0x21);
+    RunAt(1);
+    assert(PortAt(0, false, 0) == 0x68);
+    assert(StableAt(0, 0x68));
+    assert(!PortAt(0, true, 0x68) && !StableAt(0, 0x68));
+    assert(PortAt(0, false, 0) == 0x68 && StableAt(0, 0x68));
+    const uint8_t replacement = 0xff;
+    SnesDs_Apu7WriteAram(0x204, &replacement, 1);
+    assert(!StableAt(0, 0x68));
+    RunAt(32);
+    assert(PortAt(0, false, 0) == 0x68 && !StableAt(0, 0x68));
+    assert(!sr_spc_next_access(UINT64_MAX,UINT64_MAX,0x200,s_ram));
+    assert(sr_spc_next_access(UINT32_MAX,UINT32_MAX,0x200,s_ram) == 3);
+    SnesDs_Apu7Reset();
+    assert(!StableAt(0, 0x68));
+    Drain();
+    const uint32_t word = (uint32_t)SNESDS_MSG_RUN_AT << 28 | 2;
+    SnesDs_Apu7WriteAram(0x300, (const uint8_t *)&word, 4);
+    const uint32_t after = s_n;
+    RunAt(8191);
+    RunAt(1);
+    RunAt(1);
+    assert(after && s_stage[after - 1] == word && s_n == after + 2);
+    Drain();
+    assert(!memcmp(s_ram + 0x300, &word, 4));
+#endif
+    // The sample-delivery API keeps its own timing.
+    Driver(0, 0);
+    SnesDs_Apu7Run(7);
+    SnesDs_Apu7Port(0, 0x54, 0);
+    SnesDs_Apu7Run(4);
+    Drain();
+    assert(s_qt - s_qh == 1 && !s_out[0]);
+    SnesDs_Apu7SetPolicy(NULL);
+    assert(!s_backend.run_at && !s_backend.port_at);
+    SnesDs_Apu7SetLivePorts();
+    Driver(0, 0);
+}
+#endif
+
 int main(void)
 {
     CheckBootHandoff();
@@ -795,6 +1060,16 @@ int main(void)
 #if SNESDS_EARLY_ECHO_MASK & 8
     CheckProof();
     CheckRandom();
+#endif
+#if SNESDS_APU_ORDERED
+    CheckOrderedPair();
+    CheckOrderedPorts();
+#elif defined(SNESRECOMP_HAS_APU_PORT_AT)
+    assert(!s_backend.run_at && !s_backend.port_at);
+#ifdef SNESRECOMP_HAS_APU_STABLE_AT
+    assert(!s_backend.stable_at);
+#endif
+    assert(!Sh()->pad9[0] && Sh()->arm7_ready == 1);
 #endif
     printf("Live port checks passed (relaxed=%d, early mask=%#x)\n",
            SNESDS_RELAXED_PORTS, SNESDS_EARLY_ECHO_MASK);

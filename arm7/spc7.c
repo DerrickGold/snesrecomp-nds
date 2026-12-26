@@ -54,6 +54,17 @@ static uint8_t s_ram[0x10000] __attribute__((aligned(4)));
 static uint8_t s_hidden[0x40];       // ARAM under the boot ROM while it is visible
 static bool s_rom_readable;
 static uint8_t s_dsp[0x80], s_dsp_adr;
+#if SNESDS_APU_ORDERED
+#define SR_ENV_CODE ARM7_COLD
+#include "snesrecomp/dsp_env.h"
+#if defined(ARM7) && defined(__NDS__)
+__attribute__((section(".ewram_data")))
+#endif
+static SrDspEnv s_env;
+static bool s_ordered, s_ordinary;
+static uint8_t s_fault;
+#define SPC7_STORE_BARRIER(a) sr_env_store(&s_env, (uint16_t)(a))
+#endif
 static uint8_t s_in[6], s_out[4];
 static bool s_live_ports;
 // A read joins open transactions. A same-port echo closes one and the host's
@@ -210,7 +221,21 @@ static uint8_t IoRead(uint16_t a)
 {
     switch (a) {
     case 0xf2: return s_dsp_adr;
-    case 0xf3: return Dsp7_Read((uint8_t)(s_dsp_adr & 0x7fu));
+    case 0xf3: {
+        const uint8_t reg = s_dsp_adr & 0x7fu;
+#if SNESDS_APU_ORDERED
+        if (s_ordered && ((reg & 15) == 8 || (reg & 15) == 9 || reg == 0x7c)) {
+            const int result = (reg & 15) == 8 ?
+                sr_env_read(&s_env, s_dsp, s_ram, reg >> 4, s_t) : -1;
+            if (result >= 0) return (uint8_t)result;
+            // Stop at this instruction. There is no concurrent exact DSP
+            // on ARM7. The enclosing transaction must not publish a byte.
+            if (!s_fault) s_fault = reg + 1;
+            return 0;
+        }
+#endif
+        return Dsp7_Read(reg);
+    }
     case 0xf4: case 0xf5: case 0xf6: case 0xf7:
 #if SNESDS_APU_RECEIPTS
         // Only tickets 1..63 are unread. A read sets the high bit.
@@ -286,12 +311,24 @@ static void WriteControl(uint8_t v)
 
 static void IoWrite(uint16_t a, uint8_t v)
 {
+#if SNESDS_APU_ORDERED
+    // MOV dp,dp can deliver a refused DSP operand to a port in this opcode.
+    if (s_fault) return;
+#endif
     switch (a) {
     case 0xf1:
         WriteControl(v);
         return;
     case 0xf2: s_dsp_adr = v; break;
-    case 0xf3: if (s_dsp_adr < 0x80u) { s_dsp[s_dsp_adr] = v; Dsp7_Write(s_dsp_adr, v, s_t); } break;
+    case 0xf3:
+        if (s_dsp_adr < 0x80u) {
+#if SNESDS_APU_ORDERED
+            if (s_ordered) sr_env_write(&s_env, s_dsp, s_dsp_adr, v, s_t);
+#endif
+            s_dsp[s_dsp_adr] = v;
+            Dsp7_Write(s_dsp_adr, v, s_t);
+        }
+        break;
     case 0xf4: case 0xf5: case 0xf6: case 0xf7: {
         const unsigned port = a - 0xf4u;
 #ifdef SPC7_POLL_STOP
@@ -343,6 +380,27 @@ static uint32_t IdleSkip(uint32_t ad, uint64_t t);
 // opcode dispatch pay no tracking cost.
 static uint8_t ReadMovPort(uint32_t ad, uint64_t t, uint32_t pc, uint32_t op);
 #define SPC7_MOV_IO(ad, t, pc, op) ReadMovPort(ad, t, pc, op)
+#endif
+#if SNESDS_APU_ORDERED
+#define SPC7_HAS_ORDERED 1
+#include "snesrecomp/spc_access.h"
+#endif
+// Keep per-opcode observation and early MOV echo tracking on the scalar
+// path. The stock diagnostic builds need the same room for their counters.
+#if SNESDS_APU_ORDERED && \
+    !defined(SNESDS_ARM7_NO_IDLE_SKIP) && !defined(SNESDS_ARM7_PROFILE) && \
+    !SNESDS_EARLY_ECHO_MASK && !SNESDS_ARM7_PCM_STATS && !SNESDS_APU_RECEIPTS
+#define SPC7_ORDERED_POLLS 1
+#define SR_SPC_DECODE ARM7_COLD
+#include "snesrecomp/spc_poll.h"
+static SrSpcPoll s_repeat;
+static inline void ChangedCode(uint16_t addr)
+{
+    if (addr >= s_repeat.low && addr <= s_repeat.high) s_repeat.head = 0;
+}
+#undef SPC7_STORE_BARRIER
+#define SPC7_STORE_BARRIER(a) do { sr_env_store(&s_env, (uint16_t)(a)); ChangedCode((uint16_t)(a)); } while (0)
+static uint32_t Repeat(uint16_t head, uint32_t zero, uint32_t sp, uint64_t now, uint32_t span);
 #endif
 #include "spc7_core.inc"
 
@@ -398,12 +456,60 @@ static uint32_t IdleSkip(uint32_t ad, uint64_t t)
 #ifdef SNESDS_ARM7_PROFILE
     ((SnesDsShared *)SNESDS_SHARED_ARM7)->idle_skips++;  // test builds
 #endif
+#ifdef SPC7_ORDERED_POLLS
+    return sr_spc_timer_post(t, ad - 0xfdu, tm->target, tm->divider);
+#else
     const uint32_t shift = ad == 0xffu ? 4u : 7u;
     const uint8_t need = (uint8_t)(tm->target - tm->divider);
     const uint64_t d = need ? need : 256u;
     const uint64_t first = ((t + (1u << shift) - 1u) >> shift) << shift;  // next stage-1 tick
     return (uint32_t)(first + ((d - 1u) << shift) + 1u - t);
+#endif
 }
+
+#ifdef SPC7_ORDERED_POLLS
+// An eventful loop still reads a port and publishes every output at
+// the original slot. Leave internal RAM for the scalar instruction loop.
+ARM7_COLD static void ReplayPorts(const SrSpcPoll *p, uint64_t now, unsigned elapsed)
+{
+    for (unsigned lap = 0; lap < elapsed; lap += p->period) {
+        for (unsigned i = 0; i < p->count; ++i) {
+            const SrSpcEvent *e = &p->events[i];
+            s_t = now + lap + e->at;
+            if (e->destination) IoWrite(e->destination, s_ram[e->source]);
+            else (void)IoRead(e->source);
+        }
+    }
+}
+
+// No new command can enter before the ordered deadline. Only timer
+// posts can change the proved comparisons. Replay each retained port
+// effect in order, including a repeated write of the same value.
+ARM7_COLD static uint32_t Repeat(uint16_t head, uint32_t zero, uint32_t sp,
+                                 uint64_t now, uint32_t span)
+{
+    SrSpcPoll *p = &s_repeat;
+    if (head < 0x200 || (head != p->head && !sr_spc_poll_build(p, s_ram, k_cyc7, head))) return 0;
+    if (span <= p->period || !sr_spc_poll_guard(p, zero, sp, s_ram, s_in)) return 0;
+    uint32_t change[3];
+    const uint64_t since = now - s_timer_sync;
+    for (unsigned j = 0; j < 3; ++j) {
+        if (!p->timer[j]) continue;
+        if (s_timer[j].counter) return 0;
+        const uint32_t post = IdleSkip(0xfdu + j, s_timer_sync);
+        if (post && post <= since) return 0;
+        change[j] = post ? post - (uint32_t)since : span;
+    }
+    const unsigned count = sr_spc_poll_laps(p, change, span);
+    if (!count) return 0;
+    const unsigned elapsed = count * p->period;
+    if (p->count) ReplayPorts(p, now, elapsed);
+    const uint64_t last = now + elapsed - p->period + p->last_timer;
+    SyncTimers(last);
+    if (!p->count || p->events[p->count-1].at < p->last_timer) s_t = last;
+    return elapsed;
+}
+#endif
 
 // A held compare_exchange_spc_pc (SNESDS_MSG_PCSWAP): applied once the PC is in range and
 // the ARAM bytes match, checked between slices of at most 256 cycles while it is held.
@@ -447,12 +553,41 @@ static void RunTo(uint64_t end)
     s_now = end;
 }
 
+#if SNESDS_APU_ORDERED
+// One ordered command owns [s_now,end). Keep the instruction origin
+// separate from its data access. A partial opcode waits at its original
+// PC and start time, so a latch between commands can affect its read.
+static void RunAtTo(uint64_t end)
+{
+    if (!s_ordered) {
+        s_ordered = true;
+        s_dsp[0x6c] = 0xe0;
+    }
+    if (s_next_op < end && !s_cpu.stopped) {
+        if (s_fault) return;
+        // RUN_AT carries 28 bits. A deferred access can add at most
+        // one opcode's lead to the next slice.
+        s_next_op += Spc7f_Run(&s_cpu, s_ram, s_next_op, (uint32_t)(end - s_next_op),
+                                SPC7_ORDERED, NULL);
+    }
+    s_now = end;
+}
+#endif
+
 ARM7_COLD static void Reset(void)
 {
     memset(s_ram, 0, sizeof s_ram);
     s_rom_readable = false;
     SetRomReadable(true);
     memset(s_dsp, 0, sizeof s_dsp);
+#if SNESDS_APU_ORDERED
+    memset(&s_env, 0, sizeof s_env);
+#ifdef SPC7_ORDERED_POLLS
+    s_repeat.head = 0;
+#endif
+    s_ordinary = s_ordered = false;
+    s_fault = 0;
+#endif
     s_dsp_adr = 0;
     memset(s_in, 0, sizeof s_in);
     memset(s_out, 0, sizeof s_out);
@@ -557,6 +692,9 @@ static inline uint32_t RingWord(const volatile uint32_t *ring, uint32_t i)
 
 static void DataWrite(uint16_t addr, uint8_t v)
 {
+#if SNESDS_APU_ORDERED
+    if (s_ordered) { SPC7_STORE_BARRIER(addr); }
+#endif
     // Uploads write raw ARAM (common_rtl.c writes apu->ram), under the boot ROM too.
     if (s_rom_readable && addr >= 0xffc0u) s_hidden[addr - 0xffc0u] = v;
     else s_ram[addr] = v;
@@ -887,7 +1025,12 @@ ARM7_COLD void Spc7_Pump(void)
 #if SNESDS_APU_RECEIPTS
     if (!sh->arm7_ready) ReceiptPage7()->ready = SNESDS_RECEIPTS_MAGIC;
 #endif
+#if SNESDS_APU_ORDERED
+    const bool paired = sh->pad9[0] == SNESDS_ORDERED_ABI;
+    sh->arm7_ready = paired ? SNESDS_ORDERED_ABI : 1;
+#else
     sh->arm7_ready = 1;
+#endif
     s_live_ports = sh->spc_live_ports;
     const volatile uint32_t *ring = (const volatile uint32_t *)(SNESDS_SHARED_ARM7 + SNESDS_RING_OFFSET);
     uint32_t r = sh->ring_read;
@@ -896,8 +1039,45 @@ ARM7_COLD void Spc7_Pump(void)
     const uint32_t t0 = Clock7();
     while (r != w) {
         const uint32_t m = RingWord(ring, r);
+#if SNESDS_APU_ORDERED
+        // A raw ARAM write is observable in either mode. Neither mode
+        // can take over the other's in-flight pipeline without a reset.
+        const unsigned kind = m >> 28;
+        if (kind == SNESDS_MSG_LATCH || kind == SNESDS_MSG_RUN_AT) {
+            if ((!paired || s_ordinary) && !s_fault) s_fault = 0xff;
+        } else if (kind != SNESDS_MSG_RESET && kind != SNESDS_MSG_DATA &&
+                   kind != SNESDS_MSG_OBSERVE) {
+            if (s_ordered && !s_fault) s_fault = 0xff;
+            s_ordinary = true;
+        }
+        if (s_fault && kind != SNESDS_MSG_RESET) {
+            // No effects until reset. Consume the complete message so a
+            // payload cannot be mistaken for a reset or hide a real one.
+            switch (kind) {
+            case SNESDS_MSG_DATA: r += 2 + ((RingWord(ring, r + 1) + 3u) >> 2); break;
+            case SNESDS_MSG_PCSWAP: r += 3 + (((m & 0xffu) + 3u) >> 2); break;
+            case SNESDS_MSG_UPLOAD: r += 3 + ((m >> 8) & 0xffu); break;
+            case SNESDS_MSG_PORT: r += 3; break;
+            case SNESDS_MSG_POLL: r += 2; break;
+            default: ++r; break;
+            }
+            continue;
+        }
+#endif
         switch (m >> 28) {
         case SNESDS_MSG_RUN: RunTo(s_now + (m & 0x0fffffffu)); r += 1; break;
+#if SNESDS_APU_ORDERED
+        case SNESDS_MSG_RUN_AT: RunAtTo(s_now + (m & 0x0fffffffu)); ++r; break;
+        case SNESDS_MSG_LATCH: {
+            if (!s_ordered) RunAtTo(s_now);
+            // RUN retired every earlier opcode. Several writes may arrive
+            // at one cycle, including immediately before a port read.
+            const PortWrite7 latch = {.port = (uint8_t)((m >> 8) & 3u), .val = (uint8_t)m};
+            ApplyPort(&latch);
+            ++r;
+            break;
+        }
+#endif
         case SNESDS_MSG_PORT:
             PushNumberedPort((uint8_t)((m >> 8) & 3u), (uint8_t)m, (uint8_t)(m >> 16),
                              RingWord(ring, r + 1) | (uint64_t)RingWord(ring, r + 2) << 32);
@@ -973,6 +1153,13 @@ ARM7_COLD void Spc7_Pump(void)
                         (uint32_t)s_port_proof[2] << 16 | (uint32_t)s_port_proof[3] << 24;
 #endif
     }
+#if SNESDS_APU_ORDERED
+    if (paired) {
+        sh->ordered_fault = s_fault;
+        sh->ordered_next = s_live_ports && s_ordered && !s_fault && !s_cpu.stopped
+            ? sr_spc_next_access(s_now, s_next_op, (uint16_t)s_cpu.pc, s_ram) : 0;
+    }
+#endif
     sh->spc_cycles_lo = (uint32_t)s_now;
     sh->spc_cycles_hi = (uint32_t)(s_now >> 32);
     sh->busy_ticks += Clock7() - t0;

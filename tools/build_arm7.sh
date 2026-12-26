@@ -42,6 +42,7 @@ esac
 # windows and port filters are applied only by the ARM9 producer.
 for flag in ${SNESDS_CFLAGS:-}; do
     case $flag in
+      -DSNESDS_APU_ORDERED|-DSNESDS_APU_ORDERED=*|\
       -DSNESDS_ARM7_PCM_BANK_D|-DSNESDS_ARM7_PCM_BANK_D=*|-DSNESDS_EARLY_ECHO_MASK=*|-DSNESDS_APU_RECEIPTS|-DSNESDS_APU_RECEIPTS=*)
         SNESDS_ARM7_CFLAGS="$SNESDS_ARM7_CFLAGS $flag" ;;
     esac

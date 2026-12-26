@@ -130,6 +130,9 @@ SECTIONS
         *libgcc.a:*(.text .text.*)
         *main.o(.text .text.*)
         *(.ewram_text .ewram_text.*)
+        *spc7.o(.ewram_data)
+        /* Uploaded-code decoding only consults this table on a miss. */
+        *spc7.o(.rodata.sr_spc_poll_op)
         /* Load the libnds FIFO pool zero-filled in main RAM. The interpreter
            and ARAM need IWRAM, and the FIFO pool is only used for IPC. */
         . = ALIGN(4);

@@ -32,10 +32,26 @@ static uint64_t s_t;  // cycle of the opcode being run (for I/O)
 static __attribute__((noinline)) uint8_t IoReadAt(uint32_t a, uint64_t t) { s_t = t; return IoRead(a); }
 static __attribute__((noinline)) void WriteSlow(uint32_t a, uint8_t v, uint64_t t)
 {
+#ifdef SPC7_STORE_BARRIER
+    if (a < 0xf0u || (a >= 0x100u && a < 0xffc0u)) {
+        SPC7_STORE_BARRIER(a);
+        SPC7_RAM[a] = v;
+        return;
+    }
+#endif
     if (a < 0x100u) { s_t = t; IoWrite(a, v); }
     else if (s_rom_readable) s_hidden[a - 0xffc0u] = v;
     else SPC7_RAM[a] = v;
 }
+
+// An unreachable stop PC selects data-access timing. Ordinary queued
+// slices keep their opcode-start convention and stop-PC semantics.
+#ifdef SPC7_HAS_ORDERED
+enum { SPC7_ORDERED = 0x10000u };
+#define SPC7_IN_ORDER (stop_pc == SPC7_ORDERED)
+#else
+#define SPC7_IN_ORDER 0
+#endif
 
 // Runs opcodes while the elapsed cycles are below `limit`; returns the cycles used (the
 // next opcode's offset from `base`, the cycle of the first one).
@@ -51,15 +67,20 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
     if (st->stopped) return limit;
 
 #define RD(addr) ({ const uint32_t _a = (addr) & 0xffffu; \
-    __builtin_expect((_a - 0xf0u) < 16u, 0) ? IoReadAt(_a, base + cyc) : ram[_a]; })
+    __builtin_expect((_a - 0xf0u) < 16u, 0) ? IoReadAt(_a, base + access) : ram[_a]; })
 #ifdef SPC7_MOV_IO
 #define MOV_RD(ad) (__builtin_expect(((ad) - 0xf0u) < 16u, 0) ? \
-    SPC7_MOV_IO((ad), base + cyc, pc, op) : ram[ad])
+    SPC7_MOV_IO((ad), base + access, pc, op) : ram[ad])
 #else
 #define MOV_RD(ad) RD(ad)
 #endif
+#ifdef SPC7_STORE_BARRIER
+    const uint32_t slow_store = SPC7_IN_ORDER ? 0x200u : 0xffc0u;
+#else
+    const uint32_t slow_store = 0xffc0u;
+#endif
 #define WR(addr, val) do { const uint32_t _a = (addr) & 0xffffu; const uint8_t _v = (uint8_t)(val); \
-    if (__builtin_expect((_a - 0xf0u) < 16u || _a >= 0xffc0u, 0)) WriteSlow(_a, _v, base + cyc); \
+    if (__builtin_expect((_a - 0xf0u) < 16u || _a >= slow_store, 0)) WriteSlow(_a, _v, base + access); \
     else ram[_a] = _v; } while (0)
 #define F8() ((uint32_t)ram[(pc++) & 0xffffu])
 #define F16() ({ const uint32_t _l = F8(); _l | F8() << 8; })
@@ -109,6 +130,14 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
 
     while (cyc < limit) {
         const uint32_t op = F8();
+        uint32_t access = cyc;
+#ifdef SPC7_HAS_ORDERED
+        if (SPC7_IN_ORDER) {
+            const uint16_t origin = (uint16_t)(pc - 1u);
+            if (origin < 0xf0u || origin >= 0x100u) access += sr_spc_access_lead[op];
+            if (access >= limit) { --pc; break; }
+        }
+#endif
         uint32_t extra = 0, rr, dd, ll;
 #ifdef SPC7_COUNT_PC
         SPC7_COUNT_PC((pc - 1u) & 0xffffu);
@@ -165,7 +194,24 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
         case 0x90: BR(!c); break;
         case 0xb0: BR(c); break;
         case 0xd0: BR(zv != 0); break;
+#ifdef SPC7_ORDERED_POLLS
+        case 0x2f: case 0xf0: {
+            const uint16_t from = (uint16_t)(pc - 1u);
+            BR(op == 0x2f || zv == 0);
+            // A real taken edge is the first evidence of a repeat.
+            // Bind the live program again if its code has changed.
+            if (extra && stop_pc == SPC7_ORDERED && !dp && (uint16_t)pc < from) {
+                const uint32_t next = cyc + k_cyc7[op] + extra;
+                if (next + 7 < limit && (s_repeat.head == pc || sr_spc_poll_op[ram[pc]])) {
+                    const uint32_t zero = (!a) | ((!x) << 1) | ((!y) << 2) | ((!(nv | zv)) << 3);
+                    cyc += Repeat((uint16_t)pc, zero, sp, base + next, limit - next);
+                }
+            }
+            break;
+        }
+#else
         case 0xf0: BR(zv == 0); break;
+#endif
         case 0x1a: case 0x3a: {
             const uint32_t o = F8(); uint32_t w = RD(DP(o)) | RD(DP(o + 1u)) << 8;
             w = (op == 0x1a ? w - 1u : w + 1u) & 0xffffu;
@@ -186,7 +232,9 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
         case 0xc8: { const uint32_t m = F8(); c = x >= m; NZ(x - m); } break;
         case 0xad: { const uint32_t m = F8(); c = y >= m; NZ(y - m); } break;
         case 0x1f: { const uint32_t ad = F16() + x; pc = RD(ad) | RD(ad + 1u) << 8; } break;
+#ifndef SPC7_ORDERED_POLLS
         case 0x2f: BR(1); break;
+#endif
         case 0x3f: { const uint32_t ad = F16(); PUSHPC(); pc = ad; } break;
         case 0x4f: { const uint32_t ad = 0xff00u | F8(); PUSHPC(); pc = ad; } break;
         case 0x5f: pc = F16(); break;
@@ -243,7 +291,7 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
 #ifdef SPC7_IDLE_SKIP
             if (m == 0 && ad >= 0xfdu && ad <= 0xffu && stop_pc == UINT32_MAX &&
                 ram[pc & 0xffffu] == 0xf0u && ram[(pc + 1u) & 0xffffu] == 0xfcu) {
-                const uint32_t skip = SPC7_IDLE_SKIP(ad, base + cyc);
+                const uint32_t skip = SPC7_IDLE_SKIP(ad, base + access);
                 cyc += skip;
             }
 #endif
@@ -252,12 +300,12 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
             const uint32_t ad = F16(); const uint32_t m = MOV_RD(ad); NZ(m);
             if (op == 0xe5) a = m; else if (op == 0xe9) x = m; else y = m;
 #ifdef SPC7_IDLE_SKIP
-            if (m == 0 && ad >= 0xfdu && ad <= 0xffu && (pc & 0xffffu) != stop_pc &&
+            if (m == 0 && ad >= 0xfdu && ad <= 0xffu && !SPC7_IN_ORDER && (pc & 0xffffu) != stop_pc &&
                 ((pc - 3u) & 0xffffu) != stop_pc && ram[pc & 0xffffu] == 0xf0u &&
                 ram[(pc + 1u) & 0xffffu] == 0xfbu) {
                 // MOV abs / taken BEQ is eight cycles. Keep the poll phase and
                 // stop skipping before the timer becomes readable or the slice ends.
-                const uint32_t ready = SPC7_IDLE_SKIP(ad, base + cyc);
+                const uint32_t ready = SPC7_IDLE_SKIP(ad, base + access);
                 uint32_t budget = limit - cyc;
 #ifdef SPC7_POLL_STOP
                 // The scalar poll slice is shorter than one eight-cycle iteration.
@@ -304,6 +352,12 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
 #endif
             st->stopped = 1;
             if (stop_elapsed) *stop_elapsed = cyc + 1u;
+            if (SPC7_IN_ORDER) {
+                // The old single-instruction ordered call charged one
+                // slot plus the opcode cost and retired no later op.
+                cyc += 1u + k_cyc7[op];
+                goto save_state;
+            }
             cyc = limit;
             break;
         default: break;
@@ -315,13 +369,15 @@ static uint32_t Spc7f_Run(Cpu7 *st, uint8_t *ram, uint64_t base, uint32_t limit,
             break;
         }
         cyc += op_cycles;
+#ifdef SPC7_HAS_ORDERED
+        if (__builtin_expect(s_fault != 0, 0)) break;
+#endif
 #ifdef SPC7_POLL_STOP
         if (__builtin_expect(s_poll_stop == POLL_WRITE, 0)) break;
 #endif
     }
-#ifdef SPC7_POLL_STOP
 save_state:
-#endif
+#undef SPC7_IN_ORDER
     st->pc = pc & 0xffffu; st->a = a; st->x = x; st->y = y; st->sp = sp;
     st->c = c; st->zv = zv; st->nv = nv; st->v = v; st->h = h; st->p = dp != 0;
     return cyc;

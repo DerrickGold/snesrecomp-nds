@@ -24,6 +24,14 @@
 #define STAGE_WORDS SNESDS_APU_STAGE_WORDS
 _Static_assert(STAGE_WORDS >= 2u + 16384u / 4u && STAGE_WORDS >= 3u + SR_SPC_UPLOAD_STOP_PC_MAX &&
                STAGE_WORDS <= 8192u, "ARM9 stage must hold a complete ARAM transfer");
+#if SNESDS_APU_ORDERED
+#if !defined(SNESRECOMP_HAS_APU_STABLE_AT) || !defined(SNESRECOMP_HAS_APU_PORT_AT)
+#error SNESDS_APU_ORDERED needs the master-clock port and stable observation hooks
+#endif
+static void ConnectOrdered(void);
+#include "snesrecomp/spc_access.h"
+static SrSpcObservation s_snapshot;
+#endif
 static uint32_t s_stage[STAGE_WORDS];
 static uint32_t s_n, s_last_run = UINT32_MAX;
 static bool s_on;
@@ -133,6 +141,9 @@ void SnesDs_SetVolume(int step) { (void)step; }
 
 void SnesDs_Apu7Init(bool live_ports)
 {
+#if SNESDS_APU_ORDERED
+    s_snapshot.remaining = 0;
+#endif
 #if SNESDS_ARM7_PCM_VRAM
 #if SNESDS_ARM7_PCM_BANK_D
     // The ARM7 copies its upload code as soon as the header is published.
@@ -162,12 +173,18 @@ void SnesDs_Apu7Init(bool live_ports)
     DC_FlushRange(page, sizeof *page); // before ARM7 takes ownership of its half
 #endif
     sh->spc_live_ports = live_ports;
+#if SNESDS_APU_ORDERED
+    if (live_ports) sh->pad9[0] = SNESDS_ORDERED_ABI;
+#endif
 #if SNESDS_DSP_MIX_GUARD
     sh->volume_cut = VolumeCut();
 #endif
     sh->magic = SNESDS_SHARED_MAGIC;
     DC_FlushRange(sh, sizeof *sh);
     s_on = true;
+#if SNESDS_APU_ORDERED
+    ConnectOrdered();
+#endif
 }
 
 static void Publish(void)
@@ -211,7 +228,11 @@ void SnesDs_Apu7Flush(void)
 #endif
 }
 
+#if SNESDS_APU_ORDERED
+static uint32_t *Stage(uint32_t words)
+#else
 static uint32_t *Reserve(uint32_t words)
+#endif
 {
     if (s_n + words > STAGE_WORDS) Publish();
     uint32_t *p = s_stage + s_n;
@@ -219,10 +240,24 @@ static uint32_t *Reserve(uint32_t words)
     return p;
 }
 
+#if SNESDS_APU_ORDERED
+// Any command other than an ordered advance or an observation is a
+// barrier, including a same-value latch write, reset or raw ARAM upload.
+static uint32_t *Reserve(uint32_t words)
+{
+    s_snapshot.remaining = 0;
+    return Stage(words);
+}
+#endif
+
 static void SnesDs_Apu7Run(uint32_t cycles)
 {
     if (!s_on || cycles == 0) return;
-    if (s_n != 0 && s_last_run == s_n - 1u && (s_stage[s_last_run] & 0x0fffffffu) + cycles < 0x0fffffffu) {
+    if (s_n != 0 && s_last_run == s_n - 1u &&
+#if SNESDS_APU_ORDERED
+        s_stage[s_last_run] >> 28 == SNESDS_MSG_RUN &&
+#endif
+        (s_stage[s_last_run] & 0x0fffffffu) + cycles < 0x0fffffffu) {
         s_stage[s_last_run] += cycles;
         return;
     }
@@ -569,6 +604,75 @@ static void TransferPackets(const SrApuPacketRequest *request, SrApuPacketReply 
 }
 #endif
 
+#if SNESDS_APU_ORDERED
+// The master-clock API uses an ordered stream from reset. Its writes
+// have no sample delay, and even a repeated read must see all prior RUNs.
+static void RunAt(uint32_t cycles)
+{
+    // The largest master-clock delta accepted by the runtime is UINT32_MAX,
+    // fewer than 2^28 SPC cycles. Keep regular RUNs in their original stream.
+    sr_spc_elapse(&s_snapshot, cycles);
+    if (!cycles) return;
+    // Only unpublished, adjacent advances can share an interval. Keep
+    // observations and latches as boundaries even on a snapshot hit.
+    // Use the saved command index as an upload can end with any word.
+    if (s_n && s_last_run == s_n - 1u &&
+        s_stage[s_last_run] >> 28 == SNESDS_MSG_RUN_AT &&
+        (s_stage[s_last_run] & 0x0fffffffu) + cycles <= 8192u) {
+        s_stage[s_last_run] += cycles;
+        return;
+    }
+    *Stage(1) = (uint32_t)SNESDS_MSG_RUN_AT << 28 | cycles;
+    s_last_run = s_n - 1u;
+}
+
+static int PortAt(uint8_t port, bool write, uint8_t value)
+{
+    if (port >= 4) return -1;
+    if (write) {
+        *Reserve(1) = (uint32_t)SNESDS_MSG_LATCH << 28 | (uint32_t)port << 8 | value;
+        return 0;
+    }
+    uint32_t ports;
+    if (s_snapshot.remaining) {
+        ports = s_snapshot.latches;
+    } else {
+        const SnesDsShared *reply = Sync();
+        if (reply->ordered_fault) return -1;
+        ports = reply->spc_ports;
+        s_snapshot = (SrSpcObservation){.latches = ports, .remaining = reply->ordered_next};
+    }
+    s_snapshot.seen |= 1u << port;
+    ++g_snesds_apu7_live_reads;
+    // All reads still observe in order. A compiler-proved retry may
+    // omit duplicates only after the first observation of its port.
+    *Stage(1) = (uint32_t)SNESDS_MSG_OBSERVE << 28 | (1u << port);
+    return (uint8_t)(ports >> (8u * port));
+}
+
+static uint32_t StableAt(uint8_t port, uint8_t observed)
+{
+    return sr_spc_stable(&s_snapshot, port, observed);
+}
+
+// The regular runner installs live ports before Init. Other callers
+// initialize first. Probe once both sides of the setup are available.
+// OBSERVE with an empty mask is understood by both firmware versions.
+static void ConnectOrdered(void)
+{
+    s_snapshot.remaining = 0;
+    s_backend.run_at = NULL;
+    s_backend.port_at = NULL;
+    s_backend.stable_at = NULL;
+    if (!s_on || !s_backend.read_ports || !Sh()->spc_live_ports) return;
+    *Reserve(1) = (uint32_t)SNESDS_MSG_OBSERVE << 28;
+    if (Sync()->arm7_ready != SNESDS_ORDERED_ABI) return;
+    s_backend.run_at = RunAt;
+    s_backend.port_at = PortAt;
+    s_backend.stable_at = StableAt;
+}
+#endif
+
 void SnesDs_Apu7SetLivePorts(void)
 {
     s_backend.port_write = NULL;
@@ -586,11 +690,20 @@ void SnesDs_Apu7SetLivePorts(void)
 #if SNESDS_CHUNK_APU_TRANSFERS
     s_backend.transfer_packets = TransferPackets;
 #endif
+#if SNESDS_APU_ORDERED
+    ConnectOrdered();
+#endif
     g_sr_apu_backend = &s_backend;
 }
 
 void SnesDs_Apu7SetPolicy(void (*policy)(Apu *, uint8_t, uint8_t))
 {
+#if SNESDS_APU_ORDERED
+    s_snapshot.remaining = 0;
+    s_backend.stable_at = NULL;
+    s_backend.run_at = NULL;
+    s_backend.port_at = NULL;
+#endif
     s_backend.port_write = policy;
     s_backend.read_ports = NULL;
     s_backend.port_acknowledged = NULL;

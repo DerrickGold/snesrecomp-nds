@@ -53,6 +53,14 @@
 #define SNESDS_CHUNK_APU_TRANSFERS 0
 #endif
 
+// The guest-clock stream is a paired firmware option. The ordinary
+// stream, shared layout and upload handling remain available without it.
+#ifndef SNESDS_APU_ORDERED
+#define SNESDS_APU_ORDERED 0
+#elif SNESDS_APU_ORDERED != 0 && SNESDS_APU_ORDERED != 1
+#error SNESDS_APU_ORDERED must be 0 or 1
+#endif
+
 #define SNESDS_SHARED_MAGIC 0xA4D5A7E1u
 
 #define SNESDS_RING_OFFSET 0x1000u
@@ -196,6 +204,10 @@
 
 // Ring messages (32-bit words; the top 4 bits are the kind).
 enum {
+#if SNESDS_APU_ORDERED
+    SNESDS_MSG_RUN_AT = 11, // low 28 bits count SPC cycles with data-access timing
+    SNESDS_MSG_LATCH = 10,  // ordered input at the current SPC cycle, bits 8-9 port and 0-7 value
+#endif
     SNESDS_MSG_RUN = 1,     // low 28 bits: APU cycles to run
     SNESDS_MSG_PORT = 2,    // bits 16-23 write number (0 none), 8-9 port, 0-7 value; then
                             // target sample (lo, hi)
@@ -262,7 +274,18 @@ typedef struct SnesDsShared {
     volatile uint32_t load_peak_permille;  // highest ARM7 load (SPC + DSP, as the stats
                                            // panel) over 1024 S-DSP ticks, about a second
 #endif
+#if SNESDS_APU_ORDERED
+    volatile uint32_t ordered_fault; // first unsupported DSP read + 1, until reset
+    volatile uint32_t ordered_next; // first possible SPC issue in slots, zero declines
+#endif
 } SnesDsShared;
+
+#if SNESDS_APU_ORDERED
+// ARM9 requests this version in pad9[0]. ARM7 echoes it in arm7_ready
+// only if it recognizes the protocol and the reply layout. Older ARM7s
+// always reply 1. No new command may be sent before a successful probe.
+#define SNESDS_ORDERED_ABI (0x53500100u | (unsigned)sizeof(SnesDsShared))
+#endif
 
 #if SNESDS_DSP_MIX_GUARD
 enum { kSnesDsMixerGain = 127 };
