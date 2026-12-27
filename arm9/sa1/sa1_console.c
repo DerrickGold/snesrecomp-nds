@@ -312,6 +312,19 @@ static bool plain(SrSA1Byte p, Sr816Event *e) {
     return true;
 }
 
+#ifdef SNESRECOMP_HAS_SA1_STABLE_READ
+#include "snesrecomp/game/hvbjoy.h"
+static SrHvbjoy beam_line(void) {
+    return (SrHvbjoy){s_line_first, s_line_next, (uint32_t)(s_line % 262), s_in_blank, (s_nmitimen & 1) != 0};
+}
+
+static uint64_t stable_read(void *context, SrSA1Byte p, uint64_t at, uint8_t before, uint8_t value) {
+    (void)context;
+    if (p.kind != SR_SA1_CONSOLE || p.offset != 0x4212) return 0;
+    return sr_hvbjoy_until(beam_line(), at, before, value);
+}
+#endif
+
 static bool device(void *context, SrSA1Byte p, Sr816Event *e) {
     (void)context;
     if (p.kind != SR_SA1_CONSOLE) return plain(p, e);
@@ -376,9 +389,13 @@ static bool device(void *context, SrSA1Byte p, Sr816Event *e) {
         return true;
     case 0x4212: {
         line_of(s_clock.now);
+#ifdef SNESRECOMP_HAS_SA1_STABLE_READ
+        e->value = sr_hvbjoy_read(beam_line(), s_clock.now, s_bus.last_byte[0]);
+#else
         const uint64_t in_line = s_clock.now - s_line_first, position = (s_line % 262) * 1364 + in_line;
         e->value = (uint8_t)((s_in_blank ? 128 : 0) | (position % 1364 >= 1024 ? 64 : 0) | (s_bus.last_byte[0] & 0x3e) |
                              ((s_nmitimen & 1) && s_in_blank && position < 225 * 1364 + 4224));
+#endif
         return true;
     }
     case 0x4213: e->value = s_io_port; return true;
@@ -494,6 +511,9 @@ bool SnesDs_SA1Start(const SnesDsSA1Game *game, const SnesDsSA1Options *options)
         // plain() backs all mapped memory. With a window the digest uses
         // only the event and clock. Device callbacks remain fallible.
         sr_sa1_window_bind(&s_window, &s_bus, observe_all);
+#ifdef SNESRECOMP_HAS_SA1_STABLE_READ
+        s_window.stable_read = stable_read;
+#endif
 #if defined(SNESRECOMP_HAS_SA1_PPU_SPAN) && defined(SNESRECOMP_PLATFORM_HOOKS)
         s_window.ppu_span = ppu_span;
 #endif
