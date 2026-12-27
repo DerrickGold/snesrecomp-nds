@@ -79,6 +79,9 @@ ifneq ($(SA1_VIDEO),hw)
 $(error SA1_PLAY=1 requires SA1_VIDEO=hw)
 endif
 CONSOLE_VIDEO += -DSNESDS_SA1_PLAY=1
+# The expanded player keeps ARM7 sample storage in RAM. Bank D can
+# hold the 4bpp layers until the display takes the new maps and OAM.
+VIDEO_STAGE := -DSNESDS_VIDEO_BG_STAGE_D=1
 endif
 HOOKS := $(sort $(SOUND) $(VIDEO))
 
@@ -148,7 +151,7 @@ $(O)/ds/runtime_shims.o: $(S)/arm9/runtime_shims.c
 	@$(CC) $(COMMON) $(HOT) -std=gnu11 -Wall $(INC_DS) -c $< -o $@
 $(O)/ds/video_hw.o: $(S)/arm9/video_hw.c
 	@mkdir -p $(@D)
-	@$(CC) $(COMMON) $(HOT) -std=gnu23 -Wall -Wno-unused-parameter $(HOOKS) $(INC_RT) $(INC_DS) -c $< -o $@
+	@$(CC) $(COMMON) $(HOT) -std=gnu23 -Wall -Wno-unused-parameter $(HOOKS) $(VIDEO_STAGE) $(INC_RT) $(INC_DS) -c $< -o $@
 $(O)/ds/coroutine.o: $(S)/arm9/coroutine.S
 	@mkdir -p $(@D)
 	@$(CC) $(ARCH) -c $< -o $@

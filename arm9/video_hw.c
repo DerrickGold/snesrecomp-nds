@@ -8,7 +8,8 @@
 // The optional raster compositor instead draws selected Mode 1 frames into VRAM.
 // Then SnesDs_VideoHwPrepare converts the rest:
 //  - tiles: SNES planar 2bpp/4bpp -> DS packed pixels, only for VRAM chunks marked dirty.
-//    BG tiles go into VRAM. OBJ tiles are staged and committed with OAM during VBlank.
+//    BG1/2 normally write VRAM directly. A target with bank D free can stage
+//    their 4bpp tiles there until VBlank. OBJ tiles are staged with OAM.
 //    Mode 7's 8bpp tiles and map de-interleave into an affine BG.
 //  - tilemaps, palettes, OAM: rebuilt into RAM staging buffers and DMA'd in vblank
 //    (DC_FlushRange first: DMA reads RAM, not the data cache).
@@ -542,6 +543,21 @@ _Static_assert(sizeof(Bg3TileStage) == SNESDS_STOCK_HYBRID_IR_VIDEO_BYTES, "inco
 static uint32_t s_bg3_tile_stage[1024 * 16] __attribute__((aligned(32)));
 #endif
 static WordUpdates s_bg3_upload;
+#if SNESDS_VIDEO_BG_STAGE_D
+// The target owns bank D and leaves it in LCD mode. The display reads
+// banks A and B only. BeginScanout waits for the previous upload before
+// reusing these pages. VRAM needs no data-cache flush.
+#if SNESDS_ARM7_PCM_VRAM || SNESDS_3D_TEXTURES || defined(SNESDS_RASTER_COMPOSITE) || \
+    defined(SNESDS_GPU_COMPOSITE) || SNESDS_VIDEO_SPARSE_UPDATES || SNESDS_M7_CAPTURE
+#error The 4bpp tile staging area requires an unused bank D and ordinary tile windows
+#endif
+static WordUpdates s_text_upload[2];
+
+static volatile uint32_t *TextStage(unsigned layer)
+{
+    return (volatile uint32_t *)VRAM_D + layer * (1024u * 8u);
+}
+#endif
 #if SNESDS_VIDEO_SPARSE_UPDATES
 static PlaneUpdates s_m7_upload[2];
 #else
@@ -1509,6 +1525,14 @@ static void SyncWindow(TileWindow *win, uint32_t base_word, int bpp, int count,
     win->bpp = (uint8_t)bpp;
     win->base_word = base_word;
     win->opaque_zero = opaque_zero;
+#if SNESDS_VIDEO_BG_STAGE_D
+    WordUpdates *text = NULL;
+    if (bpp == 4 && (win == &s_bg_win[0] || win == &s_bg_win[1])) {
+        const unsigned layer = win == &s_bg_win[1];
+        ds_tiles = TextStage(layer);
+        text = &s_text_upload[layer];
+    }
+#endif
     const uint32_t words_per_tile = bpp * 4u;
     const unsigned tile_shift = (unsigned)__builtin_ctz(words_per_tile);  // bpp is 2, 4 or 8
     const uint16_t *vram = g_snes->ppu->vram;
@@ -1541,6 +1565,9 @@ static void SyncWindow(TileWindow *win, uint32_t base_word, int bpp, int count,
             memcpy(dst, tile, sizeof tile);
         } else {
             PackTile4(ds_tiles + slot * 8, vram, w, s_planar_lut);
+#if SNESDS_VIDEO_BG_STAGE_D
+            if (text) MarkWords(text, slot * 8, slot * 8 + 8);
+#endif
         }
         if (obj_layout) {
             const unsigned window = win - s_obj_win;
@@ -2863,7 +2890,7 @@ void SnesDs_VideoHwInit(int crop_top)
     videoSetMode(MODE_1_2D);
     vramSetBankA(VRAM_A_MAIN_BG_0x06000000);
     vramSetBankB(VRAM_B_MAIN_BG_0x06020000);
-#ifdef SNESDS_RASTER_COMPOSITE
+#if defined(SNESDS_RASTER_COMPOSITE) || SNESDS_VIDEO_BG_STAGE_D
     vramSetBankD(VRAM_D_LCD);
 #endif
     vramSetBankE(VRAM_E_MAIN_SPRITE);
@@ -4268,6 +4295,9 @@ void SnesDs_VideoHwPrepare(void)
 
     for (int i = 0; i < 4; ++i) s_map_upload[i].count = 0;
     s_bg3_upload.count = 0;
+#if SNESDS_VIDEO_BG_STAGE_D
+    s_text_upload[0].count = s_text_upload[1].count = 0;
+#endif
 #if SNESDS_VIDEO_SPARSE_UPDATES
     s_m7_upload[0].count = s_m7_upload[1].count = 0;
 #else
@@ -5151,6 +5181,11 @@ static void UploadVideo(int channel)
     const bool paired = s_tables[s_back].paired;
     const bool fresh = !s_front || !s_front->paired;
     if (paired) UploadSubDisplay(channel, fresh);
+#endif
+#if SNESDS_VIDEO_BG_STAGE_D
+    for (unsigned layer = 0; layer < 2; ++layer)
+        CopyUpdates(channel, &s_text_upload[layer], (const void *)TextStage(layer),
+                    (uint8_t *)BG_GFX + kTileBase[layer]);
 #endif
     CopyUpdates(channel, &s_bg3_upload, s_bg3_tile_stage, (uint8_t *)BG_GFX + kTileBase[2]);
 #if SNESDS_VIDEO_SPARSE_UPDATES
