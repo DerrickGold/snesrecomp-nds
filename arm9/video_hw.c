@@ -551,11 +551,16 @@ static WordUpdates s_bg3_upload;
     defined(SNESDS_GPU_COMPOSITE) || SNESDS_VIDEO_SPARSE_UPDATES || SNESDS_M7_CAPTURE
 #error The 4bpp tile staging area requires an unused bank D and ordinary tile windows
 #endif
-static WordUpdates s_text_upload[2];
+// BG2 can change its tile base mid-screen. The second window is
+// visible to scanout just like the main two, with its own destination.
+enum { kTextBand = 2, kTextStages = kTextBand + 1, kTextWords = 1024 * 8 };
+_Static_assert(kTextStages * kTextWords * sizeof(uint32_t) <= 128u * 1024u,
+               "4bpp staging exceeds VRAM bank D");
+static WordUpdates s_text_upload[kTextStages];
 
 static volatile uint32_t *TextStage(unsigned layer)
 {
-    return (volatile uint32_t *)VRAM_D + layer * (1024u * 8u);
+    return (volatile uint32_t *)VRAM_D + layer * kTextWords;
 }
 #endif
 #if SNESDS_VIDEO_SPARSE_UPDATES
@@ -1527,8 +1532,8 @@ static void SyncWindow(TileWindow *win, uint32_t base_word, int bpp, int count,
     win->opaque_zero = opaque_zero;
 #if SNESDS_VIDEO_BG_STAGE_D
     WordUpdates *text = NULL;
-    if (bpp == 4 && (win == &s_bg_win[0] || win == &s_bg_win[1])) {
-        const unsigned layer = win == &s_bg_win[1];
+    if (bpp == 4 && (win == &s_bg_win[0] || win == &s_bg_win[1] || win == &s_bg2_band_win)) {
+        const unsigned layer = win == &s_bg2_band_win ? kTextBand : (unsigned)(win == &s_bg_win[1]);
         ds_tiles = TextStage(layer);
         text = &s_text_upload[layer];
     }
@@ -4296,7 +4301,7 @@ void SnesDs_VideoHwPrepare(void)
     for (int i = 0; i < 4; ++i) s_map_upload[i].count = 0;
     s_bg3_upload.count = 0;
 #if SNESDS_VIDEO_BG_STAGE_D
-    s_text_upload[0].count = s_text_upload[1].count = 0;
+    for (unsigned i = 0; i < kTextStages; ++i) s_text_upload[i].count = 0;
 #endif
 #if SNESDS_VIDEO_SPARSE_UPDATES
     s_m7_upload[0].count = s_m7_upload[1].count = 0;
@@ -5183,9 +5188,11 @@ static void UploadVideo(int channel)
     if (paired) UploadSubDisplay(channel, fresh);
 #endif
 #if SNESDS_VIDEO_BG_STAGE_D
-    for (unsigned layer = 0; layer < 2; ++layer)
+    for (unsigned layer = 0; layer < kTextStages; ++layer) {
+        const unsigned base = layer == kTextBand ? kBg2BandTiles : kTileBase[layer];
         CopyUpdates(channel, &s_text_upload[layer], (const void *)TextStage(layer),
-                    (uint8_t *)BG_GFX + kTileBase[layer]);
+                    (uint8_t *)BG_GFX + base);
+    }
 #endif
     CopyUpdates(channel, &s_bg3_upload, s_bg3_tile_stage, (uint8_t *)BG_GFX + kTileBase[2]);
 #if SNESDS_VIDEO_SPARSE_UPDATES
