@@ -82,3 +82,32 @@ kept waits, the same 20 frames): the hot functions are others there.
 a clock of their own, windows (only what the other processor can observe is ordered), and waits
 kept over the return of the scheduler. All of them are fields that the runtime offers. Nothing
 here knows a game.
+
+## Emulator-side observation
+
+Set `SA1_PLAY=1 SA1_VIDEO=hw` in the build environment to let an emulator collect measurements.
+The normal smoke build remains available for full verification. Play builds reject nonzero
+`digest` and the per-access observer. They omit the software picture, per-event timer reads,
+frame timing and digest buffers, progress printing and the profiling marker. Set `run.frames`
+to the desired limit. The smoke harness's 9,216-frame limit belongs to its buffers.
+
+Observe `g_snesds_debug.frames` after the DS has sampled input and prepared the picture.
+It starts at zero. Each guest completion publishes one increment. Reading it at display
+boundaries assumes no more than one completion between observations. Reject skipped counts.
+Scanout can still be presenting the preceding picture. Use the existing final result block
+only after `done` has been published. Short play sessions can end before that point.
+
+The build exports `build/sa1/layout.bin` from the ARM object for use alongside `game.nm`.
+These eight little-endian 32-bit values are specific to the current program. Check the linked
+symbol sizes before reading any fields. The metadata is discarded at link time.
+
+| Words (zero-based) | Base | Meaning |
+| --- | --- | --- |
+| 0–1 | `s_pad` | Byte size and offset of the first controller's 16-bit state |
+| 2–4 | `lane` | Size of one of two lanes, offsets of the 64-bit block and reply counts |
+| 5–7 | `s_waits` | Byte size, offsets of the two 64-bit skipped-instruction counts |
+
+Lane zero is the console CPU. Lane one is the cartridge CPU. These are existing runtime
+counters sampled by the observer. A display boundary is approximate for a guest event.
+Use the instruction-boundary profiler for cycle attribution and the reference harness for
+guest-visible equivalence. Keep wall time, model time, and hardware measurements separate.

@@ -16,6 +16,7 @@
 #endif
 #include "snesrecomp/platform_hooks.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,13 +37,18 @@
 #include "lane.h"
 #endif
 
-#ifdef SNESDS_SA1_NOW
+#if !SNESDS_SA1_PLAY && defined(SNESDS_SA1_NOW)
 uint32_t SNESDS_SA1_NOW(void);
 #define TICKS() SNESDS_SA1_NOW()
 #else
 #define TICKS() 0u
 #endif
+#if SNESDS_SA1_PLAY
+#define ADD_TICKS(kind, start) ((void)(start))
+#else
 uint32_t g_snesds_sa1_ticks[SNESDS_SA1_T_COUNT];
+#define ADD_TICKS(kind, start) (g_snesds_sa1_ticks[kind] += TICKS() - (start))
+#endif
 
 // Placement is the platform's: SNESDS_SA1_RAM names the section of the memories of the board.
 #ifndef SNESDS_SA1_RAM
@@ -52,7 +58,9 @@ enum { kWork = 131072, kInternal = 2048, kBattery = 262144 };
 static uint8_t SNESDS_SA1_RAM s_work[kWork];
 static uint8_t SNESDS_SA1_RAM s_internal[kInternal];
 static uint8_t SNESDS_SA1_RAM s_battery[kBattery];
+#if !SNESDS_SA1_PLAY
 static uint32_t s_picture[224][256];
+#endif
 
 static const SnesDsSA1Game *s_game;
 static SnesDsSA1Options s_options;
@@ -78,6 +86,17 @@ extern Snes *g_snes;
 static Apu *s_apu;
 static ApuMasterClock s_master;
 static Snes s_pad;
+
+#if SNESDS_SA1_PLAY
+// Extract from the ARM object before the linker discards unused sections.
+// The emulator combines these offsets with the linked symbols of this build.
+__attribute__((used, section(".rodata.sa1_layout")))
+static const uint32_t sa1_layout[] = {
+    sizeof(Snes), offsetof(Snes, input1_currentState),
+    sizeof(Lane), offsetof(Lane, clock.blocks), offsetof(Lane, clock.replies),
+    sizeof(SrSA1Waits), offsetof(SrSA1Waits, loop[0].instructions), offsetof(SrSA1Waits, loop[1].instructions),
+};
+#endif
 static unsigned s_frame;
 static uint64_t s_events;
 static SnesDsSA1Counters s_stop;
@@ -283,7 +302,7 @@ static bool device(void *context, SrSA1Byte p, Sr816Event *e) {
             if (port == 0x2133 && (e->value & 1)) return false; // interlace would change the line count
             const uint32_t t = TICKS();
             ppu_write(s_ppu, (uint8_t)port, e->value);
-            g_snesds_sa1_ticks[SNESDS_SA1_T_PICTURE] += TICKS() - t;
+            ADD_TICKS(SNESDS_SA1_T_PICTURE, t);
             return true;
         }
         if (!read || port < 0x2134 || port == 0x2137) return false;
@@ -294,7 +313,7 @@ static bool device(void *context, SrSA1Byte p, Sr816Event *e) {
         if (e->owner || e->access == SR816_FETCH) return false;
         const uint32_t t = TICKS();
         const bool ok = sound_port(s_clock.now, (uint16_t)port, write, &e->value);
-        g_snesds_sa1_ticks[SNESDS_SA1_T_SOUND] += TICKS() - t;
+        ADD_TICKS(SNESDS_SA1_T_SOUND, t);
         return ok;
     }
     if (write) switch (port) {
@@ -516,7 +535,7 @@ bool SnesDs_SA1Frame(void) {
         const SrSA1Stop result = sr_sa1_until(&s_clock, &s_system, limit);
         uint32_t t = TICKS();
         if (!sound_advance(s_clock.now)) return stop(110);
-        g_snesds_sa1_ticks[SNESDS_SA1_T_SOUND] += TICKS() - t;
+        ADD_TICKS(SNESDS_SA1_T_SOUND, t);
         if (result != SR_SA1_LIMIT) return stop(1 + (unsigned)result);
         bool frame = false;
         if (limit == s_setup || limit == s_transfer) {
@@ -536,7 +555,7 @@ bool SnesDs_SA1Frame(void) {
             const unsigned y = (unsigned)(s_scan_line % 262);
             t = TICKS();
             ppu_runLine(s_ppu, (int)y);
-            g_snesds_sa1_ticks[SNESDS_SA1_T_PICTURE] += TICKS() - t;
+            ADD_TICKS(SNESDS_SA1_T_PICTURE, t);
             s_scan_line += y == 224 ? 39 : 1;
             s_scan = line_start(s_scan_line) + 1024;
         }
@@ -549,7 +568,7 @@ bool SnesDs_SA1Frame(void) {
                 ppu_handleVblank(s_ppu);
             } else
                 ppu_runLine(s_ppu, 0);
-            g_snesds_sa1_ticks[SNESDS_SA1_T_PICTURE] += TICKS() - t;
+            ADD_TICKS(SNESDS_SA1_T_PICTURE, t);
             s_in_blank = !s_in_blank;
             s_nmi_flag = s_in_blank;
             if (s_in_blank && (s_nmitimen & 1)) snes_input_auto_read(&s_pad);
@@ -566,8 +585,11 @@ bool SnesDs_SA1Frame(void) {
 }
 
 unsigned SnesDs_SA1Frames(void) { return s_frame; }
+#if !SNESDS_SA1_PLAY
 const uint32_t *SnesDs_SA1Picture(void) { return &s_picture[0][0]; }
+#endif
 const uint8_t *SnesDs_SA1WorkRam(void) { return s_work; }
+#if !SNESDS_SA1_PLAY
 
 static uint64_t fold(uint64_t h, const uint8_t *p, size_t n) {
     for (size_t i = 0; i + 8 <= n; i += 8) {
@@ -601,6 +623,7 @@ void SnesDs_SA1Digest(SnesDsSA1Digest *d) {
         }
     d->picture = digest, d->lit = lit;
 }
+#endif
 
 void SnesDs_SA1Count(SnesDsSA1Counters *c) {
     sr_sa1_settle(&s_clock, &s_system);

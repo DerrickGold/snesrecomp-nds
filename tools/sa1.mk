@@ -72,6 +72,14 @@ VIDEO := -DSNESRECOMP_PLATFORM_HOOKS=1 -DSNESRECOMP_PPU_HARDWARE_ONLY=1
 VIDEO_OBJECT := $(O)/ds/video_hw.o
 CONSOLE_VIDEO := -DSNESDS_SA1_VIDEO_HOOK=1
 endif
+
+# The emulator can time and inspect completed frames itself in a play build.
+ifeq ($(SA1_PLAY),1)
+ifneq ($(SA1_VIDEO),hw)
+$(error SA1_PLAY=1 requires SA1_VIDEO=hw)
+endif
+CONSOLE_VIDEO += -DSNESDS_SA1_PLAY=1
+endif
 HOOKS := $(sort $(SOUND) $(VIDEO))
 
 HOST_OBJECTS := $(addprefix $(O)/rt/,$(patsubst %.cpp,%.o,$(SOURCES:.c=.o)))

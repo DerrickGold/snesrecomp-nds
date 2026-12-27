@@ -50,12 +50,14 @@ volatile struct {
 } g_snesds_debug;
 
 // What a run leaves behind. Ticks are bus clocks (33.51 MHz): two ARM9 cycles each.
+#if !SNESDS_SA1_PLAY
 enum { kFrames = 9216 };
 typedef struct {
     u32 total, picture, sound, present;
 } SnesDsSA1Time;
 SnesDsSA1Time g_snesds_sa1_time[kFrames];
 SnesDsSA1Digest g_snesds_sa1_digest[kFrames];
+#endif
 volatile struct {
     u32 done, frames;
     u32 heap_used, heap_arena, main_stack_used, digest_ticks_high;
@@ -110,6 +112,7 @@ u32 SnesDs_SA1Now(void) {
     return (u32)hi << 16 | lo;
 }
 
+#if !SNESDS_SA1_PLAY
 // The headless runner counts cycles between two entries of this function (--guest-frame-pc).
 __attribute__((noinline)) void SnesDs_SA1FrameMark(void) { __asm__ volatile(""); }
 
@@ -117,6 +120,7 @@ static const uint8_t *Picture(size_t *pitch) {
     *pitch = 256 * 4;
     return (const uint8_t *)SnesDs_SA1Picture();
 }
+#endif
 
 // The main stack lies below the data of DTCM. Marked at boot from its lowest word up.
 extern char __dtcm_start[], __sp_usr[];
@@ -143,8 +147,16 @@ int SnesDs_SA1Main(SnesDsSA1Game *game) {
     SnesDs_VideoInit(Picture, 16);
 #endif
     const SnesDsSA1Run run = g_snesds_sa1_run;
+#if SNESDS_SA1_PLAY
+    if (run.digest || (run.mode & SNESDS_SA1_OBSERVE)) {
+        printf("Verification needs a smoke build.\n");
+        exit(1);
+    }
+    printf("%s\n", game->title);
+#else
     printf("%s\nmode %lu slice %lu route %lu\nframes %lu digest %lu\n", game->title, (unsigned long)run.mode, (unsigned long)run.slice,
            (unsigned long)run.route, (unsigned long)run.frames, (unsigned long)run.digest);
+#endif
     g_snesds_debug.stage = 1;
     g_snesds_debug.rom_size = game->rom_bytes;
     TIMER_CR(0) = 0, TIMER_CR(1) = 0;
@@ -164,29 +176,45 @@ int SnesDs_SA1Main(SnesDsSA1Game *game) {
     bool ok = SnesDs_SA1Start(game, &options);
     g_snesds_debug.magic = 0xA4DA0001;
     g_snesds_debug.stage = 3;
+#if SNESDS_SA1_PLAY
+    const u32 frames = run.frames;
+#else
     const u32 frames = run.frames < kFrames ? run.frames : kFrames;
+#endif
     u32 n = 0;
     while (ok && n < frames) {
+#if !SNESDS_SA1_PLAY
         SnesDs_SA1FrameMark();
+#endif
 #if SNESDS_SA1_VIDEO_HOOK
         SnesDs_VideoHwBeginScanout(); // may wait for the display to take the frame before
 #endif
+#if !SNESDS_SA1_PLAY
         const u32 start = SnesDs_SA1Now(), picture = g_snesds_sa1_ticks[SNESDS_SA1_T_PICTURE], sound = g_snesds_sa1_ticks[SNESDS_SA1_T_SOUND];
+#endif
         ok = SnesDs_SA1Frame();
         if (!ok) break;
 #if SNESDS_SA1_SOUND_BACKEND
-        {
-            const u32 before = SnesDs_SA1Now();
-            SnesDs_Apu7Flush(); // what is left of this frame goes to the ARM7
-            g_snesds_sa1_ticks[SNESDS_SA1_T_SOUND] += SnesDs_SA1Now() - before;
-        }
+#if !SNESDS_SA1_PLAY
+        const u32 before = SnesDs_SA1Now();
 #endif
+        SnesDs_Apu7Flush(); // what is left of this frame goes to the ARM7
+#if !SNESDS_SA1_PLAY
+        g_snesds_sa1_ticks[SNESDS_SA1_T_SOUND] += SnesDs_SA1Now() - before;
+#endif
+#endif
+#if !SNESDS_SA1_PLAY
         const u32 end = SnesDs_SA1Now();
+#endif
 #if SNESDS_SA1_VIDEO_HOOK
         SnesDs_VideoHwPrepare(); // the vertical blank of the DS uploads it
 #else
         if (run.present) SnesDs_VideoPresent();
 #endif
+#if SNESDS_SA1_PLAY
+        // The emulator observes this one publication after input and video.
+        g_snesds_debug.frames = ++n;
+#else
         const u32 shown = SnesDs_SA1Now();
         if (run.digest) {
             SnesDs_SA1Digest(&g_snesds_sa1_digest[n]);
@@ -201,8 +229,13 @@ int SnesDs_SA1Main(SnesDsSA1Game *game) {
         t->present = shown - end;
         g_snesds_debug.frames = g_snesds_sa1_result.frames = ++n;
         if ((n & 15) == 0) printf("\x1b[5;0Hframe %lu   ", (unsigned long)n);
+#endif
     }
+#if SNESDS_SA1_PLAY
+    g_snesds_sa1_result.frames = n;
+#else
     SnesDs_SA1FrameMark();
+#endif
 #if !SNESDS_SA1_VIDEO_HOOK
     SnesDs_VideoPresent();
 #endif

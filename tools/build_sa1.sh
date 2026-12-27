@@ -11,6 +11,7 @@
 #   SA1_ITCM        optional: file with function sections to place in ITCM (see tools/sa1.mk)
 #   SA1_SOUND       arm9 (local, silent) or arm7 (ordered live ports, paired firmware)
 #   SA1_VIDEO       hw: the picture through the DS video hardware (video_hw.c). Default: software renderer
+#   SA1_PLAY=1      hardware video with the emulator observing frames, writes layout.bin
 #   SA1_WINDOW_ENTRIES, SA1_STACK  optional sizes: the scheduler's record of a window, a stack of a compiled program
 #   SA1_STACK_SLOTS optional shared stack count for both programs (1 to 12, default 0 for dedicated stacks)
 #   JOBS            parallel compilations (default 3)
@@ -30,6 +31,11 @@ esac
 # This target can change its image, clock tables, program or firmware in place.
 # Rebuild every linked object to avoid keeping an earlier embedded image or ABI.
 make -B -f "$S/tools/sa1.mk" -j"${JOBS:-3}" ${HOT:+HOT="$HOT"}
+if [ "${SA1_PLAY:-0}" = 1 ]; then
+    arm-none-eabi-objcopy -O binary --only-section=.rodata.sa1_layout \
+        build/sa1/ds/sa1_console.o build/sa1/layout.bin
+    test "$(wc -c < build/sa1/layout.bin)" -eq 32
+fi
 mkdir -p build/sa1/nitrofs && : > build/sa1/nitrofs/empty
 arm7="$BLOCKSDS/sys/default_arm7/arm7.elf"
 if [ "$SA1_SOUND" = arm7 ]; then
