@@ -318,11 +318,12 @@ func TestPackingFails(t *testing.T) {
 		return out, err
 	}
 	sizing := []string{"SNESDS_PACK_SIZING=1"}
-	pack := []string{"out.nds", portELF, "arm7.elf", "build/game/nitrofs"} // which make_nds.sh has made
+	pack := []string{"out.nds", portELF, "arm7.elf", "build/game/nitrofs"}
 	for _, env := range [][]string{nil, sizing} {
 		p.write(ndstool, "#!/bin/sh\necho part > \"$2\"\necho the card is full\nexit 7\n")
 		for script, args := range map[string][]string{"make_nds.sh": {"game.sfc"}, "pack_cartridge.sh": pack} {
-			if script == "pack_cartridge.sh" && !p.exists("build/game/nitrofs") {
+			// The missing ROM case can leave an empty directory. Either tool may run first.
+			if script == "pack_cartridge.sh" && !p.exists("build/game/nitrofs/rom.sfc") {
 				p.write("build/game/nitrofs/rom.sfc", contents(t, p.path("game.sfc")))
 			}
 			out, err := fails("a full card", script, env, args...)
