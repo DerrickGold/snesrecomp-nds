@@ -111,3 +111,29 @@ Lane zero is the console CPU. Lane one is the cartridge CPU. These are existing 
 counters sampled by the observer. A display boundary is approximate for a guest event.
 Use the instruction-boundary profiler for cycle attribution and the reference harness for
 guest-visible equivalence. Keep wall time, model time, and hardware measurements separate.
+
+### Paired waits and device events
+
+With a runtime that defines `SNESRECOMP_HAS_SA1_WAIT_GRANT`, the console can
+offer a later deadline while both processors are in verified read-only loops.
+It retains each sound advance and device post at its original time. Only an
+inactive horizontal transfer or a comparison that cannot assert the IRQ may
+be crossed. Setup, scanout, blanking and a new slice still stop the grant.
+The clock checks pending work and possible interrupts before accepting.
+Older runtimes keep the ordinary schedule.
+
+Run the console deadline test from this repository with `SNESDS_RUNTIME`
+pointing at the matching compiler's `runtime` directory. The host linker
+discards unrelated parts of the console, so the test needs no game image.
+
+```sh
+rt="${SNESDS_RUNTIME:?}"
+link=-Wl,--gc-sections
+if [ "$(uname)" = Darwin ]; then link=-Wl,-dead_strip; fi
+mkdir -p build
+cc -std=gnu11 -O2 -ffunction-sections -fdata-sections -Iinclude \
+  -I"$rt/include" -I"$rt/src" -I"$rt/src/core" -I"$rt/src/runner" \
+  -I"$rt/src/snes" -I"$rt/src/support" -DSNESRECOMP_TRACE=0 \
+  -DSNESRECOMP_ENABLE_SIMD=1 tools/sa1_wait_test.c "$link" -o build/sa1_wait_test
+build/sa1_wait_test
+```

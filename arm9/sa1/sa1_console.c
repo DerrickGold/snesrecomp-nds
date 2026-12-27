@@ -565,34 +565,73 @@ bool SnesDs_SA1Start(const SnesDsSA1Game *game, const SnesDsSA1Options *options)
     return true;
 }
 
+#ifdef SNESRECOMP_HAS_SA1_WAIT_GRANT
+// An ordinary CPU may enable IRQ or change VTIME at any moment. Only
+// offer a later bound to the scheduler if the CPUs stay in their proved
+// waits. Setup, blanking, scanout and the caller's slice always win.
+static uint64_t wait_limit(uint64_t first, uint64_t hard) {
+    if (first >= hard || !s_waits.loop[0].parked || !s_waits.loop[1].parked)
+        return first;
+    if (s_transfer < hard && (s_clock.hd_active || s_clock.hd_phase || !s_clock.hd_clocked))
+        hard = s_transfer;
+    if (s_compare < hard && (s_nmitimen & 0x20) && s_compare_line % 262 == s_vtime)
+        hard = s_compare;
+    // Cross at most one occurrence of each event, even on the short
+    // line. Keep the next occurrence itself as a possible hard edge.
+    // A slice restarts at each return. Do not invent a sound advance
+    // at a synthetic deadline that would have moved after the first.
+    if (hard == s_clock.now + s_options.slice) return first;
+    if (hard == first || hard - first > 1364 - 4 || s_master.master != s_clock.now ||
+        !apu_canAdvanceThrough(s_apu, &s_master, hard))
+        return first;
+    return hard;
+}
+#endif
+
 bool SnesDs_SA1Frame(void) {
     if (s_stop.stop) return false;
     for (;;) {
         uint64_t limit = s_clock.now + s_options.slice;
         if (!REFRESHED && limit > s_refresh) limit = s_refresh;
         if (limit > s_blank_edge) limit = s_blank_edge;
-        if (limit > s_transfer) limit = s_transfer;
         if (limit > s_setup) limit = s_setup;
-        if (limit > s_compare) limit = s_compare;
         if (limit > s_scan) limit = s_scan;
+#ifdef SNESRECOMP_HAS_SA1_WAIT_GRANT
+        const uint64_t hard = limit;
+#endif
+        if (limit > s_transfer) limit = s_transfer;
+        if (limit > s_compare) limit = s_compare;
+#ifdef SNESRECOMP_HAS_SA1_WAIT_GRANT
+        const SrSA1Stop result = sr_sa1_until_wait(&s_clock, &s_system, limit, wait_limit(limit, hard));
+#else
         const SrSA1Stop result = sr_sa1_until(&s_clock, &s_system, limit);
-        uint32_t t = TICKS();
-        if (!sound_advance(s_clock.now)) return stop(110);
-        ADD_TICKS(SNESDS_SA1_T_SOUND, t);
-        if (result != SR_SA1_LIMIT) return stop(1 + (unsigned)result);
+#endif
+        uint32_t t;
         bool frame = false;
-        if (limit == s_setup || limit == s_transfer) {
-            const bool setup = limit == s_setup;
-            if (!sr_sa1_hdma_edge(&s_clock, setup)) return stop(111);
-            if (setup) s_setup = line_start(++s_setup_field * 262) + 20;
-            else {
-                s_transfer_line += s_transfer_line % 262 == 224 ? 38 : 1;
-                s_transfer = line_start(s_transfer_line) + 1106;
+        // Preserve each ordered sound advance, even for an inactive
+        // transfer or a comparison which cannot assert an interrupt.
+        for (;;) {
+            t = TICKS();
+            if (!sound_advance(limit < s_clock.now ? limit : s_clock.now)) return stop(110);
+            ADD_TICKS(SNESDS_SA1_T_SOUND, t);
+            if (result != SR_SA1_LIMIT) return stop(1 + (unsigned)result);
+            if (limit == s_setup || limit == s_transfer) {
+                const bool setup = limit == s_setup;
+                if (!sr_sa1_hdma_edge(&s_clock, setup)) return stop(111);
+                if (setup) s_setup = line_start(++s_setup_field * 262) + 20;
+                else {
+                    s_transfer_line += s_transfer_line % 262 == 224 ? 38 : 1;
+                    s_transfer = line_start(s_transfer_line) + 1106;
+                }
             }
-        }
-        if (limit == s_compare) {
-            if ((s_nmitimen & 0x20) && s_compare_line % 262 == s_vtime) s_bus.console_irq = true;
-            s_compare = line_start(++s_compare_line) + 10;
+            if (limit == s_compare) {
+                if ((s_nmitimen & 0x20) && s_compare_line % 262 == s_vtime) s_bus.console_irq = true;
+                s_compare = line_start(++s_compare_line) + 10;
+            }
+            if (limit >= s_clock.now) break;
+            limit = s_clock.now;
+            if (limit > s_transfer) limit = s_transfer;
+            if (limit > s_compare) limit = s_compare;
         }
         if (limit == s_scan) {
             const unsigned y = (unsigned)(s_scan_line % 262);
