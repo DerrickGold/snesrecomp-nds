@@ -591,7 +591,10 @@ bool sr_platform_rom_patch(uint32_t offset, const void *bytes, size_t size)
         (size && !bytes) || size > SIZE_MAX / sizeof(RomPatch) - s.patch_count)
         return false;
     if (size == 0) return true;
-
+#if SNESDS_SA1_PAGED_ROM
+    // The compiled programs require the verified, immutable headerless image.
+    return false;
+#else
     RomPatch *patches = realloc(s.patches, (s.patch_count + size) * sizeof(*patches));
     if (!patches) return false;
     s.patches = patches;
@@ -605,6 +608,7 @@ bool sr_platform_rom_patch(uint32_t offset, const void *bytes, size_t size)
     }
     g_snesds_rom_shadow_stats.patch_bytes = s.patch_count;
     return true;
+#endif
 }
 #endif
 
