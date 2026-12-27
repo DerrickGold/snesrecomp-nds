@@ -263,6 +263,26 @@ static uint8 peek(void *context, SrSA1Byte p) {
     return at ? *at : 0;
 }
 
+#if defined(SNESRECOMP_HAS_SA1_PPU_SPAN) && defined(SNESRECOMP_PLATFORM_HOOKS)
+// The window proves a single physical interval. Only resident storage
+// can be borrowed for the duration of the PPU operation.
+static bool ppu_span(void *context, SrSA1Byte p, uint8_t port, bool pair,
+                     uint32_t bytes, uint32_t step, uint8_t *last) {
+    (void)context;
+    if (!g_sr_dma_fast) return false;
+    const uint8_t *src = memory_of(p);
+#if !SNESDS_SA1_PAGED_ROM
+    if (p.kind == SR_SA1_ROM) src = s_game->rom + p.offset;
+#endif
+    if (!src) return false;
+    const uint32_t start = TICKS();
+    if (!ppu_tryDmaSpan(s_ppu, port, pair, src, bytes, step)) return false;
+    ADD_TICKS(SNESDS_SA1_T_PICTURE, start);
+    *last = src[(bytes - 1u) * step];
+    return true;
+}
+#endif
+
 static bool plain(SrSA1Byte p, Sr816Event *e) {
     const bool write = e->access == SR816_WRITE;
     if (p.kind == SR_SA1_ROM) {
@@ -474,6 +494,9 @@ bool SnesDs_SA1Start(const SnesDsSA1Game *game, const SnesDsSA1Options *options)
         // plain() backs all mapped memory. With a window the digest uses
         // only the event and clock. Device callbacks remain fallible.
         sr_sa1_window_bind(&s_window, &s_bus, observe_all);
+#if defined(SNESRECOMP_HAS_SA1_PPU_SPAN) && defined(SNESRECOMP_PLATFORM_HOOKS)
+        s_window.ppu_span = ppu_span;
+#endif
     }
     if (!(s_options.mode & SNESDS_SA1_OBSERVE)) s_system.observe = s_window_on ? NULL : observe_light;
     if (s_options.mode & SNESDS_SA1_COMPILED) {
