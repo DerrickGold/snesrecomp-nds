@@ -1027,6 +1027,7 @@ ARM7_COLD void Spc7_Pump(void)
 #endif
 #if SNESDS_APU_ORDERED
     const bool paired = sh->pad9[0] == SNESDS_ORDERED_ABI;
+    uint32_t ordered_cycles = 0;
     sh->arm7_ready = paired ? SNESDS_ORDERED_ABI : 1;
 #else
     sh->arm7_ready = 1;
@@ -1140,6 +1141,15 @@ ARM7_COLD void Spc7_Pump(void)
 #endif
         default: r = w; break;  // corrupt: drop the rest
         }
+#if SNESDS_APU_ORDERED
+        // Give the waiting CPU proof of progress during a long catch-up.
+        // Stop only at a complete command. The live pump immediately
+        // resumes any suffix after publishing the corresponding reply.
+        if (kind == SNESDS_MSG_RUN_AT) {
+            ordered_cycles += m & 0x0fffffffu;
+            if (ordered_cycles >= 65536u) break;
+        }
+#endif
     }
     if (s_live_ports) {
         uint32_t ack = s_port_ack;

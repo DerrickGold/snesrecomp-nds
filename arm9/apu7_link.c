@@ -407,9 +407,14 @@ static SnesDsShared *Sync(void)
     ++g_snesds_apu7_syncs;
     SnesDsShared *sh = Sh();
     const uint32_t target = sh->ring_write;
-    for (unsigned tries = 0; tries < 1048576u; ++tries) {
+#if SNESDS_APU_ORDERED
+    uint32_t pending = 0;
+#endif
+    unsigned tries = 0;
+    while (tries < 1048576u) {
         DC_InvalidateRange((void *)&sh->ring_read, sizeof(*sh) - 32u);
-        if (sh->ring_read == target) {
+        const uint32_t read = sh->ring_read;
+        if (read == target) {
             g_snesds_apu7_sync_tries += tries;
 #if SNESDS_HW_TRACE && SNESDS_HW_TRACE_SYNC
             ++g_snesds_trace_sync_count;
@@ -418,6 +423,17 @@ static SnesDsShared *Sync(void)
             return sh;
         }
         swiDelay(2);
+        ++tries;
+#if SNESDS_APU_ORDERED
+        if (tries == 1) pending = target - read;
+        // Only renew on a strictly smaller outstanding count for this
+        // fixed target. Unsigned subtraction covers ring counter wrap.
+        if (tries == 1048576u && sh->arm7_ready == SNESDS_ORDERED_ABI &&
+            pending < SNESDS_RING_WORDS && target - read < pending) {
+            g_snesds_apu7_sync_tries += tries;
+            tries = 0;
+        }
+#endif
     }
     abort();
 }

@@ -35,8 +35,32 @@ static size_t flush_size;
 #define DC_InvalidateRange(p, n) ((void)0)
 #define vramSetBankC(bank) ((void)0)
 #define vramSetBankD(bank) ((void)0)
+#if SNESDS_APU_ORDERED
+// In the slow case the firmware can retire a prefix within one watchdog
+// interval, but needs more than a whole interval for the complete request.
+#include <stdlib.h>
+#include <setjmp.h>
+static jmp_buf watchdog;
+static bool expect_abort;
+static unsigned pump_delay;
+static _Noreturn void TestAbort(void)
+{
+    if (expect_abort) longjmp(watchdog, 1);
+    abort();
+}
+#define abort() TestAbort()
+static void PumpAfterDelay(void)
+{
+    if (!pump_delay || (++pump_delay % 700000u == 0 && !expect_abort)) Spc7_Pump();
+}
+#define swiDelay(t) PumpAfterDelay()
+#else
 #define swiDelay(t) Spc7_Pump()
+#endif
 #include "apu7_link.c"
+#if SNESDS_APU_ORDERED
+#undef abort
+#endif
 const SrApuBackend *g_sr_apu_backend;
 static Apu apu;
 
@@ -884,6 +908,43 @@ static void CheckOrderedPair(void)
     assert(!sh->ordered_fault && !s_now);
 }
 
+static void CheckOrderedProgress(void)
+{
+    Driver(0, 0);
+    SnesDsShared *sh = Sh();
+    sh->ring_read = sh->ring_write = UINT32_MAX - 12u;
+    // The last command changes the reply. A prefix is not a completed sync.
+    for (unsigned i = 0; i < 20; ++i) RunAt(8192);
+    PortAt(0, true, 0x67);
+    RunAt(64);
+    SnesDs_Apu7Flush();
+    Spc7_Pump();
+    assert(sh->ring_read != sh->ring_write && s_now > 0 && s_now < 20u * 8192u);
+    assert(!s_out[0] && !sh->ordered_fault);
+    const uint32_t before = g_snesds_apu7_sync_tries;
+    pump_delay = 1;
+    assert(PortAt(0, false, 0) == 0x67);
+    pump_delay = 0;
+    assert(g_snesds_apu7_sync_tries - before >= 1048576u);
+    assert(sh->ring_read == sh->ring_write && !sh->ordered_fault);
+    assert(s_now == 20u * 8192u + 64u);
+    Drain();
+
+    // A stalled consumer must time out after the original interval.
+    RunAt(64);
+    pump_delay = 1;
+    expect_abort = true;
+    if (setjmp(watchdog) == 0) {
+        Sync();
+        assert(false);
+    }
+    expect_abort = false;
+    assert(pump_delay == 1048577u && sh->ring_read != sh->ring_write);
+    pump_delay = 0;
+    Drain();
+    assert(sh->ring_read == sh->ring_write && !sh->ordered_fault);
+}
+
 static void CheckOrderedPorts(void)
 {
 #ifdef SPC7_ORDERED_POLLS
@@ -1064,6 +1125,7 @@ int main(void)
 #if SNESDS_APU_ORDERED
     CheckOrderedPair();
     CheckOrderedPorts();
+    CheckOrderedProgress();
 #elif defined(SNESRECOMP_HAS_APU_PORT_AT)
     assert(!s_backend.run_at && !s_backend.port_at);
 #ifdef SNESRECOMP_HAS_APU_STABLE_AT
